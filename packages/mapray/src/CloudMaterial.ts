@@ -1,16 +1,19 @@
-import Material from "./Material";
+import Material, { registerBuiltinMaterial } from "./Material";
 import Resource, { URLResource } from "./Resource";
 import Texture from "./Texture";
+import SamplerState from "./gpu/SamplerState";
 import Dom from "./util/Dom";
 import GeoMath, { Vector4, Matrix } from "./GeoMath";
-import vs_code from "./shader/cloud.vert";
-import fs_code from "./shader/cloud.frag";
 
 import Viewer from "./Viewer";
 import RenderStage from "./RenderStage";
-import Sun from "./Sun";
 
-import CloudVisualizer from "./CloudVisualizer";
+import CloudPipeline from "./CloudPipeline";
+import type UniformBufferFormat from "./gpu/UniformBufferFormat";
+import type RenderPass from "./gpu/RenderPass";
+import type RenderPipeline from "./gpu/RenderPipeline";
+import type RenderState from "./gpu/RenderState";
+
 
 /**
  * 雲表現マテリアル
@@ -36,24 +39,32 @@ class CloudMaterial extends Material {
 
     private _image: Texture;
 
-    private _gradient_mode: CloudVisualizer.GradientMode;
-
     /**
      * @param viewer   所有者である Viewer
      * @param gradient_array gradient生成のためのcolor配列(RGBA)
-     * @param gradient_mode  gradientの表現方法
+     * @param step_gradient  true なら gradient を補間せず階段状に表現し、false なら線形補間する
      */
-    constructor( viewer: Viewer, gradient_array: Vector4[], gradient_mode: CloudVisualizer.GradientMode = CloudVisualizer.GradientMode.LINEAR )
+    constructor( viewer: Viewer, gradient_array: Vector4[], step_gradient: boolean )
     {
-        super( viewer.glenv, vs_code, fs_code );
+        super( viewer.glenv );
 
         this._viewer = viewer;
 
-        this._gradient_mode = gradient_mode;
-
         this._margin = 0.0;
 
-        this._image = this._createImage( gradient_array, gradient_mode );
+        this._image = this._createImage( gradient_array, step_gradient );
+    }
+
+
+    // from Material
+    override get draw_uniforms(): UniformBufferFormat { return CloudPipeline.DRAW_UNIFORMS; }
+
+
+    // from Material
+    protected override describePipeline( pass:         RenderPass,
+                                         render_state: RenderState ): RenderPipeline.Option
+    {
+        return CloudPipeline.option( pass, render_state );
     }
 
 
@@ -63,23 +74,21 @@ class CloudMaterial extends Material {
      * @param  render_stage     呼び出し側オブジェクト
      * @param  gocs_to_clip     gocs_to_clip
      * @param  view_to_gocs     view_to_gocs
-     * @param  sun              Sun  Class
      * @param  fade             CloudVisualizer parameter
      * @param  intensity        CloudVisualizer parameter
      *
      * @return 描画の有無
      */
-    setParameter( render_stage: RenderStage, gocs_to_clip: Matrix, view_to_gocs: Matrix, sun: Sun, fade: number, intensity: number ): boolean
+    setParameter( render_stage: RenderStage, gocs_to_clip: Matrix, view_to_gocs: Matrix, fade: number, intensity: number ): boolean
     {
-        this.setMatrix ( "u_gocs_to_clip", gocs_to_clip );
-        this.setFloat  ( "u_intensity", intensity );
-        this.setFloat  ( "u_margin", this._margin );
-        this.setVector3( "u_sun_direction" , sun.sun_direction );
+        this.sendUniforms( CloudPipeline.DRAW_UNIFORMS, {
+            u_gocs_to_clip:     gocs_to_clip,
+            u_intensity:        intensity,
+            u_margin:           this._margin,
+            u_cloud_frame:      fade,
+        } );
 
-        this.setFloat  ( "u_cloud_frame", fade );
-
-        this.setInteger( "u_image", CloudMaterial.ListOfTextureUnit.TEXUNIT_IMAGE );
-        this.bindTexture2D( CloudMaterial.ListOfTextureUnit.TEXUNIT_IMAGE, this._image.handle );
+        this.bindGpuTexture( UNIT_IMAGE, this._image.handle );
 
         return true;
     }
@@ -88,9 +97,9 @@ class CloudMaterial extends Material {
     /**
      * テクスチャ画像を生成
      * @param gradient_array gradient生成のためのcolor配列(RGBA)
-     * @param gradient_mode  gradientの表現方法
+     * @param step_gradient  true なら gradient を補間せず階段状に表現し、false なら線形補間する
      */
-    private _createImage( gradient_array: Vector4[], gradient_mode: CloudVisualizer.GradientMode )
+    private _createImage( gradient_array: Vector4[], step_gradient: boolean )
     {
         this._width = gradient_array.length;
         this._height = 1;
@@ -107,38 +116,25 @@ class CloudMaterial extends Material {
         }
         context.putImageData( canvas_data, 0, 0 );
 
-        let filter = undefined;
-        if ( gradient_mode === CloudVisualizer.GradientMode.STEP ) {
+        let sampler;
+        if ( step_gradient ) {
             this._margin = 0.0;
-            filter = this._viewer.glenv.context.NEAREST;
+            sampler = SamplerState.NEAREST_CLAMP;
         }
         else {
             this._margin = 0.5 / gradient_array.length;
-            filter = this._viewer.glenv.context.LINEAR;
+            sampler = SamplerState.LINEAR_CLAMP;
         }
-        return new Texture( this._viewer.glenv, context.canvas, {
-                wrap_s: this._viewer.glenv.context.CLAMP_TO_EDGE,
-                wrap_t: this._viewer.glenv.context.CLAMP_TO_EDGE,
-                mag_filter: filter,
-                min_filter: filter,
-        } );
+        return new Texture( this._viewer.glenv, context.canvas, { sampler } );
     }
 }
 
 
-
-namespace CloudMaterial {
-
-
-
-export enum ListOfTextureUnit {
-    TEXUNIT_IMAGE,       // 画像のテクスチャユニット
-};
-
-
-
-} // namespace CloudMaterial
+const UNIT_IMAGE = CloudPipeline.TEXTURE_UNITS.require( "u_image" );
 
 
 
 export default CloudMaterial;
+
+
+registerBuiltinMaterial( CloudMaterial );

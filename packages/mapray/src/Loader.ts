@@ -71,17 +71,25 @@ abstract class Loader {
             return Promise.reject( new Error( "Illegal Status: " + this.status ) );
         }
 
+        this._setStatus( Loader.Status.LOADING );
         return (
             Promise.resolve()
             .then( () => {
-                    this._setStatus( Loader.Status.LOADING );
+                    this._check_cancel();
                     this.scene.addLoader( this );
                     return this._load();
             } )
             .catch( error => {
                     // JSON データの取得に失敗 (キャンセルによる失敗の可能性あり)
-                    console.log( error );
+                    // 継承クラスの _logLoadFailure() が例外を投げても、後始末と元の失敗の reject は必ず行う
+                    try {
+                        this._logLoadFailure( error );
+                    }
+                    catch ( logger_error ) {
+                        console.error( logger_error );
+                    }
                     this._scene.removeLoader( this );
+                    this._onLoadFailure();
                     this._onLoad( this, false );
                     if ( this._status !== Loader.Status.CANCELED ) {
                         this._setStatus( Loader.Status.ABORTED );
@@ -91,11 +99,13 @@ abstract class Loader {
             .then( value => {
                     this._scene.removeLoader( this );
                     if ( this._status === Loader.Status.CANCELED ) {
+                        this._onLoadFailure();
                         this._onLoad( this, false );
                         throw new Error( "canceled" );
                     }
                     else {
                         this._setStatus( Loader.Status.LOADED );
+                        this._onLoadSuccess();
                         this._onLoad( this, true );
                         return value;
                     }
@@ -131,6 +141,32 @@ abstract class Loader {
      * キャンセル時に行う処理。継承クラスによって実装される。
      */
     protected _cancel()
+    {
+    }
+
+
+    /**
+     * 読み込みの失敗 (取り消しを含む) を知らせる。既定は console に出す。継承クラスがログに出すように置き換える。
+     * @internal
+     */
+    protected _logLoadFailure( error: unknown )
+    {
+        console.log( error );
+    }
+
+
+    /**
+     * 読み込みが成功したときに行う処理。継承クラスによって実装される。
+     */
+    protected _onLoadSuccess()
+    {
+    }
+
+
+    /**
+     * 読み込みが失敗または取り消されたときに行う処理。継承クラスによって実装される。
+     */
+    protected _onLoadFailure()
     {
     }
 

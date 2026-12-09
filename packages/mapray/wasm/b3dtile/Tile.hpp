@@ -150,7 +150,9 @@ class Tile {
     clip( float    x,
           float    y,
           float    z,
-          float size ) const;
+          float size,
+          bool load_custom_attribute,
+          bool load_feature_id_attribute ) const;
 
 
     /** @brief タイル内の三角形とレイとの交点を探す
@@ -171,7 +173,8 @@ class Tile {
 
 
   private:
-    byte_t* const data_;  // タイルデータのバイト列
+    byte_t* const data_;   // タイルデータのバイト列
+    const size_t  size_;   // data_ のバイト長 (Analyzer の境界検査用)
 
     static inline binary_copy_func_t* binary_copy_;
     static inline clip_result_func_t* clip_result_;

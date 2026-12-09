@@ -10,6 +10,7 @@
   - [[#環境変数の設定][環境変数の設定]]
   - [[#wasm-モジュールの一括ビルド][wasm モジュールの一括ビルド]]
   - [[#個別の-wasm-モジュールのビルド][個別の wasm モジュールのビルド]]
+- [[#draco-の更新][Draco の更新]]
 - [[#単体テスト][単体テスト]]
   - [[#conan-と-cmake-の準備][Conan と CMake の準備]]
   - [[#テストのビルド][テストのビルド]]
@@ -50,26 +51,11 @@
    次の手順で Emscripten SDK をインストールする。
 
    #+begin_example
-     $ git clone --branch=2.0.9 --depth=1 https://github.com/emscripten-core/emsdk.git {EMSDK}
+     $ git clone --branch=2.0.34 --depth=1 https://github.com/emscripten-core/emsdk.git {EMSDK}
      $ cd {EMSDK}
      $ ./emsdk install latest
      $ ./emsdk activate latest
-     $ git apply -p1 {MAPRAY}/wasm/emsdk.patch
    #+end_example
-
-   ※ この Emscripten SDK は Mapray 用の特殊バージョンなので、他のプロジェクトで
-      使うことは推奨しない。
-
-   ※ M1/M2 Mac(Apple silicon)の場合は zsh を x86_64 にした状態でインストールする必要がある。
-    ターミナルの「情報を見る」で「Rosettaを使用して開く」を設定してからターミナルを起動するか zsh上で =arch -x86_64 zsh= として切り替える。
-    x86_64 にしてもエラーとなる場合、emsdk.py (python script) を下記のように変更する。
-    #+begin_example
-        ARCH = 'x86'
-      elif machine.startswith('aarch64') or machine.lower().startswith('arm64'):
-        ARCH = 'aarch64'
-    +     if MACOS:
-    +       ARCH = 'x86_64'
-    #+end_example
 
 * wasm モジュールのビルド方法
 
@@ -82,8 +68,8 @@
      $ source {EMSDK}/emsdk_env.sh
    #+end_example
 
-   このコマンドを実行すると、Node のバージョンが古いバージョンに変化する場合がありる。
-   引き続き mapray-js をビルドする際は Node バージョンが適していることを確認する必要がある。
+   このコマンドを実行すると、Emscripten に含まれる古いバージョンの Node にパス通されるため、以降同一ターミナルで node コマンドを実行すると古いバージョンの Node が実行される。
+   引き続き mapray-js をビルドする際は、適したバージョンの Node が動作する環境（新規ターミナルに切り替えるなど）で実行する必要がある。
 
 ** wasm モジュールの一括ビルド
 
@@ -118,6 +104,26 @@
    実行するブラウザでソースレベルでバッグを行うときは、ブラウザから =http://localhost:8080/=
    にアクセスしたときに、開発環境の ~{MAPRAY}/wasm/~ を参照できるようにしなければな
    らない。
+
+* Draco の更新
+
+  Draco デコーダは Emscripten でビルドせず、npm の =draco3d= から取った物を
+  ={MAPRAY}/src/wasm/draco_decoder.{js,wasm}= として同梱している。版を上げるときは
+  ={MAPRAY}/package.json= の =devDependencies.draco3d= を書き換えて =yarn install= し、
+  次のコマンドを実行する。
+
+  #+begin_example
+    $ yarn vendor:draco
+  #+end_example
+
+  コマンドが表示する版番号と sha256 を =third_party/LICENSES.md= の Draco の節に
+  書き写す。差分の有無だけを調べるときは =yarn vendor:draco --check= を使う
+  (差分があれば終了コード 1)。
+
+  上流のグルーに施す改変は ={MAPRAY}/scripts/vendor-draco-core.js= にあり、
+  テストもこの規則を参照する。置換対象は closure-compiler が付けた短縮名を
+  含むため、版を上げると当たらなくなることがある。その場合はコマンドが
+  失敗するので、上流の該当箇所を読み直して改変内容を更新する。
 
 * 単体テスト
 

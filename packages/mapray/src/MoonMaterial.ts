@@ -1,16 +1,20 @@
-import Material from "./Material";
+import Material, { registerBuiltinMaterial } from "./Material";
 import Resource, { URLResource } from "./Resource";
-import { IconLoaderItem, ImageIconLoader } from "./IconLoader";
 import Texture from "./Texture";
 import Dom from "./util/Dom";
 import GeoMath, { Matrix } from "./GeoMath";
-import vs_code from "./shader/moon.vert";
-import fs_code from "./shader/moon.frag";
 
 import Viewer from "./Viewer";
 import RenderStage from "./RenderStage";
 import Sun from "./Sun";
 import Moon from "./Moon";
+import { resolveMoonIlluminance, bindSunDiscTransmittanceTo } from "./AtmosphereLighting";
+import MoonPipeline from "./MoonPipeline";
+import type UniformBufferFormat from "./gpu/UniformBufferFormat";
+import type RenderPass from "./gpu/RenderPass";
+import type RenderPipeline from "./gpu/RenderPipeline";
+import type RenderState from "./gpu/RenderState";
+import { HDR_FP16_SAFE_MAX } from "./ShaderConstants";
 
 /**
  * 月表現マテリアル
@@ -26,7 +30,6 @@ class MoonMaterial extends Material {
 
     private _image!: Texture;
     private _image_src!: (string | URLResource);
-    private _icon!: IconLoaderItem;
 
     private _matrix_1: Matrix;
     private _matrix_2: Matrix;
@@ -38,9 +41,7 @@ class MoonMaterial extends Material {
      */
     constructor( viewer: Viewer, image_src: (string | URLResource), options: MoonMaterial.Options = {} )
     {
-        const preamble = MoonMaterial._getPreamble( options );
-
-        super( viewer.glenv, preamble + vs_code, preamble + fs_code );
+        super( viewer.glenv );
 
         this._viewer = viewer;
         this._mask_mode = (options.mask !== undefined) ? options.mask : false;
@@ -60,24 +61,15 @@ class MoonMaterial extends Material {
     }
 
 
-    /**
-     * シェーダの前文を取得
-     *
-     * @param options  オプション
-     */
-    private static _getPreamble( options: MoonMaterial.Options ): string
+    // from Material
+    override get draw_uniforms(): UniformBufferFormat { return MoonPipeline.DRAW_UNIFORMS; }
+
+
+    // from Material
+    protected override describePipeline( pass:         RenderPass,
+                                         render_state: RenderState ): RenderPipeline.Option
     {
-        const mask_moon = (options.mask !== undefined) ? options.mask : false;
-
-        const lines = [];
-
-        // UNLIT マクロの定義
-        if ( mask_moon ) {
-            lines.push( "#define MASK_MOON" );
-        }
-
-        // lines を文字列にして返す
-        return lines.join( "\n" ) + "\n\n";
+        return MoonPipeline.option( pass, render_state, this._mask_mode );
     }
 
 
@@ -89,12 +81,12 @@ class MoonMaterial extends Material {
      * @param  view_to_gocs     view_to_gocs
      * @param  sun              Sun  Class
      * @param  moon             Moon  Class
-     * @param  radius           MoonVisualizer parameter
-     * @param  intensity        MoonVisualizer parameter
+     *
+     * ディスクの輝度と大きさは moon の照度と視直径から決まる。
      *
      * @return 描画の有無
      */
-    setParameter( render_stage: RenderStage, gocs_to_clip: Matrix, view_to_gocs: Matrix, sun: Sun, moon: Moon, radius: number, intensity: number ): boolean
+    setParameter( render_stage: RenderStage, gocs_to_clip: Matrix, view_to_gocs: Matrix, sun: Sun, moon: Moon ): boolean
     {
         const camera_pos = GeoMath.createVector3([ view_to_gocs[12], view_to_gocs[13], view_to_gocs[14] ]);
         const camera_dir = GeoMath.createVector3([ view_to_gocs[ 8], view_to_gocs[ 9], view_to_gocs[10] ]);
@@ -123,18 +115,22 @@ class MoonMaterial extends Material {
             return false;
         }
 
-        const canvas_size = this._viewer.camera.canvas_size;
-        this.setVector2( "u_resolution" , [ canvas_size.width / 2.0, canvas_size.height / 2.0 ] );
-        this.setFloat  ( "u_radius", radius );
-        this.setFloat  ( "u_intensity", intensity );
-        this.setVector3( "u_sun_direction" , sun.sun_direction );
-
-        this.setVector3( "u_moon_direction", moon_direction );
-
         if ( this._mask_mode === false ) {
             // texture
-            this.setInteger( "u_image", MoonMaterial.ListOfTextureUnit.TEXUNIT_IMAGE );
-            this.bindTexture2D( MoonMaterial.ListOfTextureUnit.TEXUNIT_IMAGE, this._image.handle );
+            this.bindGpuTexture( UNIT_IMAGE, this._image.handle );
+
+            // ディスク輝度は太陽ディスク (SunMaterial) と同じ式 L = E / Ω。
+            // E は地表・空・水面が読む実効照度 (resolveMoonIlluminance) そのもので、
+            // ディスクだけ別の照度で計算しない (比を物理に保つ)。
+            // 月面テクスチャ (sRGB 写真、平均 ≒0.5) と昼夜境界 sigmoid が disc 内を変調する
+            // ため、平均輝度が L に一致するよう変調の平均で割り戻す。
+            const TEXTURE_MODULATION_MEAN = 0.5;
+            this.sendUniforms( MoonPipeline.DRAW_UNIFORMS, {
+                u_disc_radiance: Math.min( resolveMoonIlluminance( this._viewer ) / moon.solid_angle / TEXTURE_MODULATION_MEAN,
+                                           HDR_FP16_SAFE_MAX ),
+            } );
+
+            bindSunDiscTransmittanceTo( this, this._viewer.atmosphere, UNIT_TRANSMITTANCE_LUT );
         }
 
         const tmp_mat1 = this._matrix_1;
@@ -153,13 +149,15 @@ class MoonMaterial extends Material {
         billboard_mat[ 13 ] = cpos[ 1 ];
         billboard_mat[ 14 ] = cpos[ 2 ];
         const gocs_to_billboard_mat = GeoMath.mul_GA( gocs_to_clip, billboard_mat, tmp_mat1 );
-        this.setMatrix ( "u_billboard_matrix", gocs_to_billboard_mat );
+        this.sendUniforms( MoonPipeline.DRAW_UNIFORMS, { u_billboard_matrix: gocs_to_billboard_mat } );
 
         const moon_dist1 = GeoMath.length3( GeoMath.sub3( cpos, camera_pos, tmp_vec ) );
         const moon_dist2 = GeoMath.length3( GeoMath.sub3( moon_vec, camera_pos, tmp_vec ) );
 
         const planet_factor = 173715.0;
-        const moon_scale = moon_dist1 / moon_dist2 * radius * planet_factor;
+        // 見かけの大きさは視直径に比例し、既定の視直径で倍率 1 になる。
+        const diameter_ratio = moon.angular_diameter_degree / Moon.DEFAULT_ANGULAR_DIAMETER_DEGREE;
+        const moon_scale = moon_dist1 / moon_dist2 * diameter_ratio * planet_factor;
 
         // 月の方向は moon_direction から求める
         const moon_mat = GeoMath.setIdentity( tmp_mat1 );
@@ -188,7 +186,7 @@ class MoonMaterial extends Material {
             mat[10] =  cos;
             GeoMath.mul_AA( moon_mat, mat, moon_mat );
         }
-        this.setMatrix( "u_moon_matrix", moon_mat );
+        this.sendUniforms( MoonPipeline.DRAW_UNIFORMS, { u_moon_matrix: moon_mat } );
 
         return true;
     }
@@ -212,14 +210,18 @@ class MoonMaterial extends Material {
             // new URLResource( image_src, { transform: this._props.transform })
         );
 
-        const iconLoader = new ImageIconLoader();
-        this._icon = iconLoader.load( resource );
-        this._icon.onEnd((item: { _icon: CanvasImageSource; }) => {
-                this._context.drawImage( item._icon, 0, 0, this._width, this._height );
-                this._image = new Texture( this._viewer.glenv, this._context.canvas, { } );
-        });
+        (async () => {
+                const image = await resource.loadAsImage();
+                this._context.drawImage( image, 0, 0, this._width, this._height );
+                this._image = new Texture( this.glenv, this._context.canvas, { } );
+        })();
     }
 }
+
+
+
+const UNIT_IMAGE             = MoonPipeline.TEXTURE_UNITS.require( "u_image" );
+const UNIT_TRANSMITTANCE_LUT = MoonPipeline.TEXTURE_UNITS.require( "u_transmittance_lut" );
 
 
 
@@ -233,15 +235,11 @@ export interface Options {
 
 
 
-export enum ListOfTextureUnit {
-    TEXUNIT_IMAGE,       // 画像のテクスチャユニット
-    // TEXUNIT_IMAGE_MASK = 1;  // 画像マスクのテクスチャユニット
-};
-
-
-
 } // namespace MoonMaterial
 
 
 
 export default MoonMaterial;
+
+
+registerBuiltinMaterial( MoonMaterial );

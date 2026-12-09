@@ -7,29 +7,29 @@ import type { OJson } from "../util/json_type";
 
 
 /**
- * 機能が単純な [[ProviderFactory]] の実装クラスである。
+ * 機能が単純な {@link ProviderFactory} の実装クラスである。
  *
  * タイル用のプロバイダに関しては次の制限がある。
  *
- * - 生成されるすべての [[TileProvider]] インスタンスは、
- *   [[StandardTileProvider]] インスタンスに限定される。
- * - スタイルにソースが複数存在する場合でも、[[StandardTileProvider]]
+ * - 生成されるすべての {@link TileProvider} インスタンスは、
+ *   {@link StandardTileProvider} インスタンスに限定される。
+ * - スタイルにソースが複数存在する場合でも、{@link StandardTileProvider}
  *   インスタンスの生成には同じオプションしか使用されない。
- * - [[StandardTileProvider]] インスタンスが生成されるソースは、スタイルの
+ * - {@link StandardTileProvider} インスタンスが生成されるソースは、スタイルの
  *   [url](https://docs.mapbox.com/mapbox-gl-js/style-spec/sources/#vector-url)
  *   プロパティの値が `http://` または `https://` で始まり `/` で終わ
  *   るものに限られる。
- * - この `url` プロパティの値が [[StandardTileProvider.constructor]] の
+ * - この `url` プロパティの値が {@link StandardTileProvider.constructor} の
  *   `prefix` パラメータとして使用される。
  *
  * スプライト用のプロバイダに関しては次の制限がある。
  *
- * - 生成されるすべての [[SpriteProvider]] インスタンスは、
- *   [[StandardSpriteProvider]] インスタンスに限定される。
- * - [[StandardSpriteProvider]] インスタンスが生成されるスプライトは、スタイルの
+ * - 生成されるすべての {@link SpriteProvider} インスタンスは、
+ *   {@link StandardSpriteProvider} インスタンスに限定される。
+ * - {@link StandardSpriteProvider} インスタンスが生成されるスプライトは、スタイルの
  *   [sprite](https://docs.mapbox.com/mapbox-gl-js/style-spec/root/#sprite)
  *   プロパティの値が `http://` または `https://` で始まるものに限られる。
- * - この `sprite` プロパティの値が [[StandardSpriteProvider.constructor]]
+ * - この `sprite` プロパティの値が {@link StandardSpriteProvider.constructor}
  *   の `prefix` パラメータとして使用される。
  * - ただし `sprite` プロパティが存在しない場合、スプライト用のプロバイダ
  *   は生成しない。
@@ -72,7 +72,7 @@ class SimpleProviderFactory extends ProviderFactory {
             return null;
         }
 
-        return new StandardTileProvider( url, this._tile_options );
+        return new StandardTileProvider( { url, ...this._tile_options } );
     }
 
 
@@ -125,18 +125,18 @@ namespace SimpleProviderFactory {
 /**
  * プロバイダ生成のオプションの型
  *
- * @see [[SimpleProviderFactory.constructor]]
+ * @see {@link SimpleProviderFactory.constructor}
  */
 export interface Option {
 
     /**
-     * [[StandardTileProvider]] 用のオプション
+     * {@link StandardTileProvider} 用のオプション
      */
     tile_options?: StandardTileProvider.Option;
 
 
     /**
-     * [[StandardSpriteProvider]] 用のオプション
+     * {@link StandardSpriteProvider} 用のオプション
      */
     sprite_options?: StandardSpriteProvider.Option;
 

@@ -36,18 +36,23 @@ import GeoPoint = mapray.GeoPoint;
  *   height: mtFujiPosition.altitude + 3000
  * });
  *
- * const pin = new mapray.PinEntity(stdViewer.viewer.scene)
- * pin.altitude_mode = mapray.AltitudeMode.RELATIVE;
- * pin.addMakiIconPin( "mountain-15", mtFujiPosition );
+ * const pin = new mapray.MakiPinEntity(stdViewer.viewer.scene)
+ * pin.setAltitudeMode( mapray.AltitudeMode.RELATIVE );
+ * pin.setMakiId( "mountain-15" );
+ * pin.setPosition( mtFujiPosition );
  * stdViewer.addEntity(pin);
  * ```
  */
 class StandardUIViewer extends mapray.RenderCallback
 {
 
-    private _camera_parameter: StandardUIViewer.CameraParameter & StandardUIViewer.RollPitchYawData & mapray.GeoPointData;
+    private _camera_parameter: StandardUIViewer.CameraParameter & StandardUIViewer.RollPitchYawData & mapray.GeoPointData & {
+        clamped_height: number;
+    };
 
-    private _last_camera_parameter: StandardUIViewer.CameraParameter & StandardUIViewer.RollPitchYawData & mapray.GeoPointData;
+    private _last_camera_parameter: StandardUIViewer.CameraParameter & StandardUIViewer.RollPitchYawData & mapray.GeoPointData & {
+        clamped_height: number;
+    };
 
     private _operation_mode: StandardUIViewer.OperationMode;
 
@@ -59,6 +64,9 @@ class StandardUIViewer extends mapray.RenderCallback
 
     /** 回転中心 */
     private _rotate_center?: mapray.Vector3;
+
+    /** 左ドラッグの解き方。掴んだ瞬間に決め、ジェスチャ中は変えない */
+    private _translate_grab?: { method: "pan", altitude: number, min_grazing_angle: number } | { method: "look" } | { method: "strafe", position: mapray.Vector3 };
 
     /** 平行移動の移動量（マウスの移動量） */
     private _translate_drag: mapray.Vector2;
@@ -84,8 +92,8 @@ class StandardUIViewer extends mapray.RenderCallback
     /** リセット用の画角 */
     private _default_fov = StandardUIViewer.DEFAULT_CAMERA_PARAMETER.fov;
 
-    /** キー操作中 */
-    private _key_mode: boolean;
+    /** [px/秒]。ドラッグバッファに混ぜると delta_time を掛ける側が区別できなくなる */
+    private _key_velocity: { forward: number, yaw: number };
 
     /** URLHash更新フラグ */
     private _update_url_hash: boolean;
@@ -117,6 +125,8 @@ class StandardUIViewer extends mapray.RenderCallback
 
     private _min_zoom_limit: number;
 
+    private _is_underground: boolean;
+
     private _buf_matrix1: mapray.Matrix;
     private _buf_matrix2: mapray.Matrix;
 
@@ -124,20 +134,57 @@ class StandardUIViewer extends mapray.RenderCallback
     /**
      * コンストラクタ
      * @param container         ビューワ作成先のコンテナ（IDまたは要素）
-     * @param access_token      アクセストークン
+     */
+    constructor( container: string | HTMLElement )
+
+    /**
+     * コンストラクタ
+     * @param container         ビューワ作成先のコンテナ（IDまたは要素）
      * @param options           生成オプション
      */
-    constructor( container: string | HTMLElement, access_token: string, options: StandardUIViewer.Option = {} )
+    constructor( container: string | HTMLElement, options: StandardUIViewer.Option )
+
+    /**
+     * コンストラクタ
+     * @param container         ビューワ作成先のコンテナ（IDまたは要素）
+     * @param token             アクセストークン か APIキー
+     */
+    constructor( container: string | HTMLElement, token: string )
+
+    /**
+     * コンストラクタ
+     * @param container         ビューワ作成先のコンテナ（IDまたは要素）
+     * @param token             アクセストークン か APIキー
+     * @param options           生成オプション
+     */
+    constructor( container: string | HTMLElement, token: string, options: StandardUIViewer.Option )
+
+    constructor( container: string | HTMLElement, ...args: [] | [StandardUIViewer.Option] | [string] | [string, StandardUIViewer.Option] )
     {
         super();
+        while ( args.length > 0 && args[args.length - 1] === undefined ) args.pop();
+        let token: string | null;
+        let options: StandardUIViewer.Option;
+        if      (args.length === 0)          { token = null;    options = {};      }
+        else if (args.length === 1) {
+            if (typeof args[0] === "string") { token = args[0]; options = {};      }
+            else                             { token = null;    options = args[0]; }
+        }
+        else                                 { token = args[0]; options = args[1]; }
 
-        this.createViewer( container, access_token, options );
+        void this.createViewer( container, token, options ).catch( ( error: unknown ) => {
+            // Viewer の初期化失敗は呼び出し側から viewer.init_promise で取得できる。
+            if ( !this._viewer ) {
+                console.error( error );
+            }
+        } );
 
         // カメラパラメータ
         this._camera_parameter = {
             latitude: 0,         // 緯度
             longitude: 0,        // 経度
             height: 0,           // 高度
+            clamped_height: 0,   // 補正された高度
             pitch: 0,            // 上下（X軸）回転
             yaw: 0,              // 左右（Z軸）回転
             fov: 0,              // 画角
@@ -164,7 +211,7 @@ class StandardUIViewer extends mapray.RenderCallback
 
         this._default_fov = StandardUIViewer.DEFAULT_CAMERA_PARAMETER.fov;
 
-        this._key_mode = false;
+        this._key_velocity = { forward: 0, yaw: 0 };
 
         this._update_url_hash = false;
         this._update_url_hash_backup = false;
@@ -174,6 +221,7 @@ class StandardUIViewer extends mapray.RenderCallback
           latitude: -1,         // 緯度
           longitude: -1,        // 経度
           height: 0,            // 高度
+          clamped_height: 0,    // 補正された高度
           pitch: 0,             // 上下（X軸）回転
           yaw: 0,               // 左右（Z軸）回転
           fov: 0,               // 画角
@@ -181,7 +229,7 @@ class StandardUIViewer extends mapray.RenderCallback
           far: 0,               // 遠方平面距離
           roll: 0,
           speed_factor: 2000,
-        }
+        };
 
         // for FlyCamera
         this._viewer_camera_mode = StandardUIViewer.CameraMode.CAMERA_FREE;
@@ -195,6 +243,7 @@ class StandardUIViewer extends mapray.RenderCallback
             max: StandardUIViewer.ALTITUDE_RANGE.max || Number.MAX_VALUE,
         };
         this._min_zoom_limit = StandardUIViewer.DEFAULT_MIN_ZOOM_LIMIT;
+        this._is_underground = false;
 
         this._buf_matrix1 = GeoMath.createMatrix();
         this._buf_matrix2 = GeoMath.createMatrix();
@@ -212,47 +261,41 @@ class StandardUIViewer extends mapray.RenderCallback
     /**
      * ビューワの作成
      * @param container                               ビューワ作成先のコンテナ（IDまたは要素）
-     * @param access_token                            アクセストークン
+     * @param token                                   アクセストークン か APIキー
      * @param options                                 生成オプション
      */
-    protected async createViewer( container: string | HTMLElement, access_token: string, options: StandardUIViewer.Option = {} ): Promise<void>
+    protected async createViewer( container: string | HTMLElement, token: string | null, options: StandardUIViewer.Option = {} ): Promise<void>
     {
         if ( this._viewer ) {
             this.destroy();
         }
 
+        const {
+            camera_position,
+            lookat_position,
+            camera_parameter,
+            url_update,
+            ...viewer_options
+        } = options;
+        delete viewer_options.dem_provider;
+        delete viewer_options.image_provider;
+        delete viewer_options.render_callback;
+
         const viewer = this._viewer = new mapray.Viewer(
             container, {
-                dem_provider: this.createDemProvider( access_token, options ),
+                ...viewer_options,
+                dem_provider: this.createDemProvider( token, options ),
                 image_provider: this.createImageProvider( options ),
-                layers: options.layers,
                 render_callback: this,
-                ground_visibility: !(options.ground_visibility === false),
-                entity_visibility: !(options.entity_visibility === false),
-                render_mode: options.render_mode || mapray.Viewer.RenderMode.SURFACE,
-                debug_stats: options.debug_stats,
-                attribution_controller: options.attribution_controller,
-                atmosphere: options.atmosphere,
-                sun_visualizer: options.sun_visualizer,
-                moon_visualizer: options.moon_visualizer,
-                cloud_visualizer: options.cloud_visualizer,
-                star_visualizer: options.star_visualizer,
-                pole: options.pole,
             }
         );
 
         await viewer.init_promise;
 
-        // 右クリックメニューの無効化
         const element = viewer.canvas_element;
-        element.setAttribute( "oncontextmenu", "return false;" );
 
         // For getting KeybordEvent
         element.setAttribute( 'tabindex', '0' );
-
-        if ( !options.attribution_controller ) {
-            viewer.attribution_controller.addAttribution( StandardUIViewer._standarduiviewer_attributions );
-        }
     }
 
 
@@ -283,14 +326,22 @@ class StandardUIViewer extends mapray.RenderCallback
     /**
      * DEMプロバイダの生成
      *
-     * @param access_token アクセストークン
+     * @param token        アクセストークン か APIキー
      * @param options      生成オプション
      * @returns            DEMプロバイダ
      */
-    protected createDemProvider( access_token: string, options: StandardUIViewer.Option ): mapray.DemProvider
+    protected createDemProvider( token: string | null, options: StandardUIViewer.Option ): mapray.DemProvider
     {
-        // @ts-ignore
-        return options.dem_provider || new mapray.CloudDemProvider( access_token );
+        if ( options.dem_provider ) {
+            return options.dem_provider;
+        }
+        else if ( token ) {
+            const cloudApi = new mapray.cloud.CloudApiV2( token );
+            return new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() );
+        }
+        else {
+            return new mapray.DemProvider( new mapray.FlatDemProvider.Hook() );
+        }
     }
 
 
@@ -307,9 +358,36 @@ class StandardUIViewer extends mapray.RenderCallback
             format: "jpg",
             min_level: 2,
             max_level: 18,
+            attributions: [
+                {
+                    display: "国土地理院",
+                    link: "https://www.gsi.go.jp/kiban/index.html",
+                    logo: "https://resource.mapray.com/third-party/gsi/logo-s.png"
+                },
+                {
+                    display: "NASA",
+                    link: "https://lpdaac.usgs.gov/data_access",
+                    description: "Images on 世界衛星モザイク画像 obtained from site https://lpdaac.usgs.gov/data_access maintained by the NASA Land Processes Distributed Active Archive Center (LP DAAC), USGS/Earth Resources Observation and Science (EROS) Center, Sioux Falls, South Dakota, (Year). Source of image data product."
+                },
+                {
+                    display: "GSI,TSIC,GEO Grid/AIST",
+                    description: "Landsat8画像"
+                },
+                {
+                    display: "courtesy of the U.S. Geological Survey",
+                    description: "Landsat8画像"
+                },
+                {
+                    display: "GEBCO",
+                    description: "海底地形"
+                },
+                {
+                    display: "© Axelspace",
+                    description: "GRUS画像"
+                }
+            ]
         } );
     }
-
 
     /**
      * カメラパラメータの初期化
@@ -422,7 +500,6 @@ class StandardUIViewer extends mapray.RenderCallback
             paramMap[key] = value;
         }
 
-        // const altitude = this._viewer.getElevation( latitude, longitude );
         const altitude = paramMap["a"] !== undefined ? paramMap["a"] : 8000.0;
         const range    = paramMap["r"] !== undefined ? paramMap["r"] : 1000.0;
         const tilt     = paramMap["t"] !== undefined ? paramMap["t"] : 0.0;
@@ -458,6 +535,7 @@ class StandardUIViewer extends mapray.RenderCallback
         const canvas = this.viewer.canvas_element;
 
         this._onBlur = this._onBlur.bind( this );
+        this._onCanvasBlur = this._onCanvasBlur.bind( this );
         this._onMouseDown = this._onMouseDown.bind( this );
         this._onMouseMove = this._onMouseMove.bind( this );
         this._onMouseUp = this._onMouseUp.bind( this );
@@ -465,8 +543,10 @@ class StandardUIViewer extends mapray.RenderCallback
         this._onKeyDown = this._onKeyDown.bind( this );
         this._onKeyUp = this._onKeyUp.bind( this );
         this._onHashChange = this._onHashChange.bind( this );
+        this._onContextMenu = this._onContextMenu.bind( this );
 
         window.addEventListener( "blur", this._onBlur, { passive: false } );
+        canvas.addEventListener( "blur", this._onCanvasBlur, { passive: true } );
         canvas.addEventListener( "mousedown", this._onMouseDown, { passive: true } );
         canvas.addEventListener( "mousemove", this._onMouseMove, { passive: true } );
         document.addEventListener( "mousemove", this._onMouseMove, { capture: true } );
@@ -475,6 +555,7 @@ class StandardUIViewer extends mapray.RenderCallback
         canvas.addEventListener( "wheel", this._onMouseWheel, { passive : false } );
         canvas.addEventListener( "keydown", this._onKeyDown, { capture: false, passive: false } );
         canvas.addEventListener( "keyup", this._onKeyUp, { passive: true } );
+        canvas.addEventListener( "contextmenu", this._onContextMenu, { passive: false } );
         window.addEventListener( "hashchange", this._onHashChange, { passive: false } );
     }
 
@@ -486,6 +567,7 @@ class StandardUIViewer extends mapray.RenderCallback
     {
         const canvas = this.viewer.canvas_element;
         window.removeEventListener( "blur", this._onBlur, { passive: false } as EventListenerOptions );
+        canvas.removeEventListener( "blur", this._onCanvasBlur, { passive: true } as EventListenerOptions );
         canvas.removeEventListener( "mousedown", this._onMouseDown, { passive: true } as EventListenerOptions );
         canvas.removeEventListener( "mousemove", this._onMouseMove, { passive: true } as EventListenerOptions );
         document.removeEventListener( "mousemove", this._onMouseMove, { capture: true } as EventListenerOptions );
@@ -494,6 +576,7 @@ class StandardUIViewer extends mapray.RenderCallback
         canvas.removeEventListener( "wheel", this._onMouseWheel, { passive : false } as EventListenerOptions );
         canvas.removeEventListener( "keydown", this._onKeyDown, { capture: false, passive: false } as EventListenerOptions );
         canvas.removeEventListener( "keyup", this._onKeyUp, { passive: true } as EventListenerOptions );
+        canvas.removeEventListener( "contextmenu", this._onContextMenu, { passive: false } as EventListenerOptions );
         window.removeEventListener( "hashchange", this._onHashChange, { passive: false } as EventListenerOptions );
     }
 
@@ -519,11 +602,11 @@ class StandardUIViewer extends mapray.RenderCallback
      * フレームレンダリング前の処理
      *
      * - 値の計算
-     *   - [[updateTranslation]]：longitude, latitude, heightの計算
-     *   - [[updateRotation]]：roll, pitch, yawの計算
+     *   - {@link updateTranslation}：longitude, latitude, heightの計算
+     *   - {@link updateRotation}：roll, pitch, yawの計算
      * - 値の適用
-     *   - [[updateClipPlane]]：near, farの更新
-     *   - [[updateCamera]]：カメラ姿勢を
+     *   - {@link updateClipPlane}：near, farの更新
+     *   - {@link updateCamera}：カメラ姿勢を
      *
      * ただし、フライカメラが動作している間は上記処理は停止されます。
      *
@@ -545,13 +628,19 @@ class StandardUIViewer extends mapray.RenderCallback
                 this.updateFovy();                      // 画角変更
             }
 
-            const groundElevation = this.viewer.getElevation( this._camera_parameter.latitude, this._camera_parameter.longitude );
+            GEO_POINT_BUF.longitude = this._camera_parameter.longitude;
+            GEO_POINT_BUF.latitude = this._camera_parameter.latitude;
+            const groundElevation = this.viewer.getElevation( GEO_POINT_BUF, true );
 
             this._correctAltitude( groundElevation ); // カメラ拘束条件を適用
 
             // この時点でカメラ位置・方向が確定
 
+            this._is_underground = this._camera_parameter.height < groundElevation + StandardUIViewer.ALTITUDE_RANGE.min;
+
             this.updateClipPlane( groundElevation ); // クリップ範囲の更新
+
+            this.onUpdateCameraParameter(); // カメラパラメータ更新後の処理
 
             this.updateCamera(); // カメラパラメータを適用
         }
@@ -567,7 +656,8 @@ class StandardUIViewer extends mapray.RenderCallback
         const mat1 = this._buf_matrix1;
         const mat2 = this._buf_matrix2;
 
-        const camera_geoPoint = new GeoPoint( this._camera_parameter.longitude, this._camera_parameter. latitude, this._camera_parameter.height );
+        // 補正された高度を利用する
+        const camera_geoPoint = new GeoPoint( this._camera_parameter.longitude, this._camera_parameter.latitude, this._camera_parameter.clamped_height );
 
         const pitch_matrix = GeoMath.rotation_matrix( [1, 0, 0], this._camera_parameter.pitch, mat1 ); // using => mat1
         const yaw_matrix   = GeoMath.rotation_matrix( [0, 0, 1], this._camera_parameter.yaw, mat2 ); // using => mat1, mat2
@@ -591,13 +681,13 @@ class StandardUIViewer extends mapray.RenderCallback
      */
     private _updateURLHash(): void
     {
-      if ( !this._update_url_hash || this._operation_mode !== StandardUIViewer.OperationMode.NONE ) {
+      if ( !this._update_url_hash || this._hasPendingInput() ) {
           return;
       }
       const changed = (
           ( this._last_camera_parameter.latitude !== this._camera_parameter.latitude ) ||
           ( this._last_camera_parameter.longitude !== this._camera_parameter.longitude ) ||
-          ( this._last_camera_parameter.height !== this._camera_parameter.height ) ||
+          ( this._last_camera_parameter.clamped_height !== this._camera_parameter.clamped_height ) ||
           ( this._last_camera_parameter.pitch !== this._camera_parameter.pitch ) ||
           ( this._last_camera_parameter.yaw !== this._camera_parameter.yaw )
       );
@@ -605,7 +695,7 @@ class StandardUIViewer extends mapray.RenderCallback
           const new_hash = this.createCameraParameterHash();
           this._last_camera_parameter.latitude = this._camera_parameter.latitude;
           this._last_camera_parameter.longitude = this._camera_parameter.longitude;
-          this._last_camera_parameter.height = this._camera_parameter.height;
+          this._last_camera_parameter.clamped_height = this._camera_parameter.clamped_height;
           this._last_camera_parameter.pitch = this._camera_parameter.pitch;
           this._last_camera_parameter.yaw = this._camera_parameter.yaw;
 
@@ -628,19 +718,16 @@ class StandardUIViewer extends mapray.RenderCallback
 
         // 注視点
         // 画面中央を移動基準にする
-        const canvas = viewer.canvas_element;
-        const center_position = GeoMath.createVector2( [canvas.width / 2, canvas.height / 2] );
+        const center_position = GeoMath.createVector2( this._canvasCenter() );
 
         // レイと地表の交点を求める
-        const pickResult = viewer.pick( center_position );
+        const pickResult = viewer.pick( center_position, { get_b3d_detail: false } );
         if ( !pickResult ) {
             return undefined;
         }
         const cross_point = pickResult.position;
         const cross_geoPoint = new mapray.GeoPoint();
         cross_geoPoint.setFromGocs( cross_point );
-        cross_geoPoint.altitude = viewer.getElevation( cross_geoPoint.latitude, cross_geoPoint.longitude );
-        cross_geoPoint.getAsGocs( cross_point );
 
         // カメラ位置と交点の距離を求める
         const camera = viewer.camera;
@@ -688,12 +775,43 @@ class StandardUIViewer extends mapray.RenderCallback
      */
     private _correctAltitude( groundElevation: number ): void
     {
-        this._camera_parameter.height = GeoMath.clamp( this._camera_parameter.height, groundElevation + this._altitude_range.min, groundElevation + this._altitude_range.max );
+        this._camera_parameter.clamped_height = GeoMath.clamp( this._camera_parameter.height, groundElevation + this._altitude_range.min, groundElevation + this._altitude_range.max );
     }
 
 
     /**
-     * @internal
+     * 地下部分が視界に入るかを判定する（近似的な計算）。
+     *
+     * カメラ位置が地表面より下である場合と、地表面からカメラ位置までの距離が 2m 以下である場合に `true` を返します。
+     *
+     * @see {@link setCameraAltitudeRange}
+     * @experimental
+     */
+    isUnderground(): boolean
+    {
+        return this._is_underground;
+    }
+
+
+    /**
+     * カメラパラメータが確定してから呼ばれる
+     *
+     * @experimental
+     */
+    protected onUpdateCameraParameter(): void
+    {
+        if ( this._is_underground ) {
+            this.viewer.setGroundBackSideVisibility( true );
+            this.viewer.setGroundEdgeVisibility( false );
+        }
+        else {
+            this.viewer.setGroundBackSideVisibility( false );
+            this.viewer.setGroundEdgeVisibility( true );
+        }
+    }
+
+
+    /**
      * カメラ高度の移動可能範囲を指定します
      * 
      * @param min 下限
@@ -705,7 +823,9 @@ class StandardUIViewer extends mapray.RenderCallback
         this._altitude_range.min = min;
         this._altitude_range.max = max;
 
-        const groundElevation = this.viewer.getElevation( this._camera_parameter.latitude, this._camera_parameter.longitude );
+        GEO_POINT_BUF.longitude = this._camera_parameter.longitude;
+        GEO_POINT_BUF.latitude = this._camera_parameter.latitude;
+        const groundElevation = this.viewer.getElevation( GEO_POINT_BUF );
         this._correctAltitude( groundElevation );
     }
 
@@ -755,6 +875,67 @@ class StandardUIViewer extends mapray.RenderCallback
 
 
     /**
+     * 回転中心をスクリーン座標から決める。
+     *
+     * pick (地形・建物等への正確なヒット) を第一候補、外れた場合は視線と地球楕円体
+     * (海面高度の球近似) の交点をフォールバックにする。空をクリックした等でどちらも
+     * 取れないときは、そのドラッグを自由回転 (FREE_ROTATE) に切り替える。
+     * 中心が無いままだと {@link updateRotation} がドラッグ量を毎フレーム捨てて
+     * 「ドラッグしてもカメラが動かない」状態になるため。
+     */
+    private _setRotateCenterFromScreen( screen_position: [x: number, y: number] ): void
+    {
+        const pickResult = this.viewer.pick( screen_position, { get_b3d_detail: false } );
+        this._rotate_center = pickResult
+            ? pickResult.position
+            : this._rayEllipsoidIntersection( screen_position );
+        if ( !this._rotate_center ) {
+            this._operation_mode = StandardUIViewer.OperationMode.FREE_ROTATE;
+        }
+    }
+
+
+    /**
+     * スクリーン座標の視線と地球楕円体 (海面高度の球近似) の交点 (GOCS) を求める。
+     * 前方に交点がない場合は undefined。
+     */
+    private _rayEllipsoidIntersection( screen_position: [x: number, y: number] ): mapray.Vector3 | undefined
+    {
+        const ray = this.viewer.camera.getRay( GeoMath.createVector2( screen_position ) );
+        const r   = GeoMath.EARTH_RADIUS;
+        const b   = GeoMath.dot3( ray.position, ray.direction );
+        const c   = GeoMath.lengthSquared3( ray.position ) - r * r;
+        const d   = b * b - c;
+        if ( d < 0.0 ) return undefined;      // 球と交差しない (空方向)
+        const t = -b - Math.sqrt( d );
+        if ( t <= 0.0 ) return undefined;     // 交点がカメラの背後 (地平線より上を向いている)
+        return GeoMath.createVector3([
+            ray.position[0] + ray.direction[0] * t,
+            ray.position[1] + ray.direction[1] * t,
+            ray.position[2] + ray.direction[2] * t,
+        ]);
+    }
+
+
+    /**
+     * canvas のフォーカスが外れた時のイベント
+     *
+     * keyup は canvas にしか来ないので、フォーカスがドキュメント内の他の要素へ
+     * 移ると押しっぱなしの速度が解除されないまま残る。window の blur は
+     * ドキュメント内のフォーカス移動では発火しないため、これを拾う必要がある。
+     *
+     * マウスの状態は document の mouseup で解除されるので触らない。ここで
+     * _resetEventParameter を呼ぶと、ボタンを押したままフォーカスが外れた
+     * ときに進行中のジェスチャが中断される
+     */
+    private _onCanvasBlur(): void
+    {
+        this._key_velocity.forward = 0;
+        this._key_velocity.yaw = 0;
+    }
+
+
+    /**
      * マウスを押した時のイベント
      *
      * @param point 要素上の座標
@@ -762,8 +943,6 @@ class StandardUIViewer extends mapray.RenderCallback
      */
     onMouseDown( point: [x: number, y: number], event: MouseEvent ): void
     {
-        const viewer = this.viewer;
-
         this._mouse_down_position = point;
         this._pre_mouse_position = point;
 
@@ -771,9 +950,7 @@ class StandardUIViewer extends mapray.RenderCallback
         if ( event.button === 0 ) {
             if ( event.shiftKey ) {
                 this._operation_mode = StandardUIViewer.OperationMode.ROTATE;
-
-                const pickResult = viewer.pick( this._mouse_down_position );
-                this._rotate_center = pickResult ? pickResult.position : undefined;
+                this._setRotateCenterFromScreen( this._mouse_down_position );
             }
             else if ( event.ctrlKey ) {
                 this._operation_mode = StandardUIViewer.OperationMode.FREE_ROTATE;
@@ -785,9 +962,7 @@ class StandardUIViewer extends mapray.RenderCallback
         // 中ボタン
         else if ( event.button === 1 ) {
             this._operation_mode = StandardUIViewer.OperationMode.ROTATE;
-
-            const pickResult = viewer.pick( this._mouse_down_position );
-            this._rotate_center = pickResult ? pickResult.position : undefined;
+            this._setRotateCenterFromScreen( this._mouse_down_position );
         }
         // 右ボタン
         else if ( event.button === 2 ) {
@@ -796,6 +971,17 @@ class StandardUIViewer extends mapray.RenderCallback
                     StandardUIViewer.OperationMode.EYE_TRANSLATE
             );
         }
+    }
+
+
+    /**
+     * 右クリックメニューを無効化するイベント
+     *
+     * @param event  マウスイベントデータ
+     */
+    private _onContextMenu( event: MouseEvent ): void
+    {
+        event.preventDefault();
     }
 
 
@@ -929,62 +1115,42 @@ class StandardUIViewer extends mapray.RenderCallback
             // [c] 画角の拡大
             case "c":
             case "C":
-                this._operation_mode = StandardUIViewer.OperationMode.CHANGE_FOVY;
                 this._fovy_key = 1;
                 break;
 
             // [z] 画角の縮小
             case "z":
             case "Z":
-                this._operation_mode = StandardUIViewer.OperationMode.CHANGE_FOVY;
                 this._fovy_key = -1;
                 break;
 
             // [x] 画角の初期化
             case "x":
             case "X":
-                this._camera_parameter.fov = this._default_fov
+                this._camera_parameter.fov = this._default_fov;
                 break;
 
             // ↑ 前進
-            case "ArrowUp": {
+            case "ArrowUp":
                 event.preventDefault();
-
-                // 画面中央を移動基準にする
-                const canvas = this.viewer.canvas_element;
-                const mouse_position = [canvas.width / 2, canvas.height / 2] as [x: number, y: number];
-                this._mouse_down_position = mouse_position;
-
-                this._translate_drag[1] = 100;
-                this._key_mode = true;
-            } break;
+                this._key_velocity.forward = KEY_VELOCITY;
+                break;
 
             // ↓ 後退
-            case "ArrowDown": {
+            case "ArrowDown":
                 event.preventDefault();
-
-                // 画面中央を移動基準にする
-                const canvas = this.viewer.canvas_element;
-                const mouse_position = [canvas.width / 2, canvas.height / 2] as [x: number, y: number];
-                this._mouse_down_position = mouse_position;
-
-                this._translate_drag[1] = -100;
-                this._key_mode = true;
-            } break;
+                this._key_velocity.forward = -KEY_VELOCITY;
+                break;
 
             // ← 左回転
             case "ArrowLeft":
                 event.preventDefault();
-                // 画面中央を移動基準にする
-                this._free_rotate_drag[0] = 100;
-                this._key_mode = true;
+                this._key_velocity.yaw = KEY_VELOCITY;
                 break;
 
             case "ArrowRight":
-                // 画面中央を移動基準にする
                 event.preventDefault();
-                this._free_rotate_drag[0] = -100;
-                this._key_mode = true;
+                this._key_velocity.yaw = -KEY_VELOCITY;
                 break;
         }
     }
@@ -1006,49 +1172,24 @@ class StandardUIViewer extends mapray.RenderCallback
     {
         switch ( event.key )
         {
-            // [c] 画角の拡大
+            // [c] 画角の拡大 / [z] 画角の縮小
             case "c":
             case "C":
-                this._operation_mode = StandardUIViewer.OperationMode.NONE;
-                this._fovy_key = 0;
-                break;
-
-            // [z] 画角の縮小
             case "z":
             case "Z":
-                this._operation_mode = StandardUIViewer.OperationMode.NONE;
                 this._fovy_key = 0;
                 break;
 
-            // ↑ 前進
+            // ↑ 前進 / ↓ 後退
             case "ArrowUp":
-                this._operation_mode = StandardUIViewer.OperationMode.NONE;
-                this._translate_drag[1] = 0;
-
-                this._key_mode = false;
-                break;
-
-            // ↓ 後退
             case "ArrowDown":
-                this._operation_mode = StandardUIViewer.OperationMode.NONE;
-                this._translate_drag[1] = 0;
-
-                this._key_mode = false;
+                this._key_velocity.forward = 0;
                 break;
 
-            // ← 左回転
+            // ← 左回転 / → 右回転
             case "ArrowLeft":
-                this._operation_mode = StandardUIViewer.OperationMode.NONE;
-                this._free_rotate_drag[0] = 0;
-
-                this._key_mode = false;
-                break;
-
             case "ArrowRight":
-                this._operation_mode = StandardUIViewer.OperationMode.NONE;
-                this._free_rotate_drag[0] = 0;
-
-                this._key_mode = false;
+                this._key_velocity.yaw = 0;
                 break;
         }
     }
@@ -1082,7 +1223,44 @@ class StandardUIViewer extends mapray.RenderCallback
         this._height_drag[0] = 0;
         this._height_drag[1] = 0;
 
+        this._translate_eye_drag[0] = 0;
+        this._translate_eye_drag[1] = 0;
+
+        this._zoom_wheel = 0;
+        this._fovy_key = 0;
+
+        // 押しっぱなしのキーは OS のリピートが次の keydown で復帰させる
+        this._key_velocity.forward = 0;
+        this._key_velocity.yaw = 0;
+
+        this._translate_grab = undefined;
+
         this._operation_mode = StandardUIViewer.OperationMode.NONE;
+    }
+
+
+    private _hasPendingInput(): boolean
+    {
+        return (
+            this._operation_mode !== StandardUIViewer.OperationMode.NONE ||
+            this._key_velocity.forward !== 0 ||
+            this._key_velocity.yaw !== 0
+        );
+    }
+
+
+    private _cameraPosition(): mapray.Vector3
+    {
+        const view_to_gocs = this.viewer.camera.view_to_gocs;
+        return GeoMath.createVector3( [view_to_gocs[12], view_to_gocs[13], view_to_gocs[14]] );
+    }
+
+
+    /** pick と getRay は CSS ピクセルを取るので、バッファ画素の canvas.width は使えない */
+    private _canvasCenter(): [x: number, y: number]
+    {
+        const canvas = this.viewer.canvas_element;
+        return [canvas.clientWidth / 2, canvas.clientHeight / 2];
     }
 
 
@@ -1091,52 +1269,45 @@ class StandardUIViewer extends mapray.RenderCallback
      */
     protected updateTranslation( delta_time: number ): void
     {
+        if ( this._operation_mode === StandardUIViewer.OperationMode.TRANSLATE && this._updateGrabbedTranslation() ) {
+            return;
+        }
+
         const viewer = this.viewer;
 
-        if ( this._translate_drag[0] !== 0 || this._translate_drag[1] !== 0 ) {
-            if ( this._key_mode ) {
-                this._translate_drag[0] *= delta_time;
-                this._translate_drag[1] *= delta_time;
-            }
+        const drag_x = this._translate_drag[0];
+        const drag_y = this._translate_drag[1] + this._key_velocity.forward * delta_time;
 
-            const camera = viewer.camera;
-            const pickResult_start = viewer.pick( this._mouse_down_position );
+        if ( drag_x !== 0 || drag_y !== 0 ) {
+            // ジェスチャ中に画面中央へ移すと、次の mousemove が掴みとの差分ぶん跳ぶ
+            const dragging = this._operation_mode !== StandardUIViewer.OperationMode.NONE;
+            const origin = dragging ? this._mouse_down_position : this._canvasCenter();
 
-            const end_mouse_position = GeoMath.createVector2([
-                    this._mouse_down_position[0] + this._translate_drag[0],
-                    this._mouse_down_position[1] + this._translate_drag[1]
-            ]);
-            const ray = camera.getCanvasRay( end_mouse_position );
-            const pickResult_end = viewer.pick( end_mouse_position );
+            const end_mouse_position: [x: number, y: number] = [origin[0] + drag_x, origin[1] + drag_y];
 
-            if ( !pickResult_start || !pickResult_end ) {
+            let start_spherical_position: mapray.GeoPoint;
+            let end_spherical_position: mapray.GeoPoint;
+
+            // 左ドラッグ中は掴んだときの解き方を使う。毎フレーム pick し直すと、手前へ引く途中で架線などカメラより高い点に触れた瞬間に解き方が変わる
+            const grab = this._translate_grab ?? this._grabForTranslation( origin );
+            if ( grab.method === "look" ) {
                 return;
             }
-            const start_position =  pickResult_start.position;
-            const end_position = pickResult_end.position;
-
-            const start_spherical_position = new mapray.GeoPoint();
-            start_spherical_position.setFromGocs( start_position );
-
-            const end_spherical_position = new mapray.GeoPoint();
-            end_spherical_position.setFromGocs( end_position );
-
-            // 球とレイの交点計算
-            const variable_B = 2.0 * GeoMath.dot3( ray.position, ray.direction );
-            const variable_C = GeoMath.lengthSquared3( ray.position ) - Math.pow( start_spherical_position.altitude + GeoMath.EARTH_RADIUS, 2.0 );
-            const variable_D = variable_B * variable_B - 4.0 * variable_C;
-
-            // カメラより選択した場所の高度が高い、交点が取れない場合は補正しない
-            const flag = (
-                start_spherical_position.altitude < this._camera_parameter.height &&
-                end_spherical_position.altitude   < this._camera_parameter.height &&
-                variable_D >= 0
-            );
-            if ( flag ) {
-                const variable_t = 0.5 * ( -variable_B - Math.sqrt( variable_D ) );
-
-                GeoMath.add3( GeoMath.scale3( variable_t, ray.direction, end_position ), ray.position, end_position );
-                end_spherical_position.setFromGocs( end_position );
+            if ( grab.method === "pan" ) {
+                const points = this._panPointsOnSphere( origin, end_mouse_position, grab.altitude, grab.min_grazing_angle );
+                if ( !points ) {
+                    return;
+                }
+                [start_spherical_position, end_spherical_position] = points;
+            }
+            else {
+                // カメラより高い点は、キーでは strafe せず両端の pick の差で動かす
+                const pickResult_end = viewer.pick( end_mouse_position, { get_b3d_detail: false } );
+                if ( !pickResult_end ) {
+                    return;
+                }
+                start_spherical_position = new mapray.GeoPoint().setFromGocs( grab.position );
+                end_spherical_position = new mapray.GeoPoint().setFromGocs( pickResult_end.position );
             }
 
             const delta_latitude = end_spherical_position.latitude - start_spherical_position.latitude;
@@ -1151,9 +1322,256 @@ class StandardUIViewer extends mapray.RenderCallback
             this._translate_drag[0] = 0;
             this._translate_drag[1] = 0;
 
-            // マウスダウンの位置を更新する
-            this._mouse_down_position = this._pre_mouse_position
+            if ( dragging ) {
+                this._mouse_down_position = this._pre_mouse_position;
+            }
         }
+    }
+
+
+    /**
+     * パンの起点と終点のカーソルが、掴んだ高度の球の上で指す位置
+     *
+     * 止めた後はカーソルの下が掴んだ点より奥になるので、起点も pick ではなく同じ制限をかけたレイで求める
+     *
+     * @returns カメラが球より下にあるとき、または下限をかけるレイが真上・真下を向いていて方位が決まらないときは undefined
+     */
+    private _panPointsOnSphere( origin: [x: number, y: number], end: [x: number, y: number], altitude: number, min_grazing_angle: number ): [mapray.GeoPoint, mapray.GeoPoint] | undefined
+    {
+        const camera = this.viewer.camera;
+        const origin_ray = camera.getRay( origin );
+
+        // getRay() の始点は近接平面上なので、終点のレイと共有する始点にはカメラ位置を使う
+        const eye = this._cameraPosition();
+        const radius = altitude + GeoMath.EARTH_RADIUS;
+        if ( GeoMath.length3( eye ) <= radius ) {
+            return undefined;
+        }
+
+        const start_hit = StandardUIViewer._intersectPanSphere( eye, origin_ray.direction, radius, min_grazing_angle, false );
+        let end_hit = StandardUIViewer._intersectPanSphere( eye, camera.getRay( end ).direction, radius, min_grazing_angle, false );
+
+        // 掴んだ点が 1° の線より手前だと、止めた先でカーソルの方位を使えば、カーソルの下に何もないまま掴んだ点より遠い
+        // 1° の線上の速さで横に動く。起点の方位のまま線まで下がるだけにする。掴んだ点がもっと浅ければ線は掴んだ点の距離にあり、
+        // 横に引くだけで画面端寄りのレイが線を越えるので、方位はカーソルに従わせる
+        if ( end_hit?.limited && min_grazing_angle >= PAN_MIN_GRAZING_ANGLE ) {
+            end_hit = StandardUIViewer._intersectPanSphere( eye, origin_ray.direction, radius, min_grazing_angle, true );
+        }
+
+        if ( !start_hit || !end_hit ) {
+            return undefined;
+        }
+
+        return [new mapray.GeoPoint().setFromGocs( start_hit.position ), new mapray.GeoPoint().setFromGocs( end_hit.position )];
+    }
+
+
+    /**
+     * パンで、カメラ位置からのレイと掴んだ高度の球との交点を求める
+     *
+     * 球に浅く当たるほど 1px あたりの移動量が発散し、球の水平線を越えると交点が取れなくなるので、
+     * 球に当たる角度が min_grazing_angle より浅いレイは、方位を保ったままその角度まで下げる
+     *
+     * @param eye               カメラ位置 (GOCS)
+     * @param direction         レイの向き
+     * @param radius            掴んだ高度の球の半径。eye より内側であること
+     * @param min_grazing_angle 球に当たる角度の下限 [度]
+     * @param on_limit          true なら下限より深いレイも、方位を保ったまま下限の角度にする
+     * @returns 交点と、レイを下限の角度にしたか。真上・真下を向いていて方位が決まらないときは undefined
+     */
+    private static _intersectPanSphere( eye: mapray.Vector3, direction: mapray.Vector3, radius: number, min_grazing_angle: number, on_limit: boolean ): { position: mapray.Vector3, limited: boolean } | undefined
+    {
+        const up = GeoMath.normalize3( eye, GeoMath.createVector3() );
+
+        // レイの水平成分の長さが limit を超えると、球に当たる角度が下限より浅くなる
+        const limit = radius * Math.cos( min_grazing_angle * GeoMath.DEGREE ) / GeoMath.length3( eye );
+
+        const vertical = GeoMath.dot3( direction, up );
+        const horizontal_length = Math.sqrt( Math.max( 1 - vertical * vertical, 0 ) );
+
+        const limited = on_limit || vertical >= 0 || horizontal_length > limit;
+        let ray_direction = direction;
+        if ( limited ) {
+            if ( horizontal_length === 0 ) {
+                return undefined;
+            }
+            const horizontal = GeoMath.sub3( direction, GeoMath.scale3( vertical, up, GeoMath.createVector3() ), GeoMath.createVector3() );
+            ray_direction = GeoMath.scale3( limit / horizontal_length, horizontal, horizontal );
+            GeoMath.sub3( ray_direction, GeoMath.scale3( Math.sqrt( 1 - limit * limit ), up, GeoMath.createVector3() ), ray_direction );
+        }
+
+        const variable_B = 2.0 * GeoMath.dot3( eye, ray_direction );
+        const variable_C = GeoMath.lengthSquared3( eye ) - radius * radius;
+        const variable_D = Math.max( variable_B * variable_B - 4.0 * variable_C, 0 );
+        const variable_t = 0.5 * ( -variable_B - Math.sqrt( variable_D ) );
+
+        const position = GeoMath.createVector3();
+        return { position: GeoMath.add3( GeoMath.scale3( variable_t, ray_direction, position ), eye, position ), limited };
+    }
+
+
+    /**
+     * レイが position を通る地心中心の球に当たる角度 [度]
+     */
+    private static _grazingAngle( direction: mapray.Vector3, position: mapray.Vector3 ): number
+    {
+        const up = GeoMath.normalize3( position, GeoMath.createVector3() );
+        return Math.asin( GeoMath.clamp( -GeoMath.dot3( direction, up ), 0, 1 ) ) / GeoMath.DEGREE;
+    }
+
+
+    /**
+     * 球の上を滑らせると不自然になる左ドラッグを、掴んだ瞬間の状況で解き分ける
+     *
+     * @returns このフレームを処理したら true。false なら従来の平行移動に任せる
+     */
+    private _updateGrabbedTranslation(): boolean
+    {
+        const drag_x = this._translate_drag[0];
+        const drag_y = this._translate_drag[1];
+
+        if ( !this._translate_grab ) {
+            // マウスが動く前でも ↑↓ が効いていれば掴む。でないと解き方が決まるまでの間だけ従来の平行移動が走る
+            if ( drag_x === 0 && drag_y === 0 && this._key_velocity.forward === 0 ) {
+                return false;
+            }
+            this._translate_grab = this._grabForTranslation( this._mouse_down_position );
+        }
+
+        const grab = this._translate_grab;
+        if ( grab.method === "pan" ) {
+            return false;
+        }
+
+        // 前進に当たる画面上の向きがないので、押しっぱなしの ↑↓ はこのジェスチャ中は効かせない
+        if ( drag_x === 0 && drag_y === 0 ) {
+            return true;
+        }
+
+        const origin = this._mouse_down_position;
+        const end_mouse_position: [x: number, y: number] = [origin[0] + drag_x, origin[1] + drag_y];
+
+        if ( grab.method === "strafe" ) {
+            this._strafe( grab.position, origin, end_mouse_position );
+        }
+        else {
+            this._look( origin, end_mouse_position );
+        }
+
+        this._translate_drag[0] = 0;
+        this._translate_drag[1] = 0;
+        this._mouse_down_position = this._pre_mouse_position;
+
+        return true;
+    }
+
+
+    /**
+     * 空は掴める面がないので向きを変える。カメラより高い面は水平移動では目線より下へ運べないので、画面と平行に動かす
+     */
+    private _grabForTranslation( screen_position: [x: number, y: number] ): NonNullable<StandardUIViewer["_translate_grab"]>
+    {
+        const pickResult = this.viewer.pick( screen_position, { get_b3d_detail: false } );
+        if ( !pickResult ) {
+            return { method: "look" };
+        }
+
+        const position = pickResult.position;
+        const altitude = new mapray.GeoPoint().setFromGocs( position ).altitude;
+        if ( altitude >= this._camera_parameter.clamped_height ) {
+            return { method: "strafe", position };
+        }
+
+        // 掴んだ時点で下限より浅ければその角度を下限にする。でないと手前へ引いても下限に届くまで動かない
+        const ray = this.viewer.camera.getRay( screen_position );
+        return { method: "pan", altitude, min_grazing_angle: Math.min( PAN_MIN_GRAZING_ANGLE, StandardUIViewer._grazingAngle( ray.direction, position ) ) };
+    }
+
+
+    /**
+     * 掴んだ点を通り視線に垂直な面の上で、掴んだ点がカーソルについてくるようにカメラを平行移動する
+     */
+    private _strafe( point: mapray.Vector3, from: [x: number, y: number], to: [x: number, y: number] ): void
+    {
+        const camera = this.viewer.camera;
+        const normal = camera.getRay( this._canvasCenter() ).direction;
+
+        const from_position = this._intersectPlane( from, point, normal );
+        const to_position = this._intersectPlane( to, point, normal );
+        if ( !from_position || !to_position ) {
+            return;
+        }
+
+        const eye = this._cameraPosition();
+        GeoMath.add3( eye, GeoMath.sub3( from_position, to_position, to_position ), eye );
+
+        const eye_spherical_position = new mapray.GeoPoint().setFromGocs( eye );
+        this._camera_parameter.latitude  = eye_spherical_position.latitude;
+        this._camera_parameter.longitude = eye_spherical_position.longitude;
+        this._camera_parameter.height    = eye_spherical_position.altitude;
+    }
+
+
+    private _intersectPlane( screen_position: [x: number, y: number], point: mapray.Vector3, normal: mapray.Vector3 ): mapray.Vector3 | undefined
+    {
+        const ray = this.viewer.camera.getRay( screen_position );
+
+        const denominator = GeoMath.dot3( ray.direction, normal );
+        if ( denominator <= 0 ) {
+            return undefined;
+        }
+
+        const t = ( GeoMath.dot3( point, normal ) - GeoMath.dot3( ray.position, normal ) ) / denominator;
+        if ( t <= 0 ) {
+            return undefined;
+        }
+
+        const position = GeoMath.createVector3();
+        return GeoMath.add3( GeoMath.scale3( t, ray.direction, position ), ray.position, position );
+    }
+
+
+    /**
+     * 掴んだ空の方向がカーソルの下に残るように、カメラの向きだけを変える
+     */
+    private _look( from: [x: number, y: number], to: [x: number, y: number] ): void
+    {
+        const camera = this.viewer.camera;
+        const view_to_gocs = camera.view_to_gocs;
+        // 列 0, 1, 2 がカメラ位置の東・北・上
+        const frame = new mapray.GeoPoint().setFromGocs( this._cameraPosition() ).getMlocsToGocsMatrix( GeoMath.createMatrix() );
+
+        const project = ( d: mapray.Vector3, m: mapray.Matrix ): [x: number, y: number, z: number] => [
+            d[0] * m[0] + d[1] * m[1] + d[2] * m[2],
+            d[0] * m[4] + d[1] * m[5] + d[2] * m[6],
+            d[0] * m[8] + d[1] * m[9] + d[2] * m[10],
+        ];
+        const target = project( camera.getRay( from ).direction, frame );
+        const view_ray = project( camera.getRay( to ).direction, view_to_gocs );
+
+        // 方位角と仰角の差を別々に足すと、画面中央を外れた斜めのドラッグでは yaw と pitch の回転が可換でない分だけずれ、
+        // ずれが 1 フレームの移動量で変わる。updateCamera() の向き Rz(yaw) Rx(pitch) で view_ray が target に重なる角を直接解く。
+        // Rz は上の成分を変えないので、pitch は view_ray[1] sin(pitch) + view_ray[2] cos(pitch) = target[2] だけで決まる
+        const parameter = this._camera_parameter;
+        const current_pitch = parameter.pitch * GeoMath.DEGREE;
+        const wrapNearCurrent = ( angle: number ) => angle - 2 * Math.PI * Math.floor( ( angle - current_pitch ) / ( 2 * Math.PI ) + 0.5 );
+
+        const amplitude = Math.hypot( view_ray[1], view_ray[2] );
+        const phase = Math.atan2( view_ray[2], view_ray[1] );
+        const sine = Math.asin( GeoMath.clamp( target[2] / amplitude, -1, 1 ) );
+        const pitch_a = wrapNearCurrent( sine - phase );
+        const pitch_b = wrapNearCurrent( Math.PI - sine - phase );
+        const solved_pitch = Math.abs( pitch_a - current_pitch ) <= Math.abs( pitch_b - current_pitch ) ? pitch_a : pitch_b;
+
+        parameter.pitch = this._clampFreePitch( solved_pitch / GeoMath.DEGREE );
+
+        const pitch = parameter.pitch * GeoMath.DEGREE;
+        const pitched_x = view_ray[0];
+        const pitched_y = view_ray[1] * Math.cos( pitch ) - view_ray[2] * Math.sin( pitch );
+        const yaw = ( Math.atan2( target[1], target[0] ) - Math.atan2( pitched_y, pitched_x ) ) / GeoMath.DEGREE;
+
+        const delta_yaw = yaw - parameter.yaw;
+        parameter.yaw += delta_yaw - 360 * Math.floor( delta_yaw / 360 + 0.5 );
     }
 
 
@@ -1199,7 +1617,8 @@ class StandardUIViewer extends mapray.RenderCallback
 
         let rotated_direction = this.rotateVector( camera_direction, rotate_axis, yaw );
 
-        const after_pitch = GeoMath.clamp( this._camera_parameter.pitch + pitch, 0, 90 );
+        // pitch: 0=直下, 90=水平, 180=天頂。空を見上げられるよう上限は 180 (自由回転と揃える)。
+        const after_pitch = GeoMath.clamp( this._camera_parameter.pitch + pitch, 0, 180 );
 
         if ( after_pitch !== this._camera_parameter.pitch ) {
             rotate_axis[0] = camera.view_to_gocs[0];
@@ -1229,26 +1648,28 @@ class StandardUIViewer extends mapray.RenderCallback
      */
     private updateFreeRotation( delta_time: number ): void
     {
-        if ( this._free_rotate_drag[0] === 0 && this._free_rotate_drag[1] === 0 ) {
+        const key_yaw = this._key_velocity.yaw * delta_time;
+
+        if ( this._free_rotate_drag[0] === 0 && this._free_rotate_drag[1] === 0 && key_yaw === 0 ) {
             return;
         }
 
-        if ( this._key_mode ) {
-            this._free_rotate_drag[0] *= delta_time;
-            this._free_rotate_drag[1] *= delta_time;
-        }
-
         // カメラ自身を回転
-        const yaw = this._free_rotate_drag[0] / 10.0;
+        const yaw = ( this._free_rotate_drag[0] + key_yaw ) / 10.0;
         const pitch = this._free_rotate_drag[1] / 10.0;
 
-        const after_pitch = GeoMath.clamp( this._camera_parameter.pitch + pitch, 0, 90 );
-
         this._camera_parameter.yaw += yaw;
-        this._camera_parameter.pitch = after_pitch;
+        this._camera_parameter.pitch = this._clampFreePitch( this._camera_parameter.pitch + pitch );
 
         this._free_rotate_drag[0] = 0;
         this._free_rotate_drag[1] = 0;
+    }
+
+
+    /** pitch: 0=直下, 90=水平, 180=天頂。空を見上げられるよう上限は 180 (中心回転と揃える)。 */
+    private _clampFreePitch( pitch: number ): number
+    {
+        return GeoMath.clamp( pitch, 0, 180 );
     }
 
 
@@ -1263,7 +1684,9 @@ class StandardUIViewer extends mapray.RenderCallback
 
         const height_drag = this._height_drag[1];
 
-        const factor = GeoMath.gudermannian( ( this._camera_parameter.height - 50000 ) / 10000 ) + Math.PI / 2;
+        const factor = this._is_underground ?
+            GeoMath.gudermannian( ( 50000 - this._camera_parameter.height ) / 10000 ) + Math.PI / 2:
+            GeoMath.gudermannian( ( this._camera_parameter.height - 50000 ) / 10000 ) + Math.PI / 2;
         const delta_height = height_drag * 100 * factor;
 
         this._camera_parameter.height += delta_height;
@@ -1296,18 +1719,18 @@ class StandardUIViewer extends mapray.RenderCallback
         const camera = viewer.camera;
 
         // 移動中心
-        const pickResult = viewer.pick( this._mouse_down_position );
+        const pickResult = viewer.pick( this._mouse_down_position, { get_b3d_detail: false } );
 
         let translation_center: mapray.Vector3;
         if ( pickResult ) {
             translation_center = pickResult.position;
         }
         else {
-            if ( zoom < 1.0 ) {
+            if ( !this._is_underground && zoom < 1.0 ) {
                 return;
             }
-            const pivot_distance = this._min_zoom_limit;
-            const ray = camera.getCanvasRay( this._mouse_down_position );
+            const pivot_distance = this._is_underground ? 1000 : this._min_zoom_limit;
+            const ray = camera.getRay( this._mouse_down_position );
 
             translation_center = GeoMath.createVector3( [
                 ray.position[0] + ray.direction[0] * pivot_distance,
@@ -1315,9 +1738,6 @@ class StandardUIViewer extends mapray.RenderCallback
                 ray.position[2] + ray.direction[2] * pivot_distance,
             ] );
         }
-
-        const center_spherical_position = new mapray.GeoPoint();
-        center_spherical_position.setFromGocs( translation_center );
 
         const translation_vector = GeoMath.createVector3();
         translation_vector[0] = translation_center[0] - camera.view_to_gocs[12];
@@ -1336,23 +1756,18 @@ class StandardUIViewer extends mapray.RenderCallback
         const new_camera_spherical_position = new mapray.GeoPoint();
         new_camera_spherical_position.setFromGocs( new_camera_gocs_position );
 
-        const elevation = viewer.getElevation( new_camera_spherical_position.latitude, new_camera_spherical_position.longitude );
+        const elevation = viewer.getElevation( new_camera_spherical_position );
         const clamp_pos = (
             (elevation + this._altitude_range.min) > new_camera_spherical_position.altitude ? elevation + this._altitude_range.min:
             (elevation + this._altitude_range.max) < new_camera_spherical_position.altitude ? elevation + this._altitude_range.max:
             undefined
         );
 
-        if ( clamp_pos ) {
-            // fix_altitude だけ高さを変更する。
-            const fix_altitude = new_camera_spherical_position.altitude - clamp_pos;
-            const up = center_spherical_position.getUpwardVector( GeoMath.createVector3() );
-            const translation_vector_length = GeoMath.length3( translation_vector );
-            const up_dot_dir = GeoMath.dot3( translation_vector, up ) / translation_vector_length;
-            GeoMath.scale3( 1 - (fix_altitude / up_dot_dir / translation_vector_length), translation_vector, translation_vector );
-
-            GeoMath.sub3( translation_center, translation_vector, new_camera_gocs_position );
-            new_camera_spherical_position.setFromGocs( new_camera_gocs_position );
+        if ( clamp_pos !== undefined ) {
+            // 視線方向に沿って戻すと、高度の下限に達したあとは移動中心とカメラを結ぶ直線が下限と
+            // カメラの位置でしか交わらず前に進めなくなる。視線が水平に近いと戻す量も発散する。
+            // そのため緯度経度はそのままにして高さだけを合わせる。
+            new_camera_spherical_position.altitude = clamp_pos;
         }
         this._camera_parameter.latitude = new_camera_spherical_position.latitude;
         this._camera_parameter.longitude = new_camera_spherical_position.longitude;
@@ -1387,7 +1802,7 @@ class StandardUIViewer extends mapray.RenderCallback
         return {
             longitude: parameter.longitude,
             latitude: parameter.latitude,
-            height: parameter.height,
+            height: parameter.clamped_height
         };
     }
 
@@ -1405,6 +1820,9 @@ class StandardUIViewer extends mapray.RenderCallback
 
         // 最低高度補正
         this._camera_parameter.height = GeoMath.clamp( this._camera_parameter.height, this._altitude_range.min, this._altitude_range.max );
+
+        // strafe の掴みは移動前の世界座標なので、ジェスチャ中に飛ばされたら持ち越さない
+        this._translate_grab = undefined;
     }
 
 
@@ -1606,11 +2024,11 @@ class StandardUIViewer extends mapray.RenderCallback
     /**
      * レイヤの削除
      *
-     * @param index    レイヤ番号
+     * @param indexOrLayer    レイヤ番号またはレイヤインスタンス
      */
-    removeLayer( index: number ): void
+    removeLayer( indexOrLayer: number | mapray.Layer )
     {
-        this.viewer.layers.remove( index );
+        this.viewer.layers.remove( indexOrLayer );
     }
 
 
@@ -1849,17 +2267,17 @@ class StandardUIViewer extends mapray.RenderCallback
         // [アニメーションに利用する途中と最終の位置情報]
         // カメラの最終地点を計算
         const fly_iscs_end = this._getOffsetPoint( target_iscs_end.longitude, target_iscs_end.latitude, end_from_lookat, 0, new GeoPoint() );
-        fly_iscs_end.altitude = viewer.getElevation( fly_iscs_end.latitude, fly_iscs_end.longitude ) + end_altitude;
+        fly_iscs_end.altitude = viewer.getElevation( fly_iscs_end ) + end_altitude;
 
         if ( options.target_clamp ?? true ) {
-            target_iscs_end.altitude = viewer.getElevation( target_iscs_end.latitude, target_iscs_end.longitude );
+            target_iscs_end.altitude = viewer.getElevation( target_iscs_end );
         }
         const target_angle = this._getLookAtAngle( fly_iscs_end, target_iscs_end );
 
         // 途中点
         const from = new GeoPoint( fly_iscs_start.longitude, fly_iscs_start.latitude, 0 );
         const to = new GeoPoint( target_iscs_end.longitude, target_iscs_end.latitude, 0 );
-        const height = Math.min( from.getGeographicalDistance(to), MAX_HEIGHT );
+        const height = Math.min( from.getGeographicDistanceTo(to), MAX_HEIGHT );
         const max_altitude = fly_iscs_end.altitude + height;
 
         const start_top = new GeoPoint();
@@ -1913,34 +2331,26 @@ class StandardUIViewer extends mapray.RenderCallback
             start.altitude <= fly_param.start_top.altitude
         );
 
-        // @ts-ignore
         keyframes_m.push( mapray.animation.Time.fromNumber( 0 ) );
         keyframes_m.push( mapray.GeoMath.createVector3( [start.longitude , start.latitude, start.altitude] ) );
         if ( up_flag ) {
-            // @ts-ignore
             keyframes_m.push( mapray.animation.Time.fromNumber( interval ));
             keyframes_m.push( mapray.GeoMath.createVector3( [fly_param.start_top.longitude, fly_param.start_top.latitude, fly_param.start_top.altitude] ) );
-            // @ts-ignore
             keyframes_m.push( mapray.animation.Time.fromNumber( interval * 2 ) );
             keyframes_m.push( mapray.GeoMath.createVector3( [fly_param.end_top.longitude, fly_param.end_top.latitude, fly_param.end_top.altitude] ) );
         }
-        // @ts-ignore
         keyframes_m.push( mapray.animation.Time.fromNumber( this._flycamera_target_time));
         keyframes_m.push( mapray.GeoMath.createVector3( [end.longitude, end.latitude, end.altitude] ) );
         curve_move.setKeyFrames( keyframes_m);
 
-        // @ts-ignore
         keyframes_r.push( mapray.animation.Time.fromNumber( 0 ) );
         keyframes_r.push( mapray.GeoMath.createVector3( [fly_param.heading, fly_param.tilt, fly_param.roll] ) );
         if ( up_flag ) {
-            // @ts-ignore
             keyframes_r.push( mapray.animation.Time.fromNumber( interval ) );
             keyframes_r.push( mapray.GeoMath.createVector3( [fly_param.heading, 10, fly_param.roll] ) );
-            // @ts-ignore
             keyframes_r.push( mapray.animation.Time.fromNumber( interval * 2 ) );
             keyframes_r.push( mapray.GeoMath.createVector3( [fly_param.heading, 10, fly_param.roll] ) );
         }
-        // @ts-ignore
         keyframes_r.push( mapray.animation.Time.fromNumber( this._flycamera_target_time ) );
         keyframes_r.push( mapray.GeoMath.createVector3([fly_param.target_angle.heading, fly_param.target_angle.tilt*-1, this._camera_parameter.roll] ) );
         curve_rotation.setKeyFrames( keyframes_r );
@@ -1958,7 +2368,6 @@ class StandardUIViewer extends mapray.RenderCallback
     {
         this._flycamera_total_time += delta_time;
 
-        // @ts-ignore
         this._updater.update( mapray.animation.Time.fromNumber( this._flycamera_total_time ) );
 
         if ( this._flycamera_total_time >= this._flycamera_target_time ) {
@@ -2008,6 +2417,7 @@ class StandardUIViewer extends mapray.RenderCallback
             this.setCameraPosition(
               {longitude: value[0], latitude: value[1], height: value[2]}
             );
+            this._camera_parameter.clamped_height = value[2];
         } );
 
         // パラメータ名: view
@@ -2105,7 +2515,6 @@ class StandardUIViewer extends mapray.RenderCallback
     {
         if ( !this._controllable && flag ) {
             this._resetEventParameter();
-            this._zoom_wheel = 0;
         }
         this._controllable = flag;
     }
@@ -2129,18 +2538,6 @@ export interface Option extends mapray.Viewer.Option {
 
      /** URL Hash更新 */
      url_update?: boolean;
-
-     /** 大気層表示オプション */
-     atmosphere?: mapray.Atmosphere;
-
-     /** 太陽表示オプション */
-     sun_visualizer?: mapray.SunVisualizer;
-
-     /** 月表示オプション */
-     moon_visualizer?: mapray.MoonVisualizer;
-
-     /** 極地に関連するオプション */
-     pole?: mapray.Viewer.PoleOption;
 }
 
 
@@ -2318,7 +2715,7 @@ export enum OperationMode {
     FREE_ROTATE,
     EYE_TRANSLATE,
     HEIGHT_TRANSLATE,
-    CHANGE_FOVY,
+    CHANGE_FOVY, // 未使用
 }
 
 
@@ -2357,16 +2754,19 @@ export const FOV_RANGE = { min: 5, max: 120 };
 // 画角の倍率　θ' = 2 atan(tan(θ/2)*f)
 export const FOV_FACTOR = 1.148698354997035;
 
-// StandardUIViewer で使用するデータの著作権情報
-export const _standarduiviewer_attributions: string[] = [
-    `<a href="http://www.jaxa.jp/">©JAXA</a>`,
-    `<a href="https://www.gsi.go.jp/kiban/index.html">測量法に基づく国土地理院長承認（複製）H30JHf626</a>`
-];
-
-
-
 } // namespace StandardUIViewer
 
+
+
+const GEO_POINT_BUF: GeoPoint = new GeoPoint();
+
+
+// パンで球に当てるレイの、球とのなす角の下限 [度]
+const PAN_MIN_GRAZING_ANGLE = 1;
+
+
+// 矢印キーによる移動・回転の速度[px/秒]
+const KEY_VELOCITY = 100;
 
 
 export default StandardUIViewer;

@@ -5,7 +5,7 @@ import Binder from "./Binder";
 /**
  * 型不一致エラー
  *
- * @see [[Binder]]
+ * @see {@link Binder}
  */
 class TypeMismatchError extends AnimationError {
 

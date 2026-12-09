@@ -35,7 +35,7 @@ class KFStepCurve extends Curve
      * type は任意の型を指定することができる。
      *
      * keyframes を省略したときは type 型の既定値を返す定数関数と同等になる。keyframes の形式に関しては
-     *    [[KFStepCurve.setKeyFrames setKeyFrames()]] を参照のこと。
+     *    {@link KFStepCurve.setKeyFrames setKeyFrames()} を参照のこと。
      *
      * @param {mapray.animation.Type} type  関数値の型
      * @param {object[]}       [keyframes]  初期キーフレーム
@@ -117,14 +117,14 @@ class KFStepCurve extends Curve
             // assert: this._num_keyframes >= 2
             const invr = new Invariance();
 
-            // 最初から2番目のキー時刻より前は一定値
-            const first = this._key_times[1];
-            invr.write( new Interval( first, first ).getPrecedings() );
-
-            // 最後のキー時刻とその後は一定値
-            const lastL = this._key_times[this._num_keyframes - 2];
-            const lastU = this._key_times[this._num_keyframes - 1];
-            invr.write( new Interval( lastL, lastU, false, true ).getFollowings() );
+            // 値が変わるのはキー時刻の一点だけなので、キー時刻を端に含めない開区間を一定値とする
+            const times = this._key_times;
+            const last = this._num_keyframes - 1;
+            invr.write( new Interval( times[1], times[1] ).getPrecedings() );
+            for ( let i = 1; i < last; ++i ) {
+                invr.write( new Interval( times[i], times[i + 1], true, true ) );
+            }
+            invr.write( new Interval( times[last], times[last] ).getFollowings() );
 
             // interval 範囲に絞って返す
             return invr.getNarrowed( interval );

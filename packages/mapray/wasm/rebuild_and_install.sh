@@ -10,6 +10,11 @@ rebuild() {
 }
 
 cd $(dirname $0)
-/bin/rm -f -r "../src/wasm/"
+/bin/rm -f "../src/wasm/b3dtile.js" "../src/wasm/b3dtile.wasm"
+/bin/rm -f "../src/wasm/sdfield.js" "../src/wasm/sdfield.wasm"
+/bin/rm -f "../src/wasm/bc1.js" "../src/wasm/bc1.wasm"
+/bin/rm -f "../src/wasm/etc2.js" "../src/wasm/etc2.wasm"
 rebuild "b3dtile"
 rebuild "sdfield"
+rebuild "bc1"
+rebuild "etc2"

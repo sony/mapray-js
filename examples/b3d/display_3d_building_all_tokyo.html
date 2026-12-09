@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Display 3D Tokyo on the earth</title>
+  <meta property="og:description" content="Using the B3dTiles format and display 3D Tokyo. " />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body {margin: 0; padding: 0;}
+    html, body, div#mapray-container { height: 100%; }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+</body>
+</html>
+
+<script>
+  function addB3d( urls )
+  {
+    const scenes = urls.map(url => {
+      const provider = new mapray.StandardB3dProvider({ url });
+      return uiviewer.viewer.b3d_collection.createScene( provider );
+    });
+    return scenes;
+  }
+
+  const cloudApi = new mapray.cloud.CloudApiV2({
+        tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+        token: "<your access token here>"
+    });
+
+  const uiviewer = new maprayui.StandardUIViewer( "mapray-container", {
+    dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() ),
+    atmosphere: new mapray.Atmosphere()
+  } );
+
+  uiviewer.viewer.atmosphere.setGroundRayleigh(0.003);
+  uiviewer.viewer.atmosphere.setGroundMie(0.001);
+
+  // Shinbashi Station in Tokyo JP,
+  uiviewer.setCameraPosition({
+    longitude: 139.75756686,
+    latitude: 35.6659950,
+    height: 300
+  });
+
+  // Tokyo Tower
+  uiviewer.setLookAtPosition({
+    longitude: 139.745415619,
+    latitude: 35.6586504,
+    height: 200
+  });
+
+  const STANDARD_2_TILES = ["533925", "533926", "533934", "533935", "533936", "533937", "533944", "533945", "533946", "533947", "533954", "533955", "533956", "533957"];
+  let plateau_urls = STANDARD_2_TILES.map( tile => "https://opentiles.mapray.com/3dcity/" + tile + "/tile-index.json" );
+  addB3d(plateau_urls);
+</script>

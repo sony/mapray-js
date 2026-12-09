@@ -27,7 +27,7 @@ class KFQuatLinearCurve extends Curve
      * vector4 型の関数を keyframes により生成する。
      *
      * keyframes を省略したときは vector4 型の既定値を返す定数関数と同等になる。keyframes の形式に関しては
-     *    [[KFQuatLinearCurve.setKeyFrames setKeyFrames()]] を参照のこと。
+     *    {@link KFQuatLinearCurve.setKeyFrames setKeyFrames()} を参照のこと。
      *
      * @param {object[]}       [keyframes]  初期キーフレーム
      */

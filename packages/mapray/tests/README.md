@@ -1,55 +1,63 @@
-# Tests
+# Unit tests (Jest)
 
+## CloudAPI tests (mock only)
 
-## Setting up Tests
+CloudAPIV1 is deprecated and is not tested.
 
-Some tests require environment variables.
+**CloudAPI tests use mock only (no real API).** Fetch is always mocked. No `MAPRAY_API_KEY`, access token, or network is required.
 
+- **List tests**: 2D, 3D, PointCloud list — all run with mock.
+- **2D Sequence**: CRUD — stateful mock.
+- **3D Sequence**: create/upload/convert/load/scene/update/delete — stateful mock (B3D list/count/get included).
+- **PointCloud Sequence**: list/count/get/resource — dummy JSON (no real binary).
+- **Tileset Sequence**: list/count/load/get/resource — read-only mock.
 
-### CloudAPI Tests
+Dummy data lives in **`tests/cloudapi_mock_data.json`** (strings and numbers for easy edits).
 
-CloudAPIV1 has been deprecated and will not be tested.
+| variable             | note                                                                 |
+|----------------------|----------------------------------------------------------------------|
+| `MAPRAY_API_BASE_PATH` | Optional. API base path for mock URL matching (default: cloud.mapray.com). |
 
-| variable                | note                                                                   |
-|-------------------------|------------------------------------------------------------------------|
-| MAPRAY_API_BASE_PATH    | API base path. e.g. https://cloud.mapray.com                           |
-| MAPRAY_API_KEY          | API Key. Use for ApiKey authentication tests.                          |
-| MAPRAY_API_ACCESS_TOKEN | Access Token. Use for AccessToken authentication (API version2) tests. |
-
-Sample commands which defines environment variables.
-```
+```shell
+# Optional: only if you change mock URL matching
 export MAPRAY_API_BASE_PATH=https://cloud.mapray.com
-export MAPRAY_API_KEY=AABBCCDEEFF
-export MAPRAY_API_ACCESS_TOKEN=aabbccddeeff
 ```
 
-Tests which requires authentication will be skipped if these values are missing.
+The variables below are **not** required for the default mock suite. They are listed only as reference if you extend tests toward a real API.
 
-Access token should have below token scope:
+| Data Type  | token scope (reference)           |
+|------------|-----------------------------------|
+| 2D         | Read / Create / Update / Delete   |
+| 3D         | Read / Create / Update / Delete   |
+| PointCloud | Read                              |
+| Tileset    | Read                              |
 
-| Data Type  | token scope                   |
-|------------|-------------------------------|
-| 2D         | Read / Create / Update Delete |
-| 3D         | Read / Create / Update Delete |
-| PointCloud | Read                          |
+### Mock data (`cloudapi_mock_data.json`)
 
+- **pcdatasets**: list / count (one dummy entry; fileinfo with bbox / content_root / format).
+- **3ddatasets**: default (request-style values such as name, x / y / z and src_file_type; records are built from them in the server response shape), scene (entity_list with ref_model, index).
+- **b3ddatasets**: list / count (fileinfo with format, tile_format, rho, transform).
+- **tilesetdatasets**: list (one entry, mock-tileset-1, with cs_map) / default (name, description, url, etc.).
 
-### PointCloud
-PointCloud Dataset should be registered to test PointCloud functions.
-Test will be skipped if no PointCloud Dataset is registered.
+Add strings, numbers, or arrays in JSON; the mock returns them as-is.
 
+### Jest stubs (`tests/mocks/`)
 
+`jest.config.cjs` `moduleNameMapper` maps `./LineMaterial.js` in `dist/es` to a stub, because the real `LineMaterial` builds shaders through a WebGL context that jsdom does not provide.
 
-## Running Tests
- To run all tests:
-- move root directory and run yarn command.
+## Running tests
+
+From the **repository root**:
+
+```shell
+yarn test:unit
 ```
-cd mapray-js
+
+From **`packages/mapray`** (this package only):
+
+```shell
 yarn test
+yarn jest ./tests/orderedmap_tests.js
 ```
- To run individual tests:
-- move each package directory and run jest.
-```
-cd mapray-js/packages/mapray
-./node_modules/.bin/jest ./tests/orderdmap_tests.jp
-```
+
+`yarn test` at the root runs unit tests and then Playwright (`yarn test:unit` then `yarn test:playwright`). To run only Jest, use `yarn test:unit`.

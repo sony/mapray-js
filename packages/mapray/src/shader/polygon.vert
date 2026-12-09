@@ -2,15 +2,15 @@
  * 多角形の頂点シェーダ
  */
 
-attribute vec4 a_position;   // 位置 (モデル座標系)
-attribute vec3 a_normal;     // 法線 (モデル座標系)
+in vec4 a_position;   // 位置 (モデル座標系)
+in vec3 a_normal;     // 法線 (モデル座標系)
 
 uniform mat4 u_obj_to_clip;  // モデル座標系からクリップ座標系への変換
 uniform mat4 u_obj_to_view;  // モデル座標系から視点座標系への変換
 uniform bool u_lighting;     // 照光の有無
 uniform vec3 u_light_dir;    // ライト逆方向 (視点座標系) と強さ
 
-varying vec3 v_lit_diffuse;  // 拡散光ライト
+out vec3 v_lit_diffuse;  // 拡散光ライト
 
 
 void

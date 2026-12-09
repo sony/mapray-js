@@ -17,6 +17,12 @@ set(unit_test_src
   sdfield_tests.cpp
   ../sdfield/Converter.cpp
   ../sdfield/Grid.cpp
+  bc1_tests.cpp
+  ../bc1/Encoder.cpp
+  etc2_tests.cpp
+  ../etc2/Encoder.cpp
+  ../etc2/etcpak/ProcessRGB.cpp
+  ../etc2/etcpak/Tables.cpp
 )
 
 

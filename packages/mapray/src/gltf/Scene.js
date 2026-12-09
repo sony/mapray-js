@@ -16,16 +16,26 @@ class Scene {
 
     /**
      * @param {mapray.gltf.Context} ctx    読み込みコンテキスト
-     * @param {number}              index  シーン索引
+     * @param {number}              index  シーン索引。-1 は scenes の無いファイルで、親を持たないノードを最上位にしたシーン (nodes も無ければ、メッシュごとに変換なしのノードを並べたシーン)
      */
     constructor( ctx, index )
     {
+        const jnodes = ctx.gjson.nodes ?? [];
+
         // glTF の scene オブジェクト
-        const jscene = ctx.gjson.scenes[index];
+        const jscene = index >= 0 ? ctx.gjson.scenes[index] : { nodes: Scene._parentlessNodes( jnodes ) };
 
         this._commonData = new CommonData( jscene, ctx );
 
         this._root_nodes = [];
+
+        if ( index < 0 && jnodes.length === 0 ) {
+            // nodes も無いファイルはメッシュごとに変換なしのノードを仮に置く。nodes が無いのでアニメーションやスキンが指すノードと索引は衝突しない
+            ( ctx.gjson.meshes ?? [] ).forEach( ( _, mesh_index ) => {
+                this._root_nodes.push( new Node( ctx, mesh_index, { mesh: mesh_index } ) );
+            } );
+            return;
+        }
 
         for ( const node_index of jscene.nodes || [] ) {
             this._root_nodes.push( new Node( ctx, node_index ) );
@@ -63,6 +73,20 @@ class Scene {
      * @readonly
      */
     get name() { return this._commonData.getName(); }
+
+
+    /**
+     * どのノードの children にも無いノードの索引
+     *
+     * @param  {object[]} jnodes  glTF の nodes 配列
+     * @return {number[]}
+     * @private
+     */
+    static _parentlessNodes( jnodes )
+    {
+        const children = new Set( jnodes.flatMap( jnode => jnode.children ?? [] ) );
+        return jnodes.map( ( _, index ) => index ).filter( index => !children.has( index ) );
+    }
 
 }
 

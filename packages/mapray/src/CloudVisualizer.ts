@@ -2,18 +2,23 @@ import Mesh from "./Mesh";
 import GeoMath, { Vector4, Matrix } from "./GeoMath";
 import CloudMaterial from "./CloudMaterial";
 import Resource, { URLResource } from "./Resource";
+import * as ParameterRouting from "./ParameterRouting";
 
 import Viewer from "./Viewer";
 import GLEnv from "./GLEnv";
 import RenderStage from "./RenderStage";
 
-import { ImageIconLoader } from "./IconLoader";
 import Dom from "./util/Dom";
+import { SKY_PLANET_RADIUS } from "./ShaderConstants";
 
 
 
 /**
  * 雲を表現するクラス
+ *
+ * 同時に使えるのは 1 つの Viewer だけ。破棄されていない別の Viewer に渡すと、その Viewer の constructor が
+ * 何も作らずに `Error` を throw する。Viewer を作り直して使い回すときは、前の Viewer の {@link Viewer.destroy} を先に呼ぶ
+ * (新しい Viewer では constructor の `from_image`・`to_image` から読み直す)。複数の Viewer を並べるときは Viewer ごとに作る。
  */
 class CloudVisualizer {
 
@@ -21,8 +26,11 @@ class CloudVisualizer {
     static readonly CLOUD_HEIGHT: number = 361 * 2;
 
     private _viewer!: Viewer;
+    /** 使っている Viewer。init() より前の Viewer の constructor から、destroy() まで持つ */
+    private _owner?: Viewer;
     private _glenv!: GLEnv;
     private _mesh!: Mesh;
+    private _material?: CloudMaterial;
 
     private _visibility!: boolean;
 
@@ -81,6 +89,12 @@ class CloudVisualizer {
         ];
 
         this._gradient_mode = option.gradient_mode || CloudVisualizer.GradientMode.LINEAR;
+
+        this._visibility = true;
+        this._intensity = 1.0;
+
+        this._image_width = CloudVisualizer.CLOUD_WIDTH;
+        this._image_height = CloudVisualizer.CLOUD_HEIGHT;
     }
 
 
@@ -89,28 +103,26 @@ class CloudVisualizer {
      * Viewerのコンストラクタで呼び出されます。
      *
      * @param viewer 所属するViewer
+     * @throws Error 別の Viewer に接続中のとき
      */
     init( viewer: Viewer )
     {
+        this.attach( viewer );
         this._viewer = viewer;
         this._glenv = viewer.glenv;
 
-        this._visibility = true;
-
-        this._intensity = 1.0;
-
-        this._fade = 0.0;
-
-        this._image_width = CloudVisualizer.CLOUD_WIDTH;
-        this._image_height = CloudVisualizer.CLOUD_HEIGHT;
-        this._context = Dom.createCanvasContext( this._image_width, this._image_height );
+        this._context = Dom.createCanvasContext( this._image_width, this._image_height, {
+            "willReadFrequently": true,
+        } );
 
         this._imageArray[CloudVisualizer.ImageTarget.FROM].length = this._image_width * this._image_height;
         this._imageArray[CloudVisualizer.ImageTarget.FROM].fill(0);
         this._imageArray[CloudVisualizer.ImageTarget.TO].length = this._image_width * this._image_height;
         this._imageArray[CloudVisualizer.ImageTarget.TO].fill(0);
+        // 前の Viewer で読んだ画像の記録が残ると、loadData() が同じ画像とみなして読まず、0 の雲量を描く。
+        this._loaded_image_src = [undefined, undefined];
 
-        this._checkMaterials();
+        this._createMaterials();
         this._createMesh();
 
         this.loadData( this._initial_from_image_src, this._initial_to_image_src );
@@ -118,10 +130,42 @@ class CloudVisualizer {
 
 
     /**
+     * {@link attach} が受け付けるかを、状態を変えずに確かめる。Viewer の constructor が資源を作る前に呼ぶ
+     * ({@link ParameterRouting.checkViewer})。
+     *
+     * @param viewer  接続する Viewer
+     * @throws Error 別の Viewer に接続中のとき
+     * @internal
+     */
+    checkAttachable( viewer: Viewer ): void
+    {
+        ParameterRouting.checkOwner( this._owner, viewer, "CloudVisualizer" );
+    }
+
+
+    /**
+     * Viewer に接続する。Viewer の constructor が同期的に呼ぶ。
+     *
+     * @param viewer  接続する Viewer
+     * @throws Error 別の Viewer に接続中のとき。接続は変えない
+     * @internal
+     */
+    attach( viewer: Viewer ): void
+    {
+        this.checkAttachable( viewer );
+        this._owner = viewer;
+    }
+
+
+    /**
      * 破棄
+     *
+     * メッシュとマテリアルを解放し、Viewer との接続を切る。{@link Viewer.destroy} が呼ぶ。
+     * destroy() の後は別の Viewer に渡して再利用できる。
      */
     destroy()
     {
+        this._owner = undefined;
         this._deleteMaterials();
         if (this._mesh) this._mesh.dispose();
     }
@@ -139,6 +183,20 @@ class CloudVisualizer {
      * @param visibility  可視性フラグ
      */
     setVisibility( flag: boolean ) { this._visibility = flag; }
+
+
+    /**
+     * 品質のプリセットを設定する。
+     *
+     * 雲には品質による描き分けが無いので、`"off"` で非表示、それ以外で表示にするだけ。
+     * {@link setVisibility} で決めた表示の有無を上書きする。
+     *
+     * @internal
+     */
+    setQualityPreset( v: "off" | "low" | "medium" | "high" ): void
+    {
+        this._visibility = ( v !== "off" );
+    }
 
 
     /**
@@ -169,7 +227,7 @@ class CloudVisualizer {
         let aj, sj, cj;
         let p1, p2;
 
-        const radius = 10.0 * (1.0 + this._height / GeoMath.EARTH_RADIUS);
+        const radius = SKY_PLANET_RADIUS * (1.0 + this._height / GeoMath.EARTH_RADIUS);
 
         let count = 0;
 
@@ -273,33 +331,20 @@ class CloudVisualizer {
 
 
     /**
-     * マテリアルを確認してCacheにセット
+     * マテリアルを生成
      */
-    private _checkMaterials() {
-        // @ts-ignore
-        const render_cache = this._viewer._render_cache || (this._viewer._render_cache = {});
-        if ( !render_cache.cloud_material ) {
-            render_cache.cloud_material = new CloudMaterial( this._viewer, this._gradient_array, this._gradient_mode );
-        }
+    private _createMaterials() {
+        this._material = new CloudMaterial( this._viewer, this._gradient_array, this._gradient_mode === CloudVisualizer.GradientMode.STEP );
     }
 
 
     /**
-     * マテリアルを確認してCacheにセット
-     * すでにマテリアルがあれば更新
+     * 現在のグラデーションでマテリアルを作り直す
      */
     private _updateMaterials() {
-        // @ts-ignore
-        const render_cache = this._viewer._render_cache || (this._viewer._render_cache = {});
-        if ( !render_cache.cloud_material ) {
-            render_cache.cloud_material = new CloudMaterial( this._viewer, this._gradient_array, this._gradient_mode );
-        }
-        else {
-            if (render_cache && render_cache.cloud_material ) {
-                render_cache.cloud_material.dispose();
-            }
-            render_cache.cloud_material = new CloudMaterial( this._viewer, this._gradient_array, this._gradient_mode );    
-        }
+        if ( !this._viewer ) return;
+        this._material?.dispose();
+        this._createMaterials();
     }
 
 
@@ -307,11 +352,8 @@ class CloudVisualizer {
      * マテリアルを削除
      */
     private _deleteMaterials() {
-        // @ts-ignore
-        const render_cache = this._viewer._render_cache;
-        if (render_cache && render_cache.cloud_material ) {
-            render_cache.cloud_material.dispose();
-        }
+        this._material?.dispose();
+        this._material = undefined;
     }
 
 
@@ -324,17 +366,13 @@ class CloudVisualizer {
      */
     draw( render_stage: RenderStage, gocs_to_clip: Matrix, view_to_gocs: Matrix )
     {
-        if ( !this._mesh ) return;
+        // 別の Viewer が init() でリソースを作り直した後は、そのリソースを描画中の Viewer のデバイスで使えない
+        if ( !this._mesh || render_stage.viewer !== this._viewer ) return;
 
-        // @ts-ignore
-        const material = this._viewer._render_cache.cloud_material;
+        const material = this._material!;
 
-        material.bindProgram();
-        const need_draw = material.setParameter( render_stage, gocs_to_clip, view_to_gocs, this._viewer.sun, this._fade, this._intensity );
-
-        if ( need_draw ) {
-            this._mesh.draw( material );
-        }
+        render_stage.extras_pass.encodeMesh( material, this._mesh, render_stage.sky_layer_state, () =>
+            material.setParameter( render_stage, gocs_to_clip, view_to_gocs, this._fade, this._intensity ) );
     }
 
 
@@ -419,6 +457,7 @@ class CloudVisualizer {
      */
     private async _loadImages( from_src: CloudVisualizer.ImageResource, to_src: CloudVisualizer.ImageResource, fade: number = -1 )
     {
+        const owner = this._owner;
         let old_to_src   = this._loaded_image_src[CloudVisualizer.ImageTarget.TO];
         let old_from_src = this._loaded_image_src[CloudVisualizer.ImageTarget.FROM];
 
@@ -451,19 +490,21 @@ class CloudVisualizer {
             }
 
             if ( old_from_src !== from_src ) {
-                tasks.push( this._loadImageData( from_src, this._imageArray[CloudVisualizer.ImageTarget.FROM] ) );
+                tasks.push( this._loadImageData( from_src, this._imageArray[CloudVisualizer.ImageTarget.FROM], owner ) );
                 this._loaded_image_src[CloudVisualizer.ImageTarget.FROM] = from_src;
                 needUpdateMesh = true;
             }
 
             if ( old_to_src !== to_src ) {
-                tasks.push( this._loadImageData( to_src, this._imageArray[CloudVisualizer.ImageTarget.TO] ) );
+                tasks.push( this._loadImageData( to_src, this._imageArray[CloudVisualizer.ImageTarget.TO], owner ) );
                 this._loaded_image_src[CloudVisualizer.ImageTarget.TO] = to_src;
                 needUpdateMesh = true;
             }
 
             if ( tasks.length > 0 ) {
                 await Promise.all( tasks );
+                // 読込み中に destroy() されたら、破棄済みの glenv や次の Viewer のメッシュを作り直さない
+                if ( this._owner !== owner ) return;
             }
 
             if ( needUpdateMesh ) {
@@ -481,8 +522,9 @@ class CloudVisualizer {
      * 画像情報からピクセルを読み込む
      * @param image_src 画像
      * @param buf 結果を格納する配列
+     * @param owner 読込みを始めたときの Viewer。読込み中に変わったら buf に書かない
      */
-    private async _loadImageData( image_src: CloudVisualizer.ImageResource, buf: number[] ): Promise<number[]>
+    private async _loadImageData( image_src: CloudVisualizer.ImageResource, buf: number[], owner: Viewer | undefined ): Promise<number[]>
     {
         if ( image_src ) {
             let drawable_image: CanvasImageSource;
@@ -491,19 +533,9 @@ class CloudVisualizer {
             }
             else {
                 const resource = image_src instanceof Resource ? image_src : new URLResource( image_src.toString(), { });
-
-                const iconLoader = new ImageIconLoader();
-                const icon = iconLoader.load( resource );
-                drawable_image = await new Promise((onSuccess, onError) => {
-                        icon.onEnd((item: { _icon: CanvasImageSource; }) => {
-                                if ( icon.isLoaded() ) {
-                                    onSuccess( item._icon );
-                                }
-                                else {
-                                    onError( 'image load error: ' + image_src );
-                                }
-                        });
-                });
+                drawable_image = await resource.loadAsImage();
+                // buf は次の Viewer の init() が使う配列と同じ
+                if ( this._owner !== owner ) return buf;
             }
 
             this._context.drawImage( drawable_image, 0, 0, this._image_width, this._image_height );

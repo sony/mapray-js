@@ -13,10 +13,16 @@ import Viewer from "./Viewer";
 class Camera {
 
     /**
-     * レンダリング先のサイズ
+     * レンダリング先キャンバスのサイズ
      * @internal
      */
     private _canvas_size: Camera.SizeObject;
+
+    /**
+     * レンダリング先のスクリーンサイズとキャンバスサイズの比
+     * @internal
+     */
+    private _canvas_pixel_ratio: number;
 
     /**
      *  カメラの画角 (Degrees)
@@ -55,9 +61,10 @@ class Camera {
      *
      * @internal
      */
-    constructor( canvas_size: Camera.SizeObject )
+    constructor( canvas_size: Camera.SizeObject, pixel_ratio: number = 1 )
     {
         this._canvas_size = canvas_size;
+        this._canvas_pixel_ratio = pixel_ratio;
 
         this.fov  = 46;
 
@@ -79,6 +86,15 @@ class Camera {
         this.near = camera.near;
         this.far  = camera.far;
         GeoMath.copyMatrix( camera.view_to_gocs, this.view_to_gocs );
+    }
+
+
+    /**
+     * レンダリング先のスクリーンサイズとキャンバスサイズの比を設定する。
+     * @internal
+     */
+    setCanvasPixelRatio( pixel_ratio: number ) {
+        this._canvas_pixel_ratio = pixel_ratio;
     }
 
 
@@ -277,20 +293,21 @@ class Camera {
 
 
     /**
-     * キャンバス座標に対応するレイを取得
+     * スクリーン座標に対応するレイを取得
      *
-     * キャンバス上の cpos で示した点に対応するレイを取得する。
+     * スクリーン上の spos で示した点に対応するレイを取得する。
      * 始点は近接平面上に置き、方向は長さ 1 に正規化される。
      * 返されるレイの座標系は GOCS である。
+     * @see {@link getRay|getRay()}
      *
-     * @param  cpos  キャンバス上の位置
+     * @param  spos  スクリーン上の位置
      * @param  oray  結果を設定する Ray オブジェクト
      * @return oray または新規に生成した Ray
      */
-    getCanvasRay( cpos: Vector2, oray?: Ray ): Ray
+    getRay( spos: Vector2, oray?: Ray ): Ray
     {
-        var x = cpos[0];
-        var y = cpos[1];
+        var x = spos[0] * this._canvas_pixel_ratio;
+        var y = spos[1] * this._canvas_pixel_ratio;
         var dst = oray || new Ray();
 
         // Q = Mr (x, y, 0, 1)^t
@@ -324,6 +341,23 @@ class Camera {
      */
     get canvas_size(): Camera.SizeObject {
         return this._canvas_size;
+    }
+
+
+    /**
+     * 画素単位の焦点距離 K (Pixels)。描画バッファの画素 (CSS 画素 × pixel_ratio) で数える。
+     *
+     * この値を K とすると、視線方向の距離 D (m) にある大きさ s (m) の物体は画面上で約 s · K / D 画素になる。
+     * {@link fov} は対角線画角なので、{@link canvas_size} の対角線の画素数 / (2 tan(fov / 2)) を返す。
+     * これは縦の画角 fov_v を使った height / (2 tan(fov_v / 2)) と等しい。
+     *
+     * 値を保持しないので、canvas_size と fov の変更に追従する。
+     * @internal
+     */
+    getFocalLength(): number
+    {
+        const { width, height } = this._canvas_size;
+        return Math.sqrt( width * width + height * height ) / (2 * Math.tan( this.fov * GeoMath.DEGREE / 2 ));
     }
 
 

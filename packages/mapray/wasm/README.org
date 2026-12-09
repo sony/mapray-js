@@ -8,6 +8,7 @@
   - [[#setting-environment-variables][Setting Environment Variables]]
   - [[#build-entire-wasm-module][Build Entire Wasm Module]]
   - [[#build-individual-wasm-module][Build Individual Wasm Module]]
+- [[#updating-draco][Updating Draco]]
 - [[#unit-test][Unit Test]]
   - [[#preparing-conan-and-cmake][Preparing Conan and CMake]]
   - [[#build-test-code][Build Test Code]]
@@ -45,24 +46,11 @@
    Follo the steps below to install the Emscripten SDK.
 
    #+begin_example
-     $ git clone --branch=2.0.9 --depth=1 https://github.com/emscripten-core/emsdk.git {EMSDK}
+     $ git clone --branch=2.0.34 --depth=1 https://github.com/emscripten-core/emsdk.git {EMSDK}
      $ cd {EMSDK}
      $ ./emsdk install latest
      $ ./emsdk activate latest
-     $ git apply -p1 {MAPRAY}/wasm/emsdk.patch
    #+end_example
-
-   * The Emscripten SDK might not be used for other projects, since it is patched for Mapray.
-   * zsh needs to be launched as x86_64 mode in M1/M2 Mac(Apple silicon).
-     Execute =arch -x86_64 zsh= to switch the mode on zsh.
-     If it fails in x86_64 mode, hack emsdk.py (python script) as below.
-    #+begin_example
-        ARCH = 'x86'
-      elif machine.startswith('aarch64') or machine.lower().startswith('arm64'):
-        ARCH = 'aarch64'
-    +     if MACOS:
-    +       ARCH = 'x86_64'
-    #+end_example
 
 * Build Wasm Module
 
@@ -75,8 +63,9 @@
      $ source {EMSDK}/emsdk_env.sh
    #+end_example
 
-   The command changes the version of node.
-   You need to carefully check the version of node when you build mapray-js.
+   Executing this command will add the path to the old version of Node included with Emscripten.
+   Consequently, any subsequent node commands run in the same terminal will use this older Node version.
+   To continue building mapray-js, ensure that the appropriate Node version is in use, such as by switching to a new terminal session.
 
 ** Build Entire Wasm Module
 
@@ -102,6 +91,27 @@
    #+end_example
 
    To build in debug mode, put ~-DCMAKE_BUILD_TYPE=Debug~ option in the cmake command.
+
+* Updating Draco
+
+  The Draco decoder is not built with Emscripten. It is vendored from the
+  =draco3d= npm package as ={MAPRAY}/src/wasm/draco_decoder.{js,wasm}=. To move to
+  another version, change =devDependencies.draco3d= in ={MAPRAY}/package.json=, run
+  =yarn install=, then run the following command.
+
+  #+begin_example
+    $ yarn vendor:draco
+  #+end_example
+
+  Copy the version and the sha256 values the command prints into the Draco
+  section of =third_party/LICENSES.md=. Use =yarn vendor:draco --check= to only
+  report whether the vendored files are out of date (exit code 1 when they are).
+
+  The edits applied to the upstream glue live in
+  ={MAPRAY}/scripts/vendor-draco-core.js=, and the tests check the vendored files
+  against the same rules. The replaced text contains identifiers minified by the
+  closure compiler, so a new version may no longer match. The command then fails,
+  and the edits have to be updated against the new upstream.
 
 * Unit Test
 

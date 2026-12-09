@@ -8,7 +8,14 @@ import { sdfield_module,
          MAX_SDF_WIDTH, MAX_SDF_HEIGHT, DIST_FACTOR, DIST_LOWER } from "./sdfield";
 import type { ImageManager } from "./image";
 import GLEnv from "../GLEnv";
+import type GpuTexture from "../gpu/GpuTexture";
+import SamplerState from "../gpu/SamplerState";
+import TextureFormat from "../gpu/TextureFormat";
 import { cfa_assert } from "../util/assertion";
+
+
+/** SDF の画像のサンプラ。線形でサンプリングし、端は GL の既定 (REPEAT) のまま */
+const SDF_SAMPLER = SamplerState.LINEAR_REPEAT_3D;
 
 
 /**
@@ -63,7 +70,7 @@ const HALO_WIDTH_DISP_LIMIT = 1 / DIST_FACTOR + DIST_LOWER;
 /**
  * `symbol` 型スタイルレイヤーの画像をキャッシュを管理
  *
- *  [[TextImageCache]] と [[IconImageCache]] の共通の実装である。
+ *  {@link TextImageCache} と {@link IconImageCache} の共通の実装である。
  */
 abstract class SdfImageCache {
 
@@ -220,8 +227,8 @@ abstract class SdfImageCache {
      *
      * 事前に以下のプロパティを設定すること。
      *
-     * - [[_canvas_width]]
-     * - [[_canvas_height]]
+     * - {@link _canvas_width}
+     * - {@link _canvas_height}
      *
      * 以下のコンテキストのプロパティが変更され、以後これらは変更
      * されないことを想定している。
@@ -272,28 +279,23 @@ abstract class SdfImageCache {
      *
      * `CacheNode` から呼び出される。
      */
-    _create_sdf_texture( node: CacheNode ): WebGLTexture
+    _create_sdf_texture( node: CacheNode ): GpuTexture
     {
-        const      gl = this.glenv.context;
-        const  target = gl.TEXTURE_2D;
-        const texture = gl.createTexture();
+        let texture: GpuTexture | null = null;
+
+        // TEXTURE_WRAP_ は既定の REPEAT のまま
+        this._create_sdfield_image( node, ( array, width, height, pitch ) => {
+            texture = this.glenv.device.createTexture( {
+                width, height,
+                format:  TextureFormat.Format.R8,
+                sampler: SDF_SAMPLER,
+            } );
+            texture.writeData( array, { bytes_per_row: pitch } );
+        } );
 
         if ( texture === null ) {
             throw new Error( "Failed to create texture" );
         }
-
-        gl.bindTexture( target, texture );
-
-        // UNPACK_FLIP_Y_WEBGL, TEXTURE_WRAP_ は不要
-        this._create_sdfield_image( node, ( array, width, height ) => {
-            gl.texImage2D( target, 0, gl.LUMINANCE, width, height, 0,
-                           gl.LUMINANCE, gl.UNSIGNED_BYTE, array );
-        } );
-
-        gl.texParameteri( target, gl.TEXTURE_MAG_FILTER, gl.LINEAR );
-        gl.texParameteri( target, gl.TEXTURE_MIN_FILTER, gl.LINEAR );
-
-        gl.bindTexture( target, null );
 
         return texture;
     }
@@ -312,7 +314,8 @@ abstract class SdfImageCache {
     private _create_sdfield_image( node: CacheNode,
                                    consume: ( array: Uint8Array,
                                               width: number,
-                                              height: number ) => void ): void
+                                              height: number,
+                                              pitch: number ) => void ): void
     {
         // 計算式は TextAndIconProperties.sdf_texture の説明を参照
         const sdf_ext    = Math.ceil( node.sdf_max_width + 0.5 );
@@ -349,7 +352,7 @@ abstract class SdfImageCache {
             const sdf_pos  = sdfield_module._converter_build_sdf( conv ) as number;
             const sdf_data = sdfield_module.HEAPU8 as Uint8Array;
             consume( new Uint8Array( sdf_data.buffer, sdf_pos, sdf_pitch * sdf_height ),
-                     sdf_width, sdf_height );
+                     sdf_width, sdf_height, sdf_pitch );
         }
         finally {
             sdfield_module._converter_destroy( conv );
@@ -429,7 +432,7 @@ abstract class SdfImageCache {
 
 
 /**
- * テキスト用の [[SdfImageCache]] 実装クラス
+ * テキスト用の {@link SdfImageCache} 実装クラス
  */
 export class TextImageCache extends SdfImageCache {
 
@@ -502,7 +505,7 @@ export class TextImageCache extends SdfImageCache {
 
 
 /**
- * アイコン用の [[SdfImageCache]] 実装クラス
+ * アイコン用の {@link SdfImageCache} 実装クラス
  */
 export class IconImageCache extends SdfImageCache {
 
@@ -629,7 +632,7 @@ interface TextAndIconProperties {
      *
      * 垂直画素数: `canvas_height + 2 * ceil( sdf_max_width + 1/2 )`
      */
-    sdf_texture: WebGLTexture;
+    sdf_texture: GpuTexture;
 
 
     /**
@@ -762,7 +765,7 @@ abstract class CacheNodeImpl {
     /**
      * CacheNode インスタンスを初期化
      *
-     * @see [[SdfImageCache.getHandle]]
+     * @see {@link SdfImageCache.getHandle}
      */
     protected constructor( owner: SdfImageCache,
                            halo_width: number )
@@ -842,7 +845,7 @@ class TextCacheNode extends CacheNodeImpl implements TextAndIconProperties {
 
 
     // from TextAndIconProperties
-    sdf_texture: WebGLTexture;
+    sdf_texture: GpuTexture;
     readonly canvas_width: number;
     readonly canvas_height: number;
     readonly anchor_dist_x: number;
@@ -854,7 +857,7 @@ class TextCacheNode extends CacheNodeImpl implements TextAndIconProperties {
     /**
      * `TextCacheNode` インスタンスを初期化
      *
-     * @see [[SdfImageCache.getHandle]]
+     * @see {@link SdfImageCache.getHandle}
      */
     constructor( owner: TextImageCache,
                  text: string,
@@ -924,7 +927,7 @@ class IconCacheNode extends CacheNodeImpl implements TextAndIconProperties {
 
 
     // from TextAndIconProperties
-    sdf_texture: WebGLTexture;
+    sdf_texture: GpuTexture;
     readonly canvas_width: number;
     readonly canvas_height: number;
     readonly anchor_dist_x: number;
@@ -936,7 +939,7 @@ class IconCacheNode extends CacheNodeImpl implements TextAndIconProperties {
     /**
      * `IconCacheNode` インスタンスを初期化
      *
-     * @see [[SdfImageCache.getHandle]]
+     * @see {@link SdfImageCache.getHandle}
      */
     constructor( owner: IconImageCache,
                  name: string,
@@ -997,7 +1000,7 @@ class IconCacheNode extends CacheNodeImpl implements TextAndIconProperties {
 /**
  * キャッシュされた画像を扱うオブジェクト
  *
- * インスタンスは [[SdfImageCache.getHandle]] により取得する。
+ * インスタンスは {@link SdfImageCache.getHandle} により取得する。
  */
 export class ImageHandle {
 
@@ -1025,7 +1028,7 @@ export class ImageHandle {
      *
      * メッシュの再作成の判定にも使用する。
      */
-    private _texture: WebGLTexture;
+    private _texture: GpuTexture;
 
 
     /**
@@ -1033,7 +1036,7 @@ export class ImageHandle {
      *
      * @internal
      *
-     * [[SdfImageCache.getHandle]] から呼び出される。
+     * {@link SdfImageCache.getHandle} から呼び出される。
      */
     constructor( node: CacheNode,
                  halo_width: number )
@@ -1075,7 +1078,7 @@ export class ImageHandle {
     /**
      * メッシュの再作成を確認
      *
-     * `true` を返したときは [[getImageInfo]] で情報を取得してメッ
+     * `true` を返したときは {@link getImageInfo} で情報を取得してメッ
      * シュを再作成する必要がある。
      *
      * @param halo_width - 現在の `halo_width` プロパティの値
@@ -1130,7 +1133,7 @@ export class ImageHandle {
     /**
      * テクスチャを取得
      */
-    getTexture(): WebGLTexture
+    getTexture(): GpuTexture
     {
         return this._texture;
     }
@@ -1139,7 +1142,7 @@ export class ImageHandle {
     /**
      * シンボル画像の情報を取得
      *
-     * [[checkRebuild]] が `false` を返したとき、前回得た情報と変わら
+     * {@link checkRebuild} が `false` を返したとき、前回得た情報と変わら
      * ないので、一般的にメッシュを再作成する必要はない。
      */
     getImageInfo(): ImageInfo

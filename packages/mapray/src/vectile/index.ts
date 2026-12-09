@@ -1,9 +1,7 @@
-/**
- * @module ベクトルタイル関連の機能
- */
-
+export { Feature } from "./expression";
 export { StyleManager } from "./style_manager";
 export { ProviderFactory } from "./ProviderFactory";
+export { StandardProviderFactory } from "./StandardProviderFactory";
 export { FeatureState } from "./FeatureState";
 export { StyleLayer } from "./style_layer";
 export { TileProvider } from "./TileProvider";

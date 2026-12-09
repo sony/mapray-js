@@ -10,6 +10,7 @@ uniform float u_opacity;
 uniform float u_interval;   // meter
 uniform float u_width;      // pixel
 uniform vec4  u_color;
+uniform float u_display_to_scene;
 
 void main()
 {
@@ -21,6 +22,6 @@ void main()
 
     if ( step( dF_height, contour_distance ) > 0.0 ) discard;
 
-    out_color = u_color;
+    out_color = vec4( u_color.rgb * u_display_to_scene, u_color.a );
     out_color.a *= u_opacity;
 }

@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Google Photorealistic 3D Tiles</title>
+  <meta property="og:description" content="Loading Google Photorealistic 3D Tiles with GooglePhotorealisticTiles3DProvider. Needs your Google Map Tiles API key." />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body {margin: 0; padding: 0;}
+    html, body, div#mapray-container { height: 100%; }
+    .map-overlay {
+        font: 12px/20px "Robot", sans-serif;
+        position: absolute;
+        width: 300px;
+        top: 0;
+        left: 0;
+        padding: 10px;
+    }
+    .map-overlay .map-overlay-inner {
+        background-color: #fff;
+        color: #000;
+        box-shadow: 0 1px 2px rgba(0,0,0,0.1);
+        border-radius: 3px;
+        padding: 10px;
+        margin-bottom: 10px;
+    }
+    .map-overlay-inner fieldset {
+        border: none;
+        padding: 0;
+        margin: 0 0 10px;
+    }
+    .map-overlay-inner fieldset:last-child {
+        margin: 0;
+    }
+    .map-overlay-inner label {
+        display: block;
+        font-weight: bold;
+        margin: 0 0 5px;
+    }
+    .map-overlay-inner input[type=range] {
+        width: 100%;
+    }
+  </style>
+</head>
+<body>
+<div id="mapray-container"></div>
+<div class="map-overlay top">
+    <div class="map-overlay-inner">
+        <fieldset>
+            <label>Google Photorealistic 3D Tiles</label>
+            Replace "&lt;your api key here&gt;" in this page with a Google Map Tiles API key.
+        </fieldset>
+        <fieldset>
+            <label>Status</label>
+            <span id="status">Loading...</span>
+        </fieldset>
+        <fieldset>
+            <label>Place</label>
+            <select id="place_select"></select>
+            <button id="jump_button">Jump</button>
+        </fieldset>
+        <fieldset>
+            <label>Solar time: <span id="time_value"></span></label>
+            <input id="time_slider" type="range" min="5" max="19" step="0.25" value="10">
+        </fieldset>
+    </div>
+</div>
+</body>
+</html>
+<script>
+  const cloudApi = new mapray.cloud.CloudApiV2({
+        tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+        token: "<your access token here>"
+    });
+    // The StandardUIView in the ui package includes mouse-based camera manipulation.
+    const uiviewer = new maprayui.StandardUIViewer( "mapray-container", {
+        dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() ),
+        atmosphere: new mapray.Atmosphere(),
+        sun_visualizer: new mapray.SunVisualizer( 32 )
+    } );
+  // The camera is placed to the south of each place, at the given horizontal distance and height (m).
+  // The photographs come from different providers by region, so jumping changes the attributions.
+  const PLACES = [
+    { label: "Hirakata Park and Hirakatakoen Station", longitude: 135.6389, latitude: 34.8065, height: 40, distance: 1335, camera_height: 700 },
+    { label: "Paris: Eiffel Tower", longitude: 2.2945, latitude: 48.8584, height: 100, distance: 1200, camera_height: 600 },
+    { label: "New York: Midtown Manhattan", longitude: -73.9857, latitude: 40.7484, height: 50, distance: 1800, camera_height: 800 },
+    { label: "San Francisco: Golden Gate Bridge", longitude: -122.4783, latitude: 37.8199, height: 50, distance: 2500, camera_height: 700 },
+    { label: "London: Westminster", longitude: -0.1246, latitude: 51.5007, height: 60, distance: 1200, camera_height: 500 },
+    { label: "Rome: Colosseum", longitude: 12.4922, latitude: 41.8902, height: 80, distance: 800, camera_height: 400 },
+    { label: "Barcelona: Sagrada Familia", longitude: 2.1744, latitude: 41.4036, height: 120, distance: 800, camera_height: 450 },
+    { label: "Sydney: Opera House", longitude: 151.2153, latitude: -33.8568, height: 30, distance: 1200, camera_height: 500 },
+    { label: "Rio de Janeiro: Christ the Redeemer", longitude: -43.2105, latitude: -22.9519, height: 710, distance: 600, camera_height: 850 }
+  ];
+  let center = PLACES[0];
+
+  function jumpTo( place ) {
+      center = place;
+      const meters_per_degree = Math.PI / 180 * mapray.GeoMath.EARTH_RADIUS;
+      uiviewer.setCameraPosition({
+        longitude: place.longitude,
+        latitude: place.latitude - place.distance / meters_per_degree,
+        height: place.camera_height
+      });
+      uiviewer.setLookAtPosition({
+        longitude: place.longitude,
+        latitude: place.latitude,
+        height: place.height
+      });
+  }
+  jumpTo( PLACES[0] );
+
+  // The terrain of Google's tiles already contains the ground, so the mapray terrain is hidden below it.
+  uiviewer.viewer.setVisibility( mapray.Viewer.Category.GROUND, false );
+
+  // The asset is 22 tall with its outline, which puts the logo itself at 18, inside the required 16 to 19.
+  const provider = new mapray.GooglePhotorealisticTiles3DProvider( { api_key: "<your api key here>" }, {
+      attributions: [ {
+          display:      "Google マップ",
+          logo:         "../data/image/GoogleMaps_Logo_WithDarkOutline.svg",
+          logo_display: { height: 22, margin: [ 10, 10, 5, 10 ], show_text: true }
+      } ]
+  } );
+  const scene = uiviewer.viewer.b3d_collection.createTiles3DScene( provider, {
+      // show_attributions makes mapray show the data attributions and the logo passed above.
+      show_attributions: true,
+      // The atmosphere lights the tiles from the sun direction set below.
+      atmosphere_lighting_mode: mapray.AtmosphereLightingMode.AUTO
+  } );
+
+  // Sun direction at an equinox (declination 0), from the solar time at the center of the view.
+  function sunDirection( solar_hour ) {
+      const hour_angle = ( solar_hour - 12 ) * 15 * Math.PI / 180;
+      const latitude = center.latitude * Math.PI / 180;
+      // East, north and up at the center
+      const east  = -Math.sin( hour_angle );
+      const north = -Math.cos( hour_angle ) * Math.sin( latitude );
+      const up    =  Math.cos( hour_angle ) * Math.cos( latitude );
+      // MLOCS of a GeoPoint has its x axis to the east, y to the north and z up.
+      const m = new mapray.GeoPoint( center.longitude, center.latitude, 0 ).getMlocsToGocsMatrix( mapray.GeoMath.createMatrix() );
+      return [ m[0] * east + m[4] * north + m[8]  * up,
+               m[1] * east + m[5] * north + m[9]  * up,
+               m[2] * east + m[6] * north + m[10] * up ];
+  }
+
+  const time_slider = document.getElementById( 'time_slider' );
+
+  function applyTime() {
+      const hour = Number( time_slider.value );
+      uiviewer.viewer.sun.setSunDirection( sunDirection( hour ) );
+      const minutes = Math.round( ( hour % 1 ) * 60 );
+      document.getElementById( 'time_value' ).textContent = Math.floor( hour ) + ":" + String( minutes ).padStart( 2, "0" );
+  }
+
+  time_slider.addEventListener( 'input', applyTime );
+  applyTime();
+
+  const place_select = document.getElementById( 'place_select' );
+  PLACES.forEach( ( place, index ) => place_select.add( new Option( place.label, index ) ) );
+  document.getElementById( 'jump_button' ).addEventListener( 'click', () => {
+      jumpTo( PLACES[ Number( place_select.value ) ] );
+      // The solar time stays the same, so the sun direction follows the new place.
+      applyTime();
+  } );
+
+  // Problems from every kind of data are reported to the viewer. item.target is the tileset a problem belongs to.
+  uiviewer.viewer.addEventListenerForLog( item => {
+      if ( item.target === scene ) {
+          document.getElementById( 'status' ).textContent = item.level + " " + item.code + ": " + item.message;
+      }
+  } );
+  const showVersion = () => {
+      const info = scene.tileset_info;
+      if ( !info ) {
+          setTimeout( showVersion, 500 );
+          return;
+      }
+      document.getElementById( 'status' ).textContent = "Loaded (3D Tiles " + info.version + ")";
+  };
+  showVersion();
+</script>

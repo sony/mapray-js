@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Display a point cloud </title>
+  <meta property="og:description" content="Display a point cloud to the map" />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body {margin: 0; padding: 0;}
+    html, body, div#mapray-container { height: 100%; }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+</body>
+</html>
+
+<script>
+    class PointCloudView extends maprayui.StandardUIViewer {
+        constructor(container, options) {
+            super(container, options);
+    }
+}
+    const cloudApi = new mapray.cloud.CloudApiV2({
+        tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+        token: "<your access token here>"
+    });
+
+    // The StandardUIView in the ui package includes mouse-based camera manipulation.
+    var uiviewer = new PointCloudView( "mapray-container", { 
+        dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() )
+    } );
+    uiviewer.viewer.render_mode = mapray.Viewer.RenderMode.WIREFRAME;
+    uiviewer.viewer.point_cloud_collection.add(　new mapray.StandardPointCloudProvider( {　url: "https://opentiles.mapray.com/pc/raw/virtualshizuoka/mount-fuji/info.json"　} ) );
+
+
+    uiviewer.setCameraPosition({
+    longitude: 138.73011944,
+    latitude: 35.35539722,
+    height: 4200
+  });
+
+  uiviewer.setLookAtPosition({
+    longitude: 138.73133611,
+    latitude:  35.35990555,
+    height: 3776
+  });
+
+
+</script>

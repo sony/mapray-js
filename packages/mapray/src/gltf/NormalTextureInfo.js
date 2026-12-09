@@ -27,7 +27,7 @@ class NormalTextureInfo extends TextureInfo {
      * @type {number}
      * @readonly
      */
-    get texCoord() { return this._scale; }
+    get scale() { return this._scale; }
 
 }
 

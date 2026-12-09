@@ -4,7 +4,9 @@
 
 precision mediump float;
 
-varying vec2      v_texcoord;              // テクスチャ座標
+out vec4 o_color;
+
+in vec2      v_texcoord;              // テクスチャ座標
 uniform sampler2D u_image;                 // 画像
 uniform float     u_alpha_clip_threshold;  // アルファクリップの閾値
 uniform vec3      u_mask_color;            // マスク色
@@ -13,7 +15,7 @@ uniform vec4      u_rid;                   // ID
 void
 main()
 {
-    vec4 texColor = texture2D( u_image, v_texcoord );
+    vec4 texColor = texture( u_image, v_texcoord );
 
     if ( texColor.a <= u_alpha_clip_threshold ) {
         discard;
@@ -23,5 +25,5 @@ main()
         discard;
     }
 
-    gl_FragColor = u_rid;
+    o_color = u_rid;
 }

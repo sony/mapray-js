@@ -1,7 +1,10 @@
 precision highp float;
 
-uniform vec3 u_color;
+out vec4 o_color;
+
+uniform vec4 u_color;
+uniform float u_display_to_scene;
 
 void main(void) {
-    gl_FragColor = vec4(u_color, 1.0);
+    o_color = vec4(u_color.xyz * u_display_to_scene, 1.0);
 }

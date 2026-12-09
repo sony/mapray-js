@@ -49,13 +49,13 @@ class HTTP {
      */
     static async fetch( method: string, url: string, query?: HTTP.Query, body?: HTTP.Body, option: RequestInit = {} )
     {
-        const queryText = !query ? "" : "?" + Object.keys( query ).map( k => k + "=" + query[k] ).join("&");
+        const request_url = HTTP._appendQuery( url, query );
         option.method = method;
         if (body) option.body = typeof(body) === "object" ? JSON.stringify(body) : body;
 
         let response;
         try {
-            response = await fetch( url + queryText, option);
+            response = await fetch( request_url, option);
         }
         catch( error: unknown ) {
             if ( error instanceof Error) {
@@ -68,6 +68,26 @@ class HTTP {
             throw new HTTP.FetchError( "Failed to fetch: " + response.statusText, url, response );
         }
         return response;
+    }
+
+    /**
+     * url に query を連結する。
+     *
+     * url 自身が既にクエリや fragment を持つ場合があるため、末尾へ連結できない。
+     * fragment はネットワークへ送られないので、その手前へ挿入する。
+     */
+    private static _appendQuery( url: string, query?: HTTP.Query ): string
+    {
+        if ( !query ) return url;
+        const keys = Object.keys( query );
+        if ( keys.length === 0 ) return url;
+        const queryText = keys.map( k => (
+            encodeURIComponent( k ) + "=" + encodeURIComponent( query[k] )
+        ) ).join( "&" );
+        const hash_index = url.indexOf( "#" );
+        const base = hash_index === -1 ? url : url.substring( 0, hash_index );
+        const fragment = hash_index === -1 ? "" : url.substring( hash_index );
+        return base + ( base.includes( "?" ) ? "&" : "?" ) + queryText + fragment;
     }
 
     static isJson( mimeType: string ) {

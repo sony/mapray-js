@@ -1,8 +1,8 @@
 /**
  * @module
  *
- * `symbol` 型スタイルレイヤーに対する [[StyleLayer]], [[LayerFlake]],
- * [[LayerFeature]] の具象クラスを定義する。
+ * `symbol` 型スタイルレイヤーに対する {@link StyleLayer}, {@link LayerFlake},
+ * {@link LayerFeature} の具象クラスを定義する。
  */
 
 import { StyleLayer, LayerFlake, LayerFeature } from "../style_layer";
@@ -24,9 +24,13 @@ import RenderStage from "../../RenderStage";
 import EntityMaterial from "../../EntityMaterial";
 import { cfa_assert } from "../../util/assertion";
 
-import symbol_vs_code from "../../shader/vectile/symbol.vert";
-import symbol_sdfield_fs_code from "../../shader/vectile/symbol_sdfield.frag";
-import symbol_color_fs_code from "../../shader/vectile/symbol_color.frag";
+import { registerBuiltinMaterial } from "../../Material";
+import SymbolPipeline from "../SymbolPipeline";
+import type GpuTexture from "../../gpu/GpuTexture";
+import type RenderPass from "../../gpu/RenderPass";
+import type RenderPipeline from "../../gpu/RenderPipeline";
+import type RenderState from "../../gpu/RenderState";
+import type UniformBufferFormat from "../../gpu/UniformBufferFormat";
 
 
 /**
@@ -79,24 +83,24 @@ export class SymbolLayer extends StyleLayer {
     {
         super( owner, json_layer, SymbolLayer.prop_specs );
 
-        this.prop_text_field   = this.__getProperty( 'text-field' );
-        this.prop_text_size    = this.__getProperty( 'text-size' );
-        this.prop_text_color   = this.__getProperty( 'text-color' );
-        this.prop_text_opacity = this.__getProperty( 'text-opacity' );
-        this.prop_text_font    = this.__getProperty( 'text-font' );
-        this.prop_text_anchor  = this.__getProperty( 'text-anchor' );
-        this.prop_text_offset  = this.__getProperty( 'text-offset' );
-        this.prop_text_halo_color = this.__getProperty( 'text-halo-color' );
-        this.prop_text_halo_width = this.__getProperty( 'text-halo-width' );
+        this.prop_text_field   = this.getProperty( 'text-field' );
+        this.prop_text_size    = this.getProperty( 'text-size' );
+        this.prop_text_color   = this.getProperty( 'text-color' );
+        this.prop_text_opacity = this.getProperty( 'text-opacity' );
+        this.prop_text_font    = this.getProperty( 'text-font' );
+        this.prop_text_anchor  = this.getProperty( 'text-anchor' );
+        this.prop_text_offset  = this.getProperty( 'text-offset' );
+        this.prop_text_halo_color = this.getProperty( 'text-halo-color' );
+        this.prop_text_halo_width = this.getProperty( 'text-halo-width' );
 
-        this.prop_icon_image   = this.__getProperty( 'icon-image' );
-        this.prop_icon_size    = this.__getProperty( 'icon-size' );
-        this.prop_icon_color   = this.__getProperty( 'icon-color' );
-        this.prop_icon_opacity = this.__getProperty( 'icon-opacity' );
-        this.prop_icon_anchor  = this.__getProperty( 'icon-anchor' );
-        this.prop_icon_offset  = this.__getProperty( 'icon-offset' );
-        this.prop_icon_halo_color = this.__getProperty( 'icon-halo-color' );
-        this.prop_icon_halo_width = this.__getProperty( 'icon-halo-width' );
+        this.prop_icon_image   = this.getProperty( 'icon-image' );
+        this.prop_icon_size    = this.getProperty( 'icon-size' );
+        this.prop_icon_color   = this.getProperty( 'icon-color' );
+        this.prop_icon_opacity = this.getProperty( 'icon-opacity' );
+        this.prop_icon_anchor  = this.getProperty( 'icon-anchor' );
+        this.prop_icon_offset  = this.getProperty( 'icon-offset' );
+        this.prop_icon_halo_color = this.getProperty( 'icon-halo-color' );
+        this.prop_icon_halo_width = this.getProperty( 'icon-halo-width' );
 
         this.__text_image_cache = this._ensure_text_image_cache();
         this.__image_manager    = owner.__image_manager;
@@ -148,9 +152,12 @@ export class SymbolLayer extends StyleLayer {
     /**
      * マテリアルを取得
      */
-    getMaterial( glenv: GLEnv,
-                 stype: 'sdf' | 'color' ): SymbolMaterial
+    getMaterial( glenv: GLEnv, stype: 'sdf' | 'color', render_target: RenderStage.RenderTarget ): SymbolMaterial
     {
+        if ( render_target === RenderStage.RenderTarget.RID ) {
+            return this.getPickMaterial( glenv, stype );
+        }
+
         let map = SymbolLayer._material_cache.get( glenv );
 
         if ( map === undefined ) {
@@ -169,6 +176,44 @@ export class SymbolLayer extends StyleLayer {
         }
 
         return material;
+    }
+
+
+    /**
+     * Pick 用マテリアルを取得
+     */
+    getPickMaterial( glenv: GLEnv, stype: "sdf" | "color" ): SymbolMaterial
+    {
+        let map = SymbolLayer._pick_material_cache.get( glenv );
+
+        if ( map === undefined ) {
+            map = new Map();
+            SymbolLayer._pick_material_cache.set( glenv, map );
+        }
+
+        const key = `stype: ${stype}`;
+
+        let material = map.get( key );
+
+        if ( material === undefined ) {
+            // 存在しないので新たにマテリアルを生成
+            material = new SymbolMaterial( glenv, stype, { ridMaterial: true } );
+            map.set( key, material );
+        }
+
+        return material;
+    }
+
+
+    // from StyleLayer
+    public getPropSpec( property_name: string ): PropSpec | undefined
+    {
+        for ( const prop_spec of SymbolLayer.prop_specs ) {
+            if ( prop_spec.name === property_name ) {
+                return prop_spec;
+            }
+        }
+        return undefined;
     }
 
 
@@ -281,6 +326,12 @@ export class SymbolLayer extends StyleLayer {
             value_type: 'number',
             default_value: 0,
         },
+        {
+            name: 'visibility',
+            category: 'layout',
+            value_type: 'string',
+            default_value: "visible",
+        },
     ];
 
 
@@ -289,6 +340,10 @@ export class SymbolLayer extends StyleLayer {
      */
     private static readonly _material_cache = new WeakMap<GLEnv, Map<string, SymbolMaterial>>();
 
+    /**
+     * マテリアル・キャッシュ (rid)
+     */
+    private static readonly _pick_material_cache = new WeakMap<GLEnv, Map<string, SymbolMaterial>>();
 
     /**
      * `SymbolLayer` インスタンス間で共有する `TextImageCache` インスタンス
@@ -303,7 +358,7 @@ export class SymbolLayer extends StyleLayer {
 
 
 /**
- * [[SymbolLayer]] 用の [[LayerFlake]] 実装クラス
+ * {@link SymbolLayer} 用の {@link LayerFlake} 実装クラス
  */
 class SymbolFlake extends LayerFlake<SymbolLayer> {
 
@@ -325,10 +380,14 @@ class SymbolFlake extends LayerFlake<SymbolLayer> {
 
     // from LayerFlake
     override createLayerFeature( feature:   Feature,
-                                 flake_ctx: FlakeContext ): LayerFeature
+                                 flake_ctx: FlakeContext ): LayerFeature | undefined
     {
         if ( !(feature instanceof PointFeature) ) {
             throw new Error( "Unexcepted GeomType" );
+        }
+
+        if ( !SymbolFeature.isTileCoordinateValid( feature ) ) {
+            return undefined;
         }
 
         return new SymbolFeature( feature, this, flake_ctx );
@@ -374,9 +433,12 @@ class SymbolFlake extends LayerFlake<SymbolLayer> {
         const flake_primitives: Primitive[] = [];
 
         for ( const layer_feature of this._layer_features.values() ) {
+            if ( !layer_feature.getVisibility() ) {
+                continue;
+            }
             cfa_assert( layer_feature instanceof SymbolFeature );
             const feature_primitives = layer_feature.createPrimitives( flake_ctx );
-            Array.prototype.push.apply( flake_primitives, feature_primitives );
+            flake_primitives.push( ...feature_primitives );
         }
 
         return flake_primitives;
@@ -386,7 +448,7 @@ class SymbolFlake extends LayerFlake<SymbolLayer> {
 
 
 /**
- * [[SymbolLayer]] 用の [[LayerFeature]] 実装クラス
+ * {@link SymbolLayer} 用の {@link LayerFeature} 実装クラス
  */
 class SymbolFeature extends LayerFeature<SymbolFlake, PointFeature> {
 
@@ -410,7 +472,14 @@ class SymbolFeature extends LayerFeature<SymbolFlake, PointFeature> {
         this._gres_text = this._buildTextGraphicsResource( flake_ctx );
         this._gres_icon = this._buildIconGraphicsResource( flake_ctx );
 
-        this._position = GeoMath.createVector3f( this._get_local_position( flake_ctx ) );
+        const coords = feature.points.vertices;
+        const is_out_of_bounds = (
+            coords[0] < 0.0 || 1.0 < coords[0] ||
+            coords[1] < 0.0 || 1.0 < coords[1]
+        );
+        if ( !is_out_of_bounds ) {
+            this._position = GeoMath.createVector3f( this._get_local_position( coords, flake_ctx ) );
+        }
     }
 
 
@@ -499,12 +568,20 @@ class SymbolFeature extends LayerFeature<SymbolFlake, PointFeature> {
      */
     createPrimitives( flake_ctx: FlakeContext ): Primitive[]
     {
+        if ( !this._position ) return [];
+
         const     glenv = flake_ctx.stage.glenv;
+        const render_target = flake_ctx.stage.getRenderTarget();
         const sym_layer = this.layer_flake.style_layer;
 
         const primitives: Primitive[] = [];
 
         const transform = this._createTransform();
+
+        let pick_render_stage: RenderStage.PickRenderStage | undefined = undefined;
+        if ( flake_ctx.stage instanceof( RenderStage.PickRenderStage ) ) {
+            pick_render_stage = flake_ctx.stage;
+        }
 
         // テキスト
         if ( this._gres_text ) {
@@ -537,6 +614,7 @@ class SymbolFeature extends LayerFeature<SymbolFlake, PointFeature> {
                 gres.mesh = createSymbolMesh( glenv, image_info, build_info );
                 gres.img_psize[0] = 1 / image_info.texture_width;
                 gres.img_psize[1] = 1 / image_info.texture_height;
+                this._gres_text_offset_max = calcSymbolOffsetMax( image_info, build_info );
             }
 
             const props: SymbolMaterialProperty = {
@@ -551,11 +629,16 @@ class SymbolFeature extends LayerFeature<SymbolFlake, PointFeature> {
 
             const prim = new Primitive( glenv,
                                         gres.mesh,
-                                        sym_layer.getMaterial( glenv, 'sdf' ),
+                                        sym_layer.getMaterial( glenv, 'sdf', render_target ),
                                         transform );
             prim.properties = props;
 
             primitives.push( prim );
+
+            // setting Primitive.rid && pushing for PickRenderStage._rid_map
+            if ( pick_render_stage ) {
+                pick_render_stage.onPushPrimitive( prim, this );
+            }
         }
 
         // アイコン
@@ -591,6 +674,7 @@ class SymbolFeature extends LayerFeature<SymbolFlake, PointFeature> {
                     gres.mesh = createSymbolMesh( glenv, image_info, build_info );
                     gres.img_psize[0] = 1 / image_info.texture_width  / this._icon_size;
                     gres.img_psize[1] = 1 / image_info.texture_height / this._icon_size;
+                    this._gres_icon_offset_max = calcSymbolOffsetMax( image_info, build_info );
                 }
 
                 const props: SymbolMaterialProperty = {
@@ -605,11 +689,16 @@ class SymbolFeature extends LayerFeature<SymbolFlake, PointFeature> {
 
                 const prim = new Primitive( glenv,
                                             gres.mesh,
-                                            sym_layer.getMaterial( glenv, 'sdf' ),
+                                            sym_layer.getMaterial( glenv, 'sdf', render_target ),
                                             transform );
                 prim.properties = props;
 
                 primitives.push( prim );
+
+                // setting Primitive.rid && pushing for PickRenderStage._rid_map
+                if ( pick_render_stage ) {
+                    pick_render_stage.onPushPrimitive( prim, this );
+                }
             }
             else {
                 /* ColorIconGraphicsResource */
@@ -626,11 +715,16 @@ class SymbolFeature extends LayerFeature<SymbolFlake, PointFeature> {
 
                 const prim = new Primitive( glenv,
                                             gres.mesh,
-                                            sym_layer.getMaterial( glenv, 'color' ),
+                                            sym_layer.getMaterial( glenv, 'color', render_target ),
                                             transform );
                 prim.properties = props;
 
                 primitives.push( prim );
+
+                // setting Primitive.rid && pushing for PickRenderStage._rid_map
+                if ( pick_render_stage ) {
+                    pick_render_stage.onPushPrimitive( prim, this );
+                }
             }
         }
 
@@ -713,6 +807,8 @@ class SymbolFeature extends LayerFeature<SymbolFlake, PointFeature> {
             depth_factor: this._calculateTextDepthFactor(),
         };
 
+        this._gres_text_offset_max = calcSymbolOffsetMax( image_info, build_info );
+
         return {
             mesh: createSymbolMesh( flake_ctx.stage.glenv, image_info, build_info ),
             image_handle,
@@ -761,6 +857,8 @@ class SymbolFeature extends LayerFeature<SymbolFlake, PointFeature> {
 
             build_info.depth_factor = this._calculateIconDepthFactor( image.image.height );
 
+            this._gres_icon_offset_max = calcSymbolOffsetMax( image_info, build_info );
+
             return {
                 tag:  'sdf-icon',
 
@@ -781,6 +879,21 @@ class SymbolFeature extends LayerFeature<SymbolFlake, PointFeature> {
             const icon_height = image.image_upper[1] - image.image_lower[1];
 
             build_info.depth_factor = this._calculateIconDepthFactor( icon_height );
+
+            const image_info: ImageInfo = {
+                texture_width:   image.texture_size[0],
+                texture_height:  image.texture_size[1],
+                display_lower_x: image.image_lower[0],
+                display_lower_y: image.image_lower[1],
+                display_upper_x: image.image_upper[0],
+                display_upper_y: image.image_upper[1],
+                anchor_lower_x:  image.image_lower[0],
+                anchor_lower_y:  image.image_lower[1],
+                anchor_upper_x:  image.image_upper[0],
+                anchor_upper_y:  image.image_upper[1],
+            };
+
+            this._gres_icon_offset_max = calcSymbolOffsetMax( image_info, build_info );
 
             return {
                 tag:  'color-icon',
@@ -808,15 +921,14 @@ class SymbolFeature extends LayerFeature<SymbolFlake, PointFeature> {
 
 
     /**
-     * フィーチャーの位置を取得 (モデル座標)
+     * 位置を取得 (モデル座標)
+     * @param coords ALCS座標
      */
-    private _get_local_position( flake_ctx: FlakeContext ): Vector3
+    private _get_local_position( coords: ArrayLike<number>, flake_ctx: FlakeContext ): Vector3
     {
         const  pi = Math.PI;
         const pot = Math.pow( 2, 1 - flake_ctx.z );  // 2^(1 - Z)
 
-        // ALCS 座標
-        const coords = this.feature.points.vertices;
         const xa = coords[0];
         const ya = coords[1];
 
@@ -852,7 +964,7 @@ class SymbolFeature extends LayerFeature<SymbolFlake, PointFeature> {
 
 
     /**
-     * 文字列を手前に移動する量 (画素数相当)
+     * 文字列を手前に移動する量 (ピクセル数相当)
      */
     private _calculateTextDepthFactor(): number
     {
@@ -862,7 +974,7 @@ class SymbolFeature extends LayerFeature<SymbolFlake, PointFeature> {
 
 
     /**
-     * アイコンを手前に移動する量 (画素数相当)
+     * アイコンを手前に移動する量 (ピクセル数相当)
      */
     private _calculateIconDepthFactor( icon_height: number ): number
     {
@@ -887,6 +999,53 @@ class SymbolFeature extends LayerFeature<SymbolFlake, PointFeature> {
     }
 
 
+    /**
+     * タイル座標値は適正か
+     */
+    public static isTileCoordinateValid( feature: PointFeature ): boolean
+    {
+        const xa = feature.points.vertices[0];
+        const ya = feature.points.vertices[1];
+        if ( xa < 0 || xa > 1 || ya < 0 || ya > 1 ) {
+            return false;
+        }
+        return true;
+    }
+
+
+    /**
+     * LayerFeature 原点から描画位置までの最大オフセット量の取得
+     * @returns [ x 方向のオフセット最大値, y 方向のオフセット最大値 ] default. [0, 0]
+     * @internal
+     */
+    getLayerFeatureOffsetMax(): number[]
+    {
+        const ret = [0, 0];
+
+        if ( this._gres_text_offset_max ) {
+            const offset_max = this._gres_text_offset_max;
+            if ( ret[0] < offset_max[0] ) {
+                ret[0] = offset_max[0];
+            }
+            if ( ret[1] < offset_max[1] ) {
+                ret[1] = offset_max[1];
+            }
+        }
+
+        if ( this._gres_icon_offset_max ) {
+            const offset_max = this._gres_icon_offset_max;
+            if ( ret[0] < offset_max[0] ) {
+                ret[0] = offset_max[0];
+            }
+            if ( ret[1] < offset_max[1] ) {
+                ret[1] = offset_max[1];
+            }
+        }
+
+        return ret;
+    }
+
+
     // グラフィックス資源を構築したときのパラメータ
     private _text_field:  string;
     private _text_size:   number;
@@ -906,8 +1065,11 @@ class SymbolFeature extends LayerFeature<SymbolFlake, PointFeature> {
     private _gres_icon: IconGraphicsResource | null;
 
     // 位置 (モデル座標系)
-    private readonly _position: Vector3;
+    private readonly _position?: Vector3;
 
+    // テキスト・アイコンのグラフィックスオフセット量最大値 ( pick 用 視錘台幅推定用 ) [px]
+    private _gres_text_offset_max?: number[];
+    private _gres_icon_offset_max?: number[];
 }
 
 
@@ -989,6 +1151,50 @@ function createSymbolVertices( image_info: ImageInfo,
 
 
 /**
+ * シンボルのキャンバス座標系におけるオフセット最大値 [px] を計算
+ * @param image_info - シンボル画像の情報
+ * @param build_info - メッシュの生成情報
+ * createSymbolVertices() と同等の計算をしています。
+ * @returns [ x 方向のオフセット最大値, y 方向のオフセット最大値 ]
+ */
+function calcSymbolOffsetMax( image_info: ImageInfo, build_info: MeshBuildInfo ): number[]
+{
+    // アンカーの座標
+    let anchor_x = ( image_info.anchor_lower_x + image_info.anchor_upper_x ) / 2;
+    let anchor_y = ( image_info.anchor_lower_y + image_info.anchor_upper_y ) / 2;
+    const at_dir = anchor_translate_direction[build_info.anchor];
+    if ( at_dir !== undefined ) {
+        anchor_x += at_dir[0] * ( image_info.anchor_upper_x - image_info.anchor_lower_x ) / 2;
+        anchor_y += at_dir[1] * ( image_info.anchor_upper_y - image_info.anchor_lower_y ) / 2;
+    }
+
+    // オフセットによるアンカーの移動
+    anchor_x -= build_info.offset[0];
+    anchor_y += build_info.offset[1];
+
+    // スクリーン座標オフセット
+    const offset_lx = ( image_info.display_lower_x - anchor_x ) * build_info.scale;
+    const offset_rx = ( image_info.display_upper_x - anchor_x ) * build_info.scale;
+    const offset_by = ( image_info.display_lower_y - anchor_y ) * build_info.scale;
+    const offset_ty = ( image_info.display_upper_y - anchor_y ) * build_info.scale;
+
+    let ret_x = Math.abs( offset_lx );
+    let len = Math.abs( offset_rx );
+    if ( ret_x < len ) {
+        ret_x = len;
+    }
+
+    let ret_y = Math.abs( offset_by );
+    len = Math.abs( offset_ty );
+    if ( ret_y < len ) {
+        ret_y = len;
+    }
+
+    return [ret_x, ret_y];
+}
+
+
+/**
  * シェーダの `u_halo_width` に設定する値である。
  *
  * 詳細は定数 `DIST_FACTOR` の説明を参照のこと。
@@ -1033,7 +1239,7 @@ interface MeshBuildInfo {
     /**
      * アンカーのオフセット量
      *
-     * 表示スケール無しでの表示の画素単位の変位量を表している。
+     * 表示スケール無しでの表示のピクセル単位の変位量を表している。
      *
      * そのため、アンカー点がこの量の逆方向に動くことと同等である。
      *
@@ -1075,7 +1281,7 @@ interface GraphicsResource {
 
 
     /**
-     * テクスチャ空間での画面画素の寸法
+     * テクスチャ空間での画面ピクセルの寸法
      */
     img_psize: Vector2;
 
@@ -1128,7 +1334,7 @@ interface ColorIconGraphicsResource extends GraphicsResource {
     /**
      * シンボルのテクスチャ
      */
-    texture: WebGLTexture;
+    texture: GpuTexture;
 
 }
 
@@ -1146,18 +1352,22 @@ class SymbolMaterial extends EntityMaterial {
 
     constructor( glenv:   GLEnv,
                  stype: 'sdf' | 'color',
-                 options: MaterailOption = {} )
+                 options: MaterialOption = {} )
     {
-        const preamble = SymbolMaterial._getPreamble( options );
-        const  fs_code = (stype === 'sdf') ? symbol_sdfield_fs_code : symbol_color_fs_code;
+        super( glenv );
+        this._variant = { stype, rid: options.ridMaterial ?? false };
+    }
 
-        super( glenv,
-               preamble + symbol_vs_code,
-               preamble + fs_code );
 
-        // 不変パラメータを事前設定
-        this.bindProgram();
-        this.setInteger( "u_image", SymbolMaterial.TEXUNIT_IMAGE );
+    // from Material
+    override get draw_uniforms(): UniformBufferFormat { return SymbolPipeline.DRAW_UNIFORMS; }
+
+
+    // from Material
+    protected override describePipeline( pass:         RenderPass,
+                                         render_state: RenderState ): RenderPipeline.Option
+    {
+        return SymbolPipeline.option( pass, render_state, this._variant );
     }
 
 
@@ -1180,73 +1390,48 @@ class SymbolMaterial extends EntityMaterial {
         // mat4 u_obj_to_view
         this.setObjToView( stage, primitive );
 
-        // mat4 u_view_to_clip
-        const view_to_clip = SymbolMaterial._view_to_clip;
-        GeoMath.copyMatrix( stage._view_to_clip, view_to_clip );
-        this.setMatrix( "u_view_to_clip", view_to_clip );
-
         // 画面パラメータ: {2/w, 2/h, pixel_step}
         // vec3 u_sparam
         const sparam = SymbolMaterial._sparam;
         sparam[0] = 2 / stage._width;
         sparam[1] = 2 / stage._height;
         sparam[2] = stage.pixel_step;
-        this.setVector3( "u_sparam", sparam );
 
-        if ( stage.getRenderTarget() === RenderStage.RenderTarget.SCENE ) {
-            // テクスチャのバインド
-            // sampler2D u_image
-            const image_tex = props["u_image"];
-            this.bindTexture2D( SymbolMaterial.TEXUNIT_IMAGE, image_tex );
+        // テクスチャのバインド
+        // sampler2D u_image
+        this.bindGpuTexture( UNIT_IMAGE, props["u_image"] );
 
+        this.sendUniforms( SymbolPipeline.DRAW_UNIFORMS, {
+            u_sparam:       sparam,
             // フィーチャー位置 (モデル座標系)
-            this.setVector3( "u_position", props["u_position"] );
-
-            // テクスチャ空間での画面画素の寸法
-            this.setVector2( "u_img_psize", props["u_img_psize"] );
-
+            u_position:     props["u_position"],
+            // テクスチャ空間での画面ピクセルの寸法
+            u_img_psize:    props["u_img_psize"],
             // シンボル本体の RGBA 色
-            this.setVector4( "u_color", props["u_color"] );
-
+            u_color:        props["u_color"],
             // シンボル全体の不透明度
-            this.setFloat( "u_opacity", props["u_opacity"] );
-
+            u_opacity:      props["u_opacity"],
             // シンボル縁取りの RGBA 色
-            this.setVector4( "u_halo_color", props["u_halo_color"] );
-
+            u_halo_color:   props["u_halo_color"],
             // シンボル縁取り太さ - DIST_LOWER
-            this.setFloat( "u_halo_width", GeoMath.clamp( props["u_halo_width"],
-                                                          0.0, SymbolMaterial.MAX_HALO_WIDTH ) );
-        }
+            u_halo_width:   GeoMath.clamp( props["u_halo_width"], 0.0, SymbolMaterial.MAX_HALO_WIDTH ),
+        } );
     }
 
 
-    /**
-     * シェーダの前文を取得
-     *
-     * @private
-     */
-    private static _getPreamble( _options: MaterailOption ): string
-    {
-        const lines = [];
+    /** バリアント。シェーダは構築子で決まるので差し替えない */
+    private readonly _variant: SymbolPipeline.Variant;
 
-        lines.push( `#define _DIST_FACTOR_ (float(${DIST_FACTOR}))` );
-        lines.push( `#define _DIST_LOWER_ (float(${DIST_LOWER}))` );
-
-        // lines を文字列にして返す
-        return lines.join( "\n" ) + "\n\n";
-    }
-
-
-    private static readonly TEXUNIT_IMAGE  = 0;      // 画像のテクスチャユニット
     private static readonly MAX_HALO_WIDTH = 0.999;  // u_halo_width の最大値
 
 
     // 計算用一時領域
     private static readonly _sparam = GeoMath.createVector3f();
-    private static readonly _view_to_clip = GeoMath.createMatrixf();
 
 }
+
+
+const UNIT_IMAGE = SymbolPipeline.TEXTURE_UNITS.require( "u_image" );
 
 
 /**
@@ -1290,13 +1475,13 @@ function equalsArray<T>( a: ArrayLike<T>,
 
 
 /**
- * [[SymbolMaterial]] 用のプロパティ型
+ * {@link SymbolMaterial} 用のプロパティ型
  */
 interface SymbolMaterialProperty {
 
     u_position: Vector3;
 
-    u_image:     WebGLTexture;
+    u_image:     GpuTexture;
     u_img_psize: Vector2;
     u_color:     Vector4;
     u_opacity:   number;
@@ -1310,5 +1495,9 @@ interface SymbolMaterialProperty {
 /**
  * マテリアル構築子のオプション
  */
-interface MaterailOption {
+interface MaterialOption {
+    ridMaterial?: boolean;
 }
+
+
+registerBuiltinMaterial( SymbolMaterial );

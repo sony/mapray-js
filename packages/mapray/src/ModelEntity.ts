@@ -2,6 +2,7 @@ import ModelContainer from "./ModelContainer";
 import Primitive from "./Primitive";
 
 import Scene from "./Scene";
+import { MaprayError, LogCode, LogSource, markOnce } from "./MaprayError";
 import Entity from "./Entity";
 import GeoMath, { Vector3, Matrix, Vector4 } from "./GeoMath";
 import GeoPoint from "./GeoPoint";
@@ -18,6 +19,15 @@ import RenderStage from "./RenderStage";
 
 /**
  * モデルエンティティ
+ *
+ * @animationBinding
+ *
+ * | Name        | Type                      |
+ * | ----------- | ------------------------- |
+ * | position    | vector3                   |
+ * | orientation | matrix, vector3, vector4  |
+ * | scale       | vector3, number           |
+ *
  */
 class ModelEntity extends Entity {
 
@@ -25,14 +35,15 @@ class ModelEntity extends Entity {
 
     private _matrix: Matrix = GeoMath.setIdentity( GeoMath.createMatrix() );
 
+    /** offset行列  初期状態は _setupModelObject で container の行列が設定される */
+    private _matrix_offset: Matrix = GeoMath.createMatrix();
+
     private _scale: Vector3 = GeoMath.createVector3( [1, 1, 1] );
 
     private _primitive_producer: ModelEntity.PrimitiveProducer = new ModelEntity.PrimitiveProducer( this );
 
     /** 座標変換モード */
     private _transform_mode: ModelEntity.TransformMode = ModelEntity.TransformMode.POSITION_MLOCS_SCALE_ORIENTATION;
-
-
 
     /**
      * @param scene  所属可能シーン
@@ -52,6 +63,36 @@ class ModelEntity extends Entity {
             this._setupTransform( json );
             this._setupModelObject( json, refs );
         }
+    }
+
+
+    /**
+     * 陰影をシーン輝度で計算し、トーンマップの前の HDR のパスで描く。anchor_mode は
+     * 最前面へ重ねる表示層の機能なので対象外。
+     *
+     * @internal
+     */
+    override get scene_referred(): boolean { return !this.anchor_mode; }
+
+
+    /**
+     * offset行列の取得
+     *
+     */
+    getMatrixOffset(): Matrix
+    {
+        return this._matrix_offset;
+    }
+
+
+    /**
+     * offset行列を設定
+     *
+     */
+    setMatrixOffset( mat: Matrix )
+    {
+        GeoMath.copyMatrix( mat, this._matrix_offset );
+        this._primitive_producer.setOffsetTransform( this._matrix_offset );
     }
 
 
@@ -111,6 +152,7 @@ class ModelEntity extends Entity {
     }
 
 
+    /** @internal */
     override getPrimitiveProducer(): ModelEntity.PrimitiveProducer | undefined
     {
         return this._primitive_producer;
@@ -149,9 +191,14 @@ class ModelEntity extends Entity {
         //   ベクトルの要素が longitude, latitude, altitude 順であると解釈
         const position_temp = new GeoPoint();
 
+        // アニメーションの更新は毎フレーム呼ばれうるので、公開 setter と違って投げずにログに出す
         block.addEntry( "position", [ vector3 ], null, ( value: any ) => {
+            if ( this.transform_mode === ModelEntity.TransformMode.GOCS_MATRIX ) {
+                this._reportIgnoredCall( "ModelEntity.animation.position" );
+                return;
+            }
             position_temp.setFromArray( value );  // Vector3 -> GeoPoint
-            this.setPosition( position_temp );
+            this._assignPosition( position_temp );
         } );
 
         // パラメータ名: orientation
@@ -177,10 +224,14 @@ class ModelEntity extends Entity {
                     this._setQuaternion( value );
                 }
                 else { // orientation_type === vector3
+                    if ( this.transform_mode === ModelEntity.TransformMode.GOCS_MATRIX ) {
+                        this._reportIgnoredCall( "ModelEntity.animation.orientation (vector3)" );
+                        return;
+                    }
                     orientation_temp.heading = value[0];
                     orientation_temp.tilt    = value[1];
                     orientation_temp.roll    = value[2];
-                    this.setOrientation( orientation_temp );
+                    this._assignOrientation( orientation_temp );
                 }
         } );
 
@@ -198,14 +249,18 @@ class ModelEntity extends Entity {
         };
 
         block.addEntry( "scale", [vector3, number], scale_tsolver, ( value: any ) => {
+            if ( this.transform_mode === ModelEntity.TransformMode.GOCS_MATRIX ) {
+                this._reportIgnoredCall( "ModelEntity.animation.scale" );
+                return;
+            }
             if ( scale_type === vector3 ) {
-                this.setScale( value );
+                this._assignScale( value );
             }
             else { // scale_type === number
                 scale_temp[0] = value;
                 scale_temp[1] = value;
                 scale_temp[2] = value;
-                this.setScale( scale_temp );
+                this._assignScale( scale_temp );
             }
         } );
     }
@@ -252,8 +307,19 @@ class ModelEntity extends Entity {
     private _setupModelObject( json: ModelEntity.Json, refs: Entity.ReferenceMap )
     {
         let container = refs[json.ref_model] as ModelContainer;
+        this._matrix_offset = container.getOffsetTransform();
 
         this._primitive_producer.setModelObject( container, json.index );
+    }
+
+
+    /** transform_mode と合わない変換の設定を無視したことをログに出す。アニメーションが毎フレーム呼ぶので、呼び出し名ごとに 1 回 */
+    private _reportIgnoredCall( feature: string ): void
+    {
+        if ( !markOnce( this, feature ) ) return;
+        this.scene.log( new MaprayError( LogCode.INVALID_STATE,
+            "invalid transform mode: " + this.transform_mode + "; " + feature + " ignored",
+            { feature, target: this, source: LogSource.SCENE_GRAPH } ) );
     }
 
 
@@ -261,13 +327,20 @@ class ModelEntity extends Entity {
      * モデル原点位置を設定
      *
      * @param value  モデル原点の位置
+     *
+     * @throws Error  変換モードが `GOCS_MATRIX` の場合（呼び出し前の状態を保つ）
      */
     setPosition( value: GeoPoint )
     {
         if ( this.transform_mode === ModelEntity.TransformMode.GOCS_MATRIX ) {
-            console.log("Warning: invalid transform mode: " + this.transform_mode);
-            return;
+            throw new Error( "ModelEntity.setPosition() cannot be used when the transform mode is GOCS_MATRIX" );
         }
+        this._assignPosition( value );
+    }
+
+
+    private _assignPosition( value: GeoPoint )
+    {
         let op = this._position;  // 変更前の位置
 
         if ( value.longitude != op.longitude ||
@@ -284,14 +357,22 @@ class ModelEntity extends Entity {
      * モデルの向きを設定
      *
      * @param value  モデルの向き
+     *
+     * @throws Error  変換モードが `GOCS_MATRIX` の場合（呼び出し前の状態を保つ）
      */
     setOrientation( value: Orientation )
     {
         if ( this.transform_mode === ModelEntity.TransformMode.GOCS_MATRIX ) {
-            console.log("Warning: invalid transform mode: " + this.transform_mode);
-            return;
+            throw new Error( "ModelEntity.setOrientation() cannot be used when the transform mode is GOCS_MATRIX" );
         }
+        this._assignOrientation( value );
+    }
+
+
+    private _assignOrientation( value: Orientation )
+    {
         value.getTransformMatrix( sameScaleVector3, this._matrix );
+        this._primitive_producer.onChangeMatrix();
     }
 
 
@@ -299,14 +380,22 @@ class ModelEntity extends Entity {
      * モデルのスケールを設定
      *
      * @param value  モデルのスケール
+     *
+     * @throws Error  変換モードが `GOCS_MATRIX` の場合（呼び出し前の状態を保つ）
      */
     setScale( value: Vector3 )
     {
         if ( this.transform_mode === ModelEntity.TransformMode.GOCS_MATRIX ) {
-            console.log("Warning: invalid transform mode: " + this.transform_mode);
-            return;
+            throw new Error( "ModelEntity.setScale() cannot be used when the transform mode is GOCS_MATRIX" );
         }
+        this._assignScale( value );
+    }
+
+
+    private _assignScale( value: Vector3 )
+    {
         GeoMath.copyVector3( value, this._scale );
+        this._primitive_producer.onChangeMatrix();
     }
 
 
@@ -319,15 +408,17 @@ class ModelEntity extends Entity {
     private _setRotation( value: Matrix )
     {
         if ( this.transform_mode === ModelEntity.TransformMode.GOCS_MATRIX ) {
-            console.log("Warning: invalid transform mode: " + this.transform_mode);
+            this._reportIgnoredCall( "ModelEntity.animation.orientation (matrix)" );
             return;
         }
         GeoMath.copyMatrix( value, this._matrix );
+        this._primitive_producer.onChangeMatrix();
     }
 
     private _setQuaternion( value: Vector4 )
     {
         GeoMath.copyMatrix(GeoMath.quat_to_matrix( [1,1,1], value, GeoMath.createMatrix()), this._matrix );
+        this._primitive_producer.onChangeMatrix();
     }
 
     /**
@@ -336,10 +427,11 @@ class ModelEntity extends Entity {
     private setMatrix( value: Matrix )
     {
         if ( this.transform_mode === ModelEntity.TransformMode.POSITION_MLOCS_SCALE_ORIENTATION ) {
-            console.log("Warning: invalid transform mode: " + this.transform_mode);
+            this._reportIgnoredCall( "ModelEntity transform matrix" );
             return;
         }
         GeoMath.copyMatrix( value, this._matrix );
+        this._primitive_producer.onChangeMatrix();
     }
 
 
@@ -350,7 +442,7 @@ class ModelEntity extends Entity {
      */
     private _getElevation(): number
     {
-        return this.scene.viewer.getExistingElevation( this._position );
+        return this.scene.viewer.getElevation( this._position );
     }
 
 }
@@ -403,10 +495,21 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
     private _pickPrimitives: Primitive[] = [];
 
     /** 各プリミティブ座標系からエンティティ座標系への変換行列 */
+    private _org_ptoe_array: Matrix[] = [];
+
+    /** container.offset_transform と org_ptoe を mulAAした行列 */
     private _ptoe_array: Matrix[] = [];
+
+    /** entity座標系からGOCS座標系への変換行列 */
+    private _entity_to_gocs: Matrix;
 
     /** 絶対高度に変換した位置のキャッシュ (null なら無効) */
     private _abs_position: GeoPoint | null = null;
+
+    /** primitive更新フラグ */
+    private _scene_primitives_dirty: boolean = true;
+    private _pick_primitives_dirty: boolean = true;
+
 
     /**
      * @param entity
@@ -414,6 +517,7 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
     constructor( entity: ModelEntity )
     {
         super( entity );
+        this._entity_to_gocs = GeoMath.createMatrix();
     }
 
 
@@ -432,18 +536,38 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
      */
     setModelObject( container: ModelContainer, index?: number|string )
     {
+        const container_offset_transform = container.getOffsetTransform();
+
         let primitives = container.createPrimitives( index, { ridMaterial: false } );
         let pickPrimitives = container.createPrimitives( index, { ridMaterial: true } );
 
         if ( primitives ) {
             this._primitives = primitives;
             this._pickPrimitives = pickPrimitives ? pickPrimitives : [];
-            this._ptoe_array = primitives.map( prim => GeoMath.createMatrix( prim.transform ) );
+            this._org_ptoe_array = primitives.map( prim => GeoMath.createMatrix( prim.transform ) );
+            this._ptoe_array = primitives.map( prim => GeoMath.mul_AA( container_offset_transform, prim.transform, GeoMath.createMatrix() ) );
         }
         else {
             // ModelContainer からモデルが見つからなかった
             throw new Error( "model is not found in ModelContainer" );
         }
+    }
+
+
+    /**
+     * offset transform の行列を設定
+     * @param mat offset行列
+     */
+    setOffsetTransform( mat: Matrix )
+    {
+        // make offset_ptoe array
+        for ( let i = 0; i < this._primitives.length; ++i ) {
+            GeoMath.mul_AA( mat, this._org_ptoe_array[i], this._ptoe_array[i] );
+        }
+
+        this.needToCreateRegions();
+        this._scene_primitives_dirty = true;
+        this._pick_primitives_dirty = true;
     }
 
 
@@ -467,6 +591,8 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
     onChangeElevation( regions: EntityRegion[] )
     {
         this._abs_position = null;  // キャッシュを無効化
+        this._scene_primitives_dirty = true;
+        this._pick_primitives_dirty = true;
     }
 
 
@@ -475,16 +601,27 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
      */
     getPrimitives( stage: RenderStage )
     {
-        const entity_to_gocs = this.getMatrix( GeoMath.createMatrix() );
+        if ( stage.getRenderTarget() === RenderStage.RenderTarget.SCENE ) {
+            if ( !this._scene_primitives_dirty ) {
+                return this._primitives;
+            }
+            this._scene_primitives_dirty = false;
+        }
+        else {
+            if ( !this._pick_primitives_dirty ) {
+                return this._pickPrimitives;
+            }
+            this._pick_primitives_dirty = false;
+        }
+
+        this.getMatrix( this._entity_to_gocs );
 
         // Primitive#transform を設定
-        var primitives = stage.getRenderTarget() === RenderStage.RenderTarget.SCENE ? this._primitives : this._pickPrimitives;
-        var ptoe_array = this._ptoe_array;
+        const primitives = stage.getRenderTarget() === RenderStage.RenderTarget.SCENE ? this._primitives : this._pickPrimitives;
         for ( var i = 0; i < primitives.length; ++i ) {
-            var prim = primitives[i];
-            var ptoe = ptoe_array[i];
-            // prim.transform = entity_to_gocs * ptoe
-            GeoMath.mul_AA( entity_to_gocs, ptoe, prim.transform );
+            const prim = primitives[i];
+            const ptoe = this._ptoe_array[i];
+            GeoMath.mul_AA( this._entity_to_gocs, ptoe, prim.transform );
         }
         return primitives;
     }
@@ -573,6 +710,8 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
     onChangeAltitudeMode()
     {
         this._abs_position = null;  // キャッシュを無効化
+        this._scene_primitives_dirty = true;
+        this._pick_primitives_dirty = true;
     }
 
 
@@ -583,6 +722,18 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
     {
         this.needToCreateRegions();
         this._abs_position = null;
+        this._scene_primitives_dirty = true;
+        this._pick_primitives_dirty = true;
+    }
+
+
+    /**
+     * 姿勢やスケールが変更された時に呼び出される
+     */
+    onChangeMatrix(): void
+    {
+        this._scene_primitives_dirty = true;
+        this._pick_primitives_dirty = true;
     }
 
 

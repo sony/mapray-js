@@ -1,6 +1,6 @@
 {
   "name": "@mapray/ui",
-  "version": "0.9.5",
+  "version": "1.0.0",
   "description": "UI Engine for mapray-js",
   "keywords": [
     "3D",
@@ -14,35 +14,40 @@
     "operation"
   ],
   "type": "module",
-  "main": "./dist/umd/maprayui.js",
+  "main": "./dist/es/maprayui.js",
   "module": "./dist/es/maprayui.js",
-  "types": "./dist/es/@types/index.d.ts",
-  "sideEffects": true,
+  "types": "./dist/es/@types/maprayui.d.ts",
+  "sideEffects": [
+    "**/*.css"
+  ],
   "directories": {
     "doc": "doc"
   },
   "exports": {
     ".": {
-      "types": "./dist/es/@types/index.d.ts",
-      "import": "./dist/es/maprayui.js",
-      "require": "./dist/umd/maprayui.js"
+      "types": "./dist/es/@types/maprayui.d.ts",
+      "import": "./dist/es/maprayui.js"
     },
     "./mapray.css": "./dist/mapray.css"
   },
   "files": [
     "dist",
-    "src"
+    "src",
+    "third_party"
   ],
   "scripts": {
     "build": "node build.js",
     "build-min": "node build.js min",
     "build-devel": "node build.js devel",
     "build-watch": "node build.js watch",
+    "clean": "node build.js clean",
     "css": "postcss -o dist/mapray.css src/css/mapray.css",
     "css-dev": "postcss --watch -o dist/mapray.css src/css/mapray.css",
     "doc": "typedoc --tsconfig tsconfig.json",
     "lint": "eslint ./src",
-    "lint-file": "eslint"
+    "lint-file": "eslint",
+    "prepack": "node ../../scripts/copy-license-files.mjs",
+    "postpack": "node ../../scripts/copy-license-files.mjs --clean"
   },
   "contributors": [
     {
@@ -67,9 +72,25 @@
     },
     {
       "name": "m-watakabe"
+    },
+    {
+      "name": "Taishin Shimada",
+      "url": "https://github.com/tsim22"
+    },
+    {
+      "name": "Yusuke Yanaka",
+      "url": "https://github.com/yanakayus"
+    },
+    {
+      "name": "Naoki Kato",
+      "url": "https://github.com/Naoki-Kato"
+    },
+    {
+      "name": "lyuantzu",
+      "url": "https://github.com/lyuantzu"
     }
   ],
-  "license": "Apache-2.0",
+  "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
     "url": "https://github.com/sony/mapray-js.git"
@@ -78,35 +99,39 @@
     "url": "https://github.com/sony/mapray-js/issues"
   },
   "homepage": "https://mapray.com",
+  "engines": {
+    "node": ">=22.22.2"
+  },
   "devDependencies": {
-    "@babel/core": "^7.8.4",
+    "@babel/core": "^7.29.6",
     "@babel/preset-env": "^7.8.4",
+    "@eslint/js": "^10.0.1",
     "@rollup/plugin-babel": "^6.0.3",
-    "@rollup/plugin-commonjs": "^25.0.0",
+    "@rollup/plugin-commonjs": "^29.0.0",
     "@rollup/plugin-node-resolve": "^15.0.1",
-    "@rollup/plugin-terser": "^0.4.0",
-    "@types/node": "^20.2.3",
-    "@typescript-eslint/eslint-plugin": "^5.3.0",
-    "@typescript-eslint/parser": "^5.3.0",
-    "babel-loader": "^9.1.2",
+    "@rollup/plugin-terser": "^1.0.0",
+    "@types/node": "^22.20.1",
+    "@typescript-eslint/eslint-plugin": "^8.71.0",
+    "@typescript-eslint/parser": "^8.71.0",
+    "chokidar": "^3.5.3",
     "core-js": "^3.6.4",
     "cross-env": "^7.0.0",
-    "eslint": "^8.1.0",
+    "cssnano": "^7.1.9",
+    "eslint": "^10.0.2",
     "eslint-config-eslint": "^7.0.0",
-    "cssnano": "^6.0.1",
-    "postcss": "^8.4.21",
+    "globals": "^17.6.0",
+    "postcss": "^8.5.23",
     "postcss-cli": "^10.1.0",
     "postcss-inline-svg": "^6.0.0",
-    "postcss-svgo": "^6.0.0",
-    "rollup": "^3.15.0",
+    "rollup": "^3.30.0",
     "rollup-plugin-typescript2": "^0.34.1",
-    "typescript": "^5.0.4",
-    "chokidar": "^3.5.3"
+    "typedoc-plugin-markdown": "4.0.3",
+    "typescript": "^5.0.4"
   },
   "dependencies": {
     "tslib": "^2.2.0"
   },
   "peerDependencies": {
-    "@mapray/mapray-js": "0.9.5"
+    "@mapray/mapray-js": "1.0.0"
   }
 }

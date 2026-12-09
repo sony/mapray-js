@@ -20,7 +20,11 @@ class LayerCollection {
 
     private _glenv: GLEnv;
 
+    private _initial_layers?: ( ImageLayer.Option | ContourLayer.Option | ImageProvider )[];
+
     private _layers: Layer[];
+
+    private _pending_insertions = 0;
 
     private _draw_layers?: Layer[];
 
@@ -34,19 +38,19 @@ class LayerCollection {
         this._viewer      = viewer;
         this._glenv       = viewer.glenv;
         this._layers      = [];
-
-        // 初期レイヤーを追加
-        if ( layers ) {
-            for ( let i = 0; i < layers.length; ++i ) {
-                this._layers.push( this._createLayer( layers[i] ) );
-            }
-        }
+        this._initial_layers = layers;
     }
 
 
     async init(): Promise<void>
     {
-        await Promise.all( this._layers.map( layer => layer.init() ) );
+        // 初期レイヤーを追加
+        if ( this._initial_layers ) {
+            for ( let i = 0; i < this._initial_layers.length; ++i ) {
+                this._layers.push( this._createLayer( this._initial_layers[i] ) );
+            }
+            await Promise.all( this._layers.map( layer => layer.init() ) );
+        }
     }
 
 
@@ -112,10 +116,16 @@ class LayerCollection {
     async insert( index: number, layer: ImageLayer.Option | ContourLayer.Option | ImageProvider ): Promise<ImageLayer | ContourLayer>
     {
         const new_layer = this._createLayer( layer );
-        await new_layer.init();
-        this._layers.splice( index, 0, new_layer );
-        this.dirtyDrawingLayers();
-        return new_layer;
+        ++this._pending_insertions;
+        try {
+            await new_layer.init();
+            this._layers.splice( index, 0, new_layer );
+            this.dirtyDrawingLayers();
+            return new_layer;
+        }
+        finally {
+            --this._pending_insertions;
+        }
     }
 
     private _createLayer( layer: ImageLayer.Option | ContourLayer.Option | ImageProvider ): ImageLayer | ContourLayer
@@ -126,14 +136,32 @@ class LayerCollection {
 
 
     /**
+     * レイヤーのインデックスを検索
+     *
+     * @param layer レイヤー
+     * @return インデックス（レイヤーがコレクションに含まれない場合は `-1` ）
+     */
+    indexOf( layer: Layer ): number
+    {
+        return this._layers.indexOf( layer );
+    }
+
+
+    /**
      * 特定のレイヤーを削除
      *
-     * @param index  削除場所
+     * @param indexOrLayer 削除対象か削除対象のインデックス
      */
-    remove( index: number )
+    remove( indexOrLayer: number | Layer )
     {
-        this._layers.splice( index, 1 );
-        this.dirtyDrawingLayers();
+        const index = (
+            typeof( indexOrLayer ) === "number" ? indexOrLayer :
+            this._layers.indexOf( indexOrLayer )
+        );
+        if ( index !== -1 ) {
+            this._layers.splice( index, 1 );
+            this.dirtyDrawingLayers();
+        }
     }
 
 
@@ -219,6 +247,32 @@ class LayerCollection {
             }
         }
         return draw_layers;
+    }
+
+
+    /**
+     * プロバイダの初期化中のレイヤーがあるかを取得
+     * @internal
+     */
+    isInitializing(): boolean
+    {
+        return this._pending_insertions > 0 || this._layers.some( layer => layer.isInitializing() );
+    }
+
+
+    /**
+     * レスポンス待ちのリクエスト数を取得
+     *
+     * @return  レスポンス待ちのリクエスト数
+     * @internal
+     */
+    getNumRequested(): number
+    {
+        let count = 0;
+        for ( const layer of this._layers ) {
+            count += layer.getNumRequested();
+        }
+        return count;
     }
 
 }

@@ -36,27 +36,33 @@ class LogoController extends ContainerController {
     }
 
 
-    async getLogoImage( option: { mini: boolean } ): Promise<HTMLImageElement>
+    /** @internal */
+    protected override get _class_name(): string { return "LogoController"; }
+
+
+    getLogoImage( option: { mini: boolean } ): Promise<HTMLImageElement>
     {
-        if ( option.mini ) {
-            if ( !LOGO_MINI_IMAGE ) {
-                LOGO_MINI_IMAGE = await Dom.loadImage( Dom.convertSVGToDataURL( LOGO_MINI ) );
-            }
-            return LOGO_MINI_IMAGE;
+        const svg = option.mini ? LOGO_MINI as string : LOGO as string;
+        const cached = LOGO_IMAGES.get( svg );
+        if ( cached ) {
+            return cached;
         }
-        else {
-            if ( !LOGO_IMAGE ) {
-                LOGO_IMAGE = await Dom.loadImage( Dom.convertSVGToDataURL( LOGO ) );
+        const promise = Dom.loadImage( Dom.convertSVGToDataURL( svg ) );
+        LOGO_IMAGES.set( svg, promise );
+        promise.catch( () => {
+            // 失敗を残すと以後の撮影がすべて失敗するので、次の呼び出しで読み直させる
+            if ( LOGO_IMAGES.get( svg ) === promise ) {
+                LOGO_IMAGES.delete( svg );
             }
-            return LOGO_IMAGE;
-        }
+        });
+        return promise;
     }
 }
 
 
 
-let LOGO_IMAGE: HTMLImageElement;
-let LOGO_MINI_IMAGE: HTMLImageElement;
+/** ロゴの SVG ごとの画像の読み込み。読み込み中も共有し、同時に撮影しても 1 回だけ読む */
+const LOGO_IMAGES = new Map<string, Promise<HTMLImageElement>>();
 
 
 

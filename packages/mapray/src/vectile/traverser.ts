@@ -5,8 +5,8 @@ import type { TileProvider } from "./TileProvider";
 import { IdealLevelCalculator, IdealLevelInfo  } from "./ideal_level";
 import GeoMath from "../GeoMath";
 import type { Vector4 } from "../GeoMath";
-import type RenderStage from "../RenderStage";
-import type Globe from "../Globe";
+import RenderStage from "../RenderStage";
+import Globe, { BboxVisibilityState } from "../Globe";
 import type Primitive from "../Primitive";
 
 type MetaData = TileProvider.MetaData;
@@ -14,12 +14,12 @@ type    Flake = Globe.Flake;
 
 
 /**
- * [[Traverser]] インスタンスを管理する。
+ * {@link Traverser} インスタンスを管理する。
  *
- * [[StyleManager]] インスタンスに対する [[Traverser]] インスタンスを
+ * {@link StyleManager} インスタンスに対する {@link Traverser} インスタンスを
  * 列挙する。
  *
- * このクラスは [[StyleManager]] 内部で使用する。
+ * このクラスは {@link StyleManager} 内部で使用する。
  */
 export class TraverserManager {
 
@@ -29,7 +29,7 @@ export class TraverserManager {
     /**
      * 初期化
      *
-     * @param owner - `this` を管理する [[StyleManager]] インスタンス
+     * @param owner - `this` を管理する {@link StyleManager} インスタンス
      *                (未初期化でも可能)
      */
     constructor( owner: StyleManager )
@@ -40,9 +40,9 @@ export class TraverserManager {
 
 
     /**
-     * [[Traverser]] インスタンスを追加する。
+     * {@link Traverser} インスタンスを追加する。
      *
-     * `sources` の各ソースに対応する [[Traverser]] インスタンスを追加する。
+     * `sources` の各ソースに対応する {@link Traverser} インスタンスを追加する。
      *
      * @param sources - ソースを列挙するオブジェクト
      */
@@ -55,7 +55,7 @@ export class TraverserManager {
 
 
     /**
-     * 現在のスタイルのレンダリングに必要な [[Traverser]] インスタンス
+     * 現在のスタイルのレンダリングに必要な {@link Traverser} インスタンス
      * を列挙する。
      */
     enumerate(): Iterable<Traverser>
@@ -70,7 +70,7 @@ export class TraverserManager {
 
 
 /**
- * [[Traverser.run]] で使用するコンテキストである。
+ * {@link Traverser.run} で使用するコンテキストである。
  */
 export class TraverseContext {
 
@@ -99,7 +99,7 @@ export class TraverseContext {
 
 
     /**
-     * この構築子は [[StyleManager.draw]] が呼び出す。
+     * この構築子は {@link StyleManager.draw} が呼び出す。
      */
     constructor( style_manager: StyleManager,
                  stage:         RenderStage,
@@ -131,7 +131,7 @@ export class TraverseContext {
      */
     isInvisible( flake: Flake ): boolean
     {
-        return flake.isInvisible( this._clip_planes );
+        return flake.getGeoBboxVisibilityState( this._clip_planes ) === BboxVisibilityState.INVISIBLE;
     }
 
 
@@ -175,15 +175,24 @@ export class TraverseContext {
 
 
     /**
-     * see [[_clip_planes]]
+     * see {@link _clip_planes}
      */
     private static _createClipPlanes( stage: RenderStage,
                                       root_flake:  Flake )
     {
         const  view_to_gocs = stage.view_to_gocs;
         const  gocs_to_view = stage.gocs_to_view;
-        const volume_planes = stage.getVolumePlanes();
+        let volume_planes = stage.getVolumePlanes();
         const   clip_planes = [];
+
+        // Clip planes will do the LOD calculations the same way, using the original clip plane.
+        //
+        // * The following code will cause a runtime error: StyleManager cannot be initialized.
+        // let pick_render_stage: RenderStage.PickRenderStage | undefined = undefined;
+        // if ( stage instanceof( RenderStage.PickRenderStage ) ) {
+        if ( stage.getRenderTarget() === RenderStage.RenderTarget.RID ) {
+            volume_planes =  ( stage as RenderStage.PickRenderStage ).getOriginalVolumePlanes();
+        }
 
         // 地表遮蔽カリング平面
         const rmin = GeoMath.EARTH_RADIUS + root_flake.height_min;  // 最小半径
@@ -240,7 +249,7 @@ export class TraverseContext {
 
 
     /**
-     * @see [[getIdealLevelInfo]]
+     * @see {@link getIdealLevelInfo}
      */
     private readonly _ideal_level_calc : IdealLevelCalculator;
 
@@ -250,10 +259,10 @@ export class TraverseContext {
 /**
  * ベクトルタイルのトラバース単位を表現する。
  *
- * 1 つの [[StyleManager]] インスタンスは、0 個以上の [[Traverser]] イ
+ * 1 つの {@link StyleManager} インスタンスは、0 個以上の {@link Traverser} イ
  * ンスタンスにより描画される。
  *
- * 各 [[Traverser]] インスタンスが描画する [[StyleLayer]] インスタンス
+ * 各 {@link Traverser} インスタンスが描画する {@link StyleLayer} インスタンス
  * 集合は互いに素になる。
  */
 class Traverser {
@@ -265,7 +274,7 @@ class Traverser {
      *
      * @remarks
      *
-     * この構築子は [[TraverserManager]] が呼び出す。
+     * この構築子は {@link TraverserManager} が呼び出す。
      */
     constructor( owner:    TraverserManager,
                  source:   Source,
@@ -290,7 +299,7 @@ class Traverser {
      *
      * @remarks
      *
-     * このメソッドは [[StyleManager.draw]] が呼び出す。
+     * このメソッドは {@link StyleManager.draw} が呼び出す。
      */
     run( ctx: TraverseContext ): void
     {
@@ -303,7 +312,7 @@ class Traverser {
      *
      * @remarks
      *
-     * [[run]] から呼び出されるサブルーチンである。
+     * {@link run} から呼び出されるサブルーチンである。
      */
     private _runRecur( ctx:   TraverseContext,
                        flake: Flake ): void
@@ -430,11 +439,6 @@ class Traverser {
         };
 
         for ( const style_layer of this._layers ) {
-            if ( !style_layer.visibility ) {
-                // 不可視のレイヤーは対象外
-                continue;
-            }
-
             // style_layer の描画プリミティブを ctx に追加
             const primitives = style_flake.getPrimitives( style_layer, flake_ctx );
             ctx.addPrimitives( primitives );
@@ -445,7 +449,7 @@ class Traverser {
     /**
      * トラバースの対象となるレイヤー
      *
-     * `manager` 内の `source` を持つ、すべての [[StyleLayer]] インス
+     * `manager` 内の `source` を持つ、すべての {@link StyleLayer} インス
      * タンスである。
      */
     private readonly _layers: StyleLayer[];

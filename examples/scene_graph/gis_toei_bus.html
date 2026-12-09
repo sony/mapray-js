@@ -1,0 +1,710 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>A day of Toei buses through Minato, Tokyo</title>
+  <meta property="og:description" content="One weekday of the Toei bus timetable (GTFS-JP) replayed among PLATEAU buildings: hundreds of buses and their light trails in InstancedMeshNodes, stop columns sized by departures, the sun following the clock, and picking" />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body { margin: 0; padding: 0; font-family: sans-serif; }
+    html, body { height: 100%; }
+    div#mapray-container { position: relative; height: calc(100% - 96px); }
+    div#panel {
+        display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px;
+        background-color: #E0E0E0; border-top: solid 1px #000000; padding: 8px;
+        font-size: 13px;
+    }
+    div#panel label { display: inline-flex; align-items: center; gap: 4px; }
+    div#status { flex-basis: 100%; font-family: monospace; font-size: 12px; }
+    div#credit { flex-basis: 100%; font-size: 11px; color: #404040; }
+    div#tooltip {
+        position: absolute; display: none; pointer-events: none; padding: 4px 8px; white-space: pre;
+        background-color: rgba( 0, 0, 0, 0.75 ); color: #FFFFFF; font: 12px/1.4 monospace; border-radius: 3px;
+    }
+    div#overlay {
+        position: absolute; top: 12px; left: 12px; z-index: 1; max-width: 320px;
+        background-color: rgba( 0, 0, 0, 0.6 ); color: #FFFFFF; font-size: 12px; line-height: 1.5;
+        padding: 10px 12px; border-radius: 6px; pointer-events: none;
+    }
+    div#overlay h1 { margin: 0 0 4px; font-size: 14px; font-weight: bold; }
+    div#overlay div#overlay_source { font-size: 11px; color: #D0D0D0; margin-bottom: 6px; }
+    div#overlay div#overlay_status { font-family: monospace; margin-bottom: 6px; }
+    div#overlay ul#overlay_legend { list-style: none; margin: 0; padding: 0; font-size: 11px; }
+    div#overlay ul#overlay_legend li { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
+    div#overlay span.swatch { display: inline-block; width: 12px; height: 12px; border-radius: 2px; flex: none; }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container">
+  <div id="overlay">
+    <h1>A day of Toei buses through Minato, Tokyo</h1>
+    <div id="overlay_source">Real Toei Bus timetable and route shapes (GTFS-JP, CC BY 4.0) — positions between stops are reconstructed from the timetable, not live GPS</div>
+    <div id="overlay_status">loading…</div>
+    <ul id="overlay_legend">
+      <li><span class="swatch" style="background: linear-gradient(90deg, #ff4040, #ffffff);"></span> Bus body / trail = route color, trail fades with age</li>
+      <li><span class="swatch" style="background: linear-gradient(90deg, #8ca6cc, #ffF2b2);"></span> Stop column height = departures this hour, flash = bus just arrived</li>
+      <li>Hover a stop to see its name, or a bus to see its route and next stop</li>
+    </ul>
+  </div>
+</div>
+<div id="tooltip"></div>
+
+<div id="panel">
+  <button id="play">Pause</button>
+  <label>Time <input id="clock" type="range" min="5" max="24.5" step="0.01" value="7.5"> <span id="clock_value">7:30</span></label>
+  <label>Speed <input id="speed" type="range" min="1" max="600" step="1" value="60"> <span id="speed_value">60</span>x</label>
+  <label>Marker size <input id="marker" type="range" min="0.5" max="3" step="0.25" value="1"> <span id="marker_value">1</span>x</label>
+  <label>Building opacity <input id="opacity" type="range" min="0.1" max="1" step="0.05" value="0.5"> <span id="opacity_value">0.5</span></label>
+  <label><input id="trails" type="checkbox" checked> Trails</label>
+  <label><input id="sun" type="checkbox" checked> Sun follows the clock</label>
+  <label>View <select id="view">
+    <option value="minato" selected>Minato</option>
+    <option value="shimbashi">Shimbashi</option>
+    <option value="roppongi">Roppongi</option>
+    <option value="free">Free</option>
+  </select></label>
+  <div id="status">loading the timetable...</div>
+  <div id="credit">
+    Bus timetable: Bureau of Transportation, Tokyo Metropolitan Government / Association for Open Data of Public Transportation (CC BY 4.0), GTFS-JP.
+    Buildings: PLATEAU. Hover a bus or a stop.
+  </div>
+</div>
+
+<script>
+const ACCESS_TOKEN = "<your access token here>";
+
+const DATA_URL = "../data/toei-bus/toei-bus.json";
+const MAX_BUSES = 600;
+// 光の尾は過去 TAIL_SECONDS 秒の走行を TAIL_SEGMENTS 個の区間で描く
+const TAIL_SEGMENTS = 16;
+const TAIL_SECONDS = 180;
+const DEG = Math.PI / 180;
+// 楕円体高から標高へ (東京付近のジオイド高)
+const GEOID_OFFSET = -37;
+// ノードを置く中心 (港区の中ほど)
+const CENTER = { lon: 139.75, lat: 35.655 };
+
+const VIEWS = {
+    // 初期時刻 (7:30) にバスが何台も行き交う通り。車体の形が見分けられる近さにしてある
+    minato:    { camera: { longitude: 139.7537, latitude: 35.6524, height: 65 }, look: { longitude: 139.7541, latitude: 35.6539, height: 0 } },
+    shimbashi: { camera: { longitude: 139.756, latitude: 35.659, height: 700 },  look: { longitude: 139.759, latitude: 35.6655, height: 0 } },
+    roppongi:  { camera: { longitude: 139.724, latitude: 35.655, height: 380 },  look: { longitude: 139.732, latitude: 35.663, height: 0 } },
+};
+
+const ui = {
+    play:         document.getElementById( "play" ),
+    clock:        document.getElementById( "clock" ),
+    clock_value:  document.getElementById( "clock_value" ),
+    speed:        document.getElementById( "speed" ),
+    speed_value:  document.getElementById( "speed_value" ),
+    marker:       document.getElementById( "marker" ),
+    marker_value: document.getElementById( "marker_value" ),
+    opacity:      document.getElementById( "opacity" ),
+    opacity_value: document.getElementById( "opacity_value" ),
+    trails:       document.getElementById( "trails" ),
+    sun:          document.getElementById( "sun" ),
+    view:         document.getElementById( "view" ),
+    status:       document.getElementById( "status" ),
+    tooltip:      document.getElementById( "tooltip" ),
+    overlay_status: document.getElementById( "overlay_status" ),
+};
+
+let data = null;
+let center = null;
+let shape_dist = null;      // 形状ごとの、各点の先頭からの距離 (m)
+let shape_height = null;    // 形状ごとの、各点の地形の標高 (m)
+let trip_times = null;      // 便ごとの、各停留所の時刻 (0 時からの秒)
+let trip_end = null;
+let stop_departures = null; // 停留所ごとの、時間帯 (0〜24 時) ごとの発車本数
+let stop_last_arrival = null;
+let buses = null, tails = null, stop_node = null;
+let active = [];            // 描いているインスタンスの番号から便の番号へ
+let playing = true;
+let auto_scale = 1;
+
+
+// バスの車体。色はインスタンス属性 route_rgb (系統の色、sRGB)。暗くなるほど自ら光らせる
+const bus_hook = new mapray.MaterialHook( {
+    fragment_glsl: `
+void material( inout MaterialInputs m ) {
+    m.baseColor.rgb = m.instance_route_rgb;
+    m.emissive = m.instance_route_rgb * glow;
+}`,
+    fragment_wgsl: `
+fn material( m : ptr<function, MaterialInputs> ) {
+    (*m).baseColor = vec4<f32>( (*m).instance_route_rgb, (*m).baseColor.a );
+    (*m).emissive = (*m).instance_route_rgb * u_hook.glow;
+}`,
+    instance_attributes: [ { name: "route_rgb", size: 3 } ],
+} );
+bus_hook.setFloat( "glow", 0.3 );
+
+// 光の尾。インスタンス属性 tail の xyz は系統の色、w は区間の古さ (0 = 今〜1 = TAIL_SECONDS 秒前)
+const tail_hook = new mapray.MaterialHook( {
+    vertex_glsl: `
+void materialVertexMesh( inout VertexInputs v ) {
+    v.position.x *= width_scale;
+    // 区間の箱は z = 0 (新しい側) から -1 (古い側)
+    v.custom0.x = -v.position.z;
+}`,
+    fragment_glsl: `
+void material( inout MaterialInputs m ) {
+    float age = clamp( m.instance_tail.w + m.custom0.x / ${TAIL_SEGMENTS}.0, 0.0, 1.0 );
+    float keep = ( 1.0 - age ) * ( 1.0 - age );
+    // 古い側ほど画素を間引いて (スクリーンドア) 半透明のように消す
+    float threshold = fract( dot( floor( m.frag_coord ), vec2( 0.25, 0.5 ) ) );
+    if ( keep < threshold ) discard;
+    m.baseColor.rgb = vec3( 0.0 );
+    m.emissive = m.instance_tail.xyz * glow * ( 0.3 + 0.7 * keep );
+}`,
+    vertex_wgsl: `
+fn materialVertexMesh( v : ptr<function, VertexInputs> ) {
+    (*v).position.x *= u_hook.width_scale;
+    (*v).custom0.x = -(*v).position.z;
+}`,
+    fragment_wgsl: `
+fn material( m : ptr<function, MaterialInputs> ) {
+    let age = clamp( (*m).instance_tail.w + (*m).custom0.x / ${TAIL_SEGMENTS}.0, 0.0, 1.0 );
+    let keep = ( 1.0 - age ) * ( 1.0 - age );
+    let threshold = fract( dot( floor( (*m).frag_coord ), vec2<f32>( 0.25, 0.5 ) ) );
+    if ( keep < threshold ) { discard; }
+    (*m).baseColor = vec4<f32>( vec3<f32>( 0.0 ), (*m).baseColor.a );
+    (*m).emissive = (*m).instance_tail.xyz * u_hook.glow * ( 0.3 + 0.7 * keep );
+}`,
+    instance_attributes: [ { name: "tail", size: 4 } ],
+} );
+tail_hook.setFloat( "glow", 1.0 );
+tail_hook.setFloat( "width_scale", 1 );
+
+// 停留所の柱。高さは今の時間帯の発車本数。w はバスが着いてからの秒で、着いた直後だけ明るく光る
+const stop_hook = new mapray.MaterialHook( {
+    fragment_glsl: `
+void material( inout MaterialInputs m ) {
+    float flash = exp( -m.instance_stop / 20.0 );
+    vec3 color = mix( vec3( 0.55, 0.65, 0.8 ), vec3( 1.0, 0.95, 0.7 ), flash );
+    m.baseColor.rgb = color;
+    m.emissive = color * glow * ( 0.2 + 1.5 * flash );
+}`,
+    fragment_wgsl: `
+fn material( m : ptr<function, MaterialInputs> ) {
+    let flash = exp( -(*m).instance_stop / 20.0 );
+    let color = mix( vec3<f32>( 0.55, 0.65, 0.8 ), vec3<f32>( 1.0, 0.95, 0.7 ), flash );
+    (*m).baseColor = vec4<f32>( color, (*m).baseColor.a );
+    (*m).emissive = color * u_hook.glow * ( 0.2 + 1.5 * flash );
+}`,
+    instance_attributes: [ { name: "stop", size: 1 } ],
+} );
+stop_hook.setFloat( "glow", 0.3 );
+
+// 建物。夜は壁にだけ、階の高さごとの淡い明かりの帯を足す (窓の明かりの見立て)
+const building_hook = new mapray.MaterialHook( {
+    fragment_glsl: `
+void material( inout MaterialInputs m ) {
+    float wall = 1.0 - abs( dot( m.normal, site_up ) );
+    float floor_band = step( 0.55, fract( m.altitude / 3.6 ) );
+    m.baseColor.rgb = mix( m.baseColor.rgb, vec3( 0.62, 0.66, 0.74 ), 0.5 );
+    m.emissive += vec3( 1.0, 0.78, 0.5 ) * night * 0.02 * wall * floor_band;
+}`,
+    fragment_wgsl: `
+fn material( m : ptr<function, MaterialInputs> ) {
+    let wall = 1.0 - abs( dot( (*m).normal, u_hook.site_up ) );
+    let floor_band = step( 0.55, fract( (*m).altitude / 3.6 ) );
+    (*m).baseColor = vec4<f32>( mix( (*m).baseColor.rgb, vec3<f32>( 0.62, 0.66, 0.74 ), 0.5 ), (*m).baseColor.a );
+    (*m).emissive += vec3<f32>( 1.0, 0.78, 0.5 ) * u_hook.night * 0.02 * wall * floor_band;
+}`,
+} );
+building_hook.setFloat( "night", 0 );
+building_hook.setVector3( "site_up", upAt( CENTER.lon, CENTER.lat, [ 0, 0, 0 ] ) );
+
+
+// URL に ?backend=webgpu を付けると、同じフックの WGSL 版を使って描画する。
+const BACKEND = new URLSearchParams( location.search ).get( "backend" ) === "webgpu" ? mapray.Viewer.Backend.WEBGPU : mapray.Viewer.Backend.WEBGL2;
+
+const cloudApi = new mapray.cloud.CloudApiV2({
+    tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+    token: ACCESS_TOKEN,
+});
+
+
+class BusViewer extends maprayui.StandardUIViewer {
+
+    constructor( container )
+    {
+        // Atmosphere が無いと太陽と PBR のライティングが効かない
+        super( container, {
+            dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() ),
+            backend: BACKEND,
+            atmosphere: new mapray.Atmosphere(),
+        } );
+        this.clock = Number( ui.clock.value ) * 3600;
+        this.height_timer = 0;
+        this.height_passes = 0;
+    }
+
+    onUpdateFrame( delta_time )
+    {
+        if ( buses !== null ) {
+            if ( playing ) {
+                this.clock += delta_time * Number( ui.speed.value );
+                if ( this.clock > Number( ui.clock.max ) * 3600 ) this.clock = Number( ui.clock.min ) * 3600;
+                ui.clock.value = String( this.clock / 3600 );
+            }
+            // 地形は粗い段から順に届くので、はじめのうちは経路の標高を何度か取り直す
+            this.height_timer -= delta_time;
+            if ( this.height_timer <= 0 ) {
+                sampleHeights();
+                this.height_passes += 1;
+                this.height_timer = this.height_passes < 15 ? 1 : 10;
+            }
+            // バスと尾は、カメラが高いほど大きくし、遠くからでも見えるようにする
+            const camera = this.getCameraPosition();
+            const above = camera.height - this.viewer.getElevation( new mapray.GeoPoint( camera.longitude, camera.latitude, 0 ) );
+            auto_scale = Math.min( 20, Math.max( 1, above / 400 ) ) * Number( ui.marker.value );
+            tail_hook.setFloat( "width_scale", auto_scale );
+            update( this.clock );
+        }
+        super.onUpdateFrame( delta_time );
+    }
+
+    onMouseMove( point, event )
+    {
+        super.onMouseMove( point, event );
+        const pick = event.buttons === 0 && buses !== null ? this.viewer.pick( point ) : undefined;
+        let text = null;
+        if ( pick?.category === mapray.Viewer.Category.NODE && pick.node === buses && pick.instance_index < active.length ) {
+            text = describeBus( active[pick.instance_index], this.clock );
+        }
+        else if ( pick?.category === mapray.Viewer.Category.NODE && pick.node === stop_node ) {
+            text = describeStop( pick.instance_index, this.clock );
+        }
+        if ( text === null ) {
+            ui.tooltip.style.display = "none";
+            return;
+        }
+        ui.tooltip.textContent = text;
+        ui.tooltip.style.left = ( point[0] + 14 ) + "px";
+        ui.tooltip.style.top = ( point[1] + 14 ) + "px";
+        ui.tooltip.style.display = "block";
+    }
+}
+
+const viewer = new BusViewer( "mapray-container" );
+viewer.viewer.render_effects.setHDRMode( mapray.RenderEffects.HDRMode.ON );
+const scene = viewer.viewer.scene;
+applyView( "minato" );
+
+// PLATEAU の建物 (OGC 3D Tiles) は区ごとに分かれている。バスの経路が多く通る 8 区を読む。
+// 同じ MaterialHook を全部の区に掛けるので、uniform を 1 回書けば全区の見た目が変わる
+const PLATEAU = "https://assets.cms.plateau.reearth.io/assets/";
+const WARD_TILESETS = [
+    "8b/cce097-2d4a-46eb-a98b-a78e7178dc30/13103_minato-ku_pref_2023_citygml_1_op_bldg_3dtiles_13103_minato-ku_lod2_no_texture",
+    "4c/f2436a-e2be-40e2-83da-f1781f36e30b/13102_chuo-ku_pref_2023_citygml_1_op_bldg_3dtiles_13102_chuo-ku_lod2_no_texture",
+    "db/070026-aa27-431b-8d53-7cc6b03244f8/13101_chiyoda-ku_pref_2023_citygml_1_op_bldg_3dtiles_13101_chiyoda-ku_lod2_no_texture",
+    "17/a0771b-a26e-468b-ba2d-5c10a073a701/13109_shinagawa-ku_pref_2023_citygml_1_op_bldg_3dtiles_13109_shinagawa-ku_lod2_no_texture",
+    "e8/3dbe22-f1f7-4c11-8747-2655a386f5a6/13108_koto-ku_pref_2023_citygml_1_op_bldg_3dtiles_13108_koto-ku_lod2_no_texture",
+    "d6/396ca6-1026-45f2-b73c-cc785ce42c37/13113_shibuya-ku_pref_2023_citygml_1_op_bldg_3dtiles_13113_shibuya-ku_lod2_no_texture",
+    "53/0a1eb9-9564-479f-b380-9d5e30f65d09/13104_shinjuku-ku_pref_2023_citygml_1_op_bldg_3dtiles_13104_shinjuku-ku_lod2_no_texture",
+    "0a/aba699-e1d6-4031-abd6-45a1c130d24c/13110_meguro-ku_pref_2023_citygml_1_op_bldg_3dtiles_13110_meguro-ku_lod2_no_texture",
+];
+let wards = [];
+
+// PLATEAU の建物は不透明のマテリアルなので、MaterialHook のアルファでは透けない。
+// スタイルの色のアルファを 1 未満にすると、建物が半透明の描画に回る
+function applyOpacity()
+{
+    const opacity = Number( ui.opacity.value );
+    ui.opacity_value.textContent = ui.opacity.value;
+    const style = opacity < 1 ? { color: `color('#ffffff', ${opacity})` } : null;
+    for ( const ward of wards ) ward.setStyle( style );
+}
+ui.opacity.addEventListener( "input", applyOpacity );
+applyOpacity();
+
+
+function formatClock( seconds )
+{
+    const h = Math.floor( seconds / 3600 ), m = Math.floor( seconds / 60 ) % 60;
+    return `${h}:${String( m ).padStart( 2, "0" )}`;
+}
+
+
+/** 地表の上向きの単位ベクトル (GOCS) */
+function upAt( lon, lat, dst )
+{
+    dst[0] = Math.cos( lat * DEG ) * Math.cos( lon * DEG );
+    dst[1] = Math.cos( lat * DEG ) * Math.sin( lon * DEG );
+    dst[2] = Math.sin( lat * DEG );
+    return dst;
+}
+
+
+/** 経度・緯度・高さの点の、中心からの GOCS の差 */
+const tmp_gocs = mapray.GeoMath.createVector3();
+const tmp_geo = new mapray.GeoPoint();
+function relativeGocs( lon, lat, height, dst )
+{
+    tmp_geo.setFromArray( [ lon, lat, height ] );
+    tmp_geo.getAsGocs( tmp_gocs );
+    dst[0] = tmp_gocs[0] - center[0];
+    dst[1] = tmp_gocs[1] - center[1];
+    dst[2] = tmp_gocs[2] - center[2];
+    return dst;
+}
+
+
+/** 形状 shape の先頭から s (m) の点を dst へ書く ([経度, 緯度, 標高]) */
+function pointOnShape( shape, s, dst )
+{
+    const dist = shape_dist[shape], coords = data.shapes[shape], heights = shape_height[shape];
+    let lo = 0, hi = dist.length - 1;
+    if ( s <= 0 ) hi = 1;
+    while ( hi - lo > 1 ) {
+        const mid = ( lo + hi ) >> 1;
+        if ( dist[mid] <= s ) lo = mid; else hi = mid;
+    }
+    const t = Math.min( 1, Math.max( 0, ( s - dist[lo] ) / Math.max( 1e-6, dist[hi] - dist[lo] ) ) );
+    dst[0] = coords[lo * 2] + ( coords[hi * 2] - coords[lo * 2] ) * t;
+    dst[1] = coords[lo * 2 + 1] + ( coords[hi * 2 + 1] - coords[lo * 2 + 1] ) * t;
+    dst[2] = heights[lo] + ( heights[hi] - heights[lo] ) * t;
+    return dst;
+}
+
+
+/** 便 trip が時刻 time (秒) に居る、形状の先頭からの距離 (m)。停留所の間は一定の速さで進むとみなす */
+function distanceAt( trip, time )
+{
+    const times = trip_times[trip], stops = data.patterns[data.trips[trip][1]][1];
+    let k = 0;
+    while ( k + 2 < times.length && times[k + 1] <= time ) ++k;
+    const t = Math.min( 1, Math.max( 0, ( time - times[k] ) / Math.max( 1, times[k + 1] - times[k] ) ) );
+    return stops[k * 2 + 1] + ( stops[k * 2 + 3] - stops[k * 2 + 1] ) * t;
+}
+
+
+const p0 = [ 0, 0, 0 ], p1 = [ 0, 0, 0 ], up = [ 0, 0, 0 ], ga = [ 0, 0, 0 ], gb = [ 0, 0, 0 ];
+
+/**
+ * origin から toward へ向かう姿勢の行列 (列優先) を dst[o..o+15] に書く。メッシュの +Y を上、+Z を後ろに向ける。
+ * width はメッシュの X と Y の倍率、length は Z の倍率
+ */
+function writeFrame( dst, o, origin, toward, up_vec, width, length )
+{
+    let fx = toward[0] - origin[0], fy = toward[1] - origin[1], fz = toward[2] - origin[2];
+    const d = fx * up_vec[0] + fy * up_vec[1] + fz * up_vec[2];
+    fx -= d * up_vec[0]; fy -= d * up_vec[1]; fz -= d * up_vec[2];
+    const fl = Math.hypot( fx, fy, fz ) || 1;
+    const bx = -fx / fl, by = -fy / fl, bz = -fz / fl;
+    const rx = up_vec[1] * bz - up_vec[2] * by;
+    const ry = up_vec[2] * bx - up_vec[0] * bz;
+    const rz = up_vec[0] * by - up_vec[1] * bx;
+    dst[o]     = rx * width;        dst[o + 1]  = ry * width;        dst[o + 2]  = rz * width;        dst[o + 3]  = 0;
+    dst[o + 4] = up_vec[0] * width; dst[o + 5]  = up_vec[1] * width; dst[o + 6]  = up_vec[2] * width; dst[o + 7]  = 0;
+    dst[o + 8] = bx * length;       dst[o + 9]  = by * length;       dst[o + 10] = bz * length;       dst[o + 11] = 0;
+    dst[o + 12] = origin[0];        dst[o + 13] = origin[1];         dst[o + 14] = origin[2];         dst[o + 15] = 1;
+}
+
+
+const bus_transforms = new Float32Array( MAX_BUSES * 16 );
+const bus_colors = new Float32Array( MAX_BUSES * 3 );
+const tail_transforms = new Float32Array( MAX_BUSES * TAIL_SEGMENTS * 16 );
+const tail_attributes = new Float32Array( MAX_BUSES * TAIL_SEGMENTS * 4 );
+let route_rgb = null;
+
+function update( time )
+{
+    // 走っている便を集める
+    active.length = 0;
+    for ( let i = 0; i < data.trips.length && data.trips[i][3] <= time; ++i ) {
+        if ( time < trip_end[i] && active.length < MAX_BUSES ) active.push( i );
+    }
+    const scale = auto_scale;
+    const draw_tails = ui.trails.checked;
+    let tail_count = 0;
+    active.forEach( ( trip, n ) => {
+        const shape = data.patterns[data.trips[trip][1]][0];
+        const s = distanceAt( trip, time );
+        pointOnShape( shape, s, ga );
+        pointOnShape( shape, s + 15, gb );
+        relativeGocs( ga[0], ga[1], ga[2], p0 );
+        relativeGocs( gb[0], gb[1], gb[2], p1 );
+        writeFrame( bus_transforms, n * 16, p0, p1, upAt( ga[0], ga[1], up ), scale, scale );
+        bus_colors.set( route_rgb[data.trips[trip][0]], n * 3 );
+        if ( !draw_tails ) return;
+        // 尾は過去の位置を時刻で区切って結ぶ。止まっている間の区間は長さ 0 になる
+        let prev = s;
+        const start = data.trips[trip][3];
+        for ( let k = 0; k < TAIL_SEGMENTS; ++k ) {
+            const t_old = time - TAIL_SECONDS * ( k + 1 ) / TAIL_SEGMENTS;
+            if ( t_old < start ) break;
+            const s_old = distanceAt( trip, t_old );
+            pointOnShape( shape, prev, ga );
+            pointOnShape( shape, s_old, gb );
+            relativeGocs( ga[0], ga[1], ga[2] + 1.5 * scale, p0 );
+            relativeGocs( gb[0], gb[1], gb[2] + 1.5 * scale, p1 );
+            const length = Math.hypot( p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2] );
+            // 区間の箱は z = -1〜0 なので、p0 (新しい側) から p1 (古い側) へ伸びる
+            writeFrame( tail_transforms, tail_count * 16, p0, p1, upAt( ga[0], ga[1], up ), 1, length );
+            tail_attributes.set( route_rgb[data.trips[trip][0]], tail_count * 4 );
+            tail_attributes[tail_count * 4 + 3] = k / TAIL_SEGMENTS;
+            ++tail_count;
+            prev = s_old;
+        }
+    } );
+    buses.setCount( active.length );
+    tails.setCount( tail_count );
+    if ( active.length > 0 ) {
+        buses.setInstanceTransforms( 0, bus_transforms.subarray( 0, active.length * 16 ) );
+        buses.setInstanceAttributes( "route_rgb", 0, bus_colors.subarray( 0, active.length * 3 ) );
+    }
+    if ( tail_count > 0 ) {
+        tails.setInstanceTransforms( 0, tail_transforms.subarray( 0, tail_count * 16 ) );
+        tails.setInstanceAttributes( "tail", 0, tail_attributes.subarray( 0, tail_count * 4 ) );
+    }
+    updateStops( time );
+    if ( ui.sun.checked ) applySun( time );
+    ui.clock_value.textContent = formatClock( time );
+    ui.status.textContent = `${formatClock( time )}   buses running ${active.length}   `
+        + `${active.length} buses + ${tail_count} trail segments + ${data.stops.length} stops, 3 InstancedMeshNodes   `
+        + `(positions reconstructed from the GTFS-JP timetable, not live GPS)`;
+    ui.overlay_status.textContent = `${formatClock( time )}   buses running now: ${active.length}`;
+}
+
+
+/** 停留所の柱の高さ (今の時間帯の発車本数) と、バスが着いてからの秒 */
+let stop_base = null;           // 停留所ごとの、高さ 1 の柱の行列
+let stop_matrix = null;
+let stop_flash = null;
+let last_stop_hour = -1;
+
+function updateStops( time )
+{
+    // 便ごとに、前のフレームの時刻から今の時刻までに着いた停留所を記録する
+    const previous = updateStops.previous ?? time;
+    updateStops.previous = time;
+    if ( time >= previous && time - previous < 600 ) {
+        for ( const trip of active ) {
+            const times = trip_times[trip], stops = data.patterns[data.trips[trip][1]][1];
+            for ( let k = 0; k < times.length; ++k ) {
+                if ( times[k] > previous && times[k] <= time ) stop_last_arrival[stops[k * 2]] = times[k];
+            }
+        }
+    }
+    for ( let i = 0; i < data.stops.length; ++i ) stop_flash[i] = Math.max( 0, time - stop_last_arrival[i] );
+    stop_node.setInstanceAttributes( "stop", 0, stop_flash );
+
+    const hour = Math.floor( time / 3600 );
+    if ( hour === last_stop_hour && !updateStops.dirty ) return;
+    last_stop_hour = hour;
+    updateStops.dirty = false;
+    for ( let i = 0; i < data.stops.length; ++i ) {
+        // 1 時間に 1 本で 4 m。本数の無い時間帯も細い印を残す
+        const h = Math.max( 0.5, stop_departures[i * 25 + Math.min( 24, hour )] * 4 );
+        stop_matrix.set( stop_base.subarray( i * 16, i * 16 + 16 ), i * 16 );
+        for ( let c = 4; c < 8; ++c ) stop_matrix[i * 16 + c] *= h;
+    }
+    stop_node.setInstanceTransforms( 0, stop_matrix );
+}
+
+
+/** 経路と停留所の標高を地形から取り直す */
+function sampleHeights()
+{
+    for ( let s = 0; s < data.shapes.length; ++s ) {
+        const coords = data.shapes[s], n = coords.length / 2;
+        const src = new Float64Array( n * 3 );
+        for ( let i = 0; i < n; ++i ) { src[i * 3] = coords[i * 2]; src[i * 3 + 1] = coords[i * 2 + 1]; }
+        viewer.viewer.getElevations( n, src, 0, 3, shape_height[s], 0, 1 );
+    }
+    const n = data.stops.length;
+    const src = new Float64Array( n * 3 );
+    data.stops.forEach( ( [ , lon, lat ], i ) => { src[i * 3] = lon; src[i * 3 + 1] = lat; } );
+    const heights = new Float64Array( n );
+    viewer.viewer.getElevations( n, src, 0, 3, heights, 0, 1 );
+    for ( let i = 0; i < n; ++i ) {
+        const [ , lon, lat ] = data.stops[i];
+        relativeGocs( lon, lat, heights[i], p0 );
+        upAt( lon, lat, up );
+        // 柱は東西南北に依らない円柱なので、+Y を上に向けるだけでよい
+        const east = [ -Math.sin( lon * DEG ), Math.cos( lon * DEG ), 0 ];
+        const north = [ up[1] * east[2] - up[2] * east[1], up[2] * east[0] - up[0] * east[2], up[0] * east[1] - up[1] * east[0] ];
+        const o = i * 16;
+        stop_base.set( [ east[0] * 3, east[1] * 3, east[2] * 3, 0, up[0], up[1], up[2], 0,
+                         north[0] * 3, north[1] * 3, north[2] * 3, 0, p0[0], p0[1], p0[2], 1 ], o );
+    }
+    updateStops.dirty = true;
+}
+
+
+/**
+ * 時刻 (秒、日本時間) の太陽の向き。運行日の東京の太陽の高さと方位を簡単な式で求める
+ * (赤緯と均時差は運行日の値を固定で使う)
+ */
+const SUN_DECLINATION = -16.9 * DEG;     // 11 月 9 日
+const EQUATION_OF_TIME = 16 / 60;        // 時間
+function applySun( time )
+{
+    const phi = CENTER.lat * DEG, lambda = CENTER.lon * DEG;
+    const solar_hour = time / 3600 + ( CENTER.lon - 135 ) / 15 + EQUATION_OF_TIME;
+    const h = ( solar_hour - 12 ) * 15 * DEG;
+    const sin_el = Math.sin( phi ) * Math.sin( SUN_DECLINATION ) + Math.cos( phi ) * Math.cos( SUN_DECLINATION ) * Math.cos( h );
+    const el = Math.asin( sin_el );
+    const az = Math.atan2( -Math.sin( h ) * Math.cos( SUN_DECLINATION ),
+                           Math.sin( SUN_DECLINATION ) * Math.cos( phi ) - Math.cos( SUN_DECLINATION ) * Math.sin( phi ) * Math.cos( h ) );
+    const upv   = [ Math.cos( phi ) * Math.cos( lambda ), Math.cos( phi ) * Math.sin( lambda ), Math.sin( phi ) ];
+    const east  = [ -Math.sin( lambda ), Math.cos( lambda ), 0 ];
+    const north = [ -Math.sin( phi ) * Math.cos( lambda ), -Math.sin( phi ) * Math.sin( lambda ), Math.cos( phi ) ];
+    const dir = mapray.GeoMath.createVector3();
+    for ( let i = 0; i < 3; ++i ) dir[i] = Math.cos( el ) * Math.sin( az ) * east[i] + Math.cos( el ) * Math.cos( az ) * north[i] + Math.sin( el ) * upv[i];
+    viewer.viewer.sun.setSunDirection( mapray.GeoMath.normalize3( dir, dir ) );
+    // 日が沈むほど、バス・尾・停留所・建物の明かりを強くする
+    const night = Math.min( 1, Math.max( 0, ( 6 * DEG - el ) / ( 12 * DEG ) ) );
+    bus_hook.setFloat( "glow", 0.3 + 0.9 * night );
+    tail_hook.setFloat( "glow", 0.6 + 0.6 * night );
+    stop_hook.setFloat( "glow", 0.3 + 0.7 * night );
+    building_hook.setFloat( "night", night );
+}
+
+
+function describeBus( trip, time )
+{
+    const [ route, pattern, headsign, start ] = data.trips[trip];
+    const times = trip_times[trip], stops = data.patterns[pattern][1];
+    let k = 0;
+    while ( k < times.length && times[k] <= time ) ++k;
+    const next = k < times.length ? `next ${data.stops[stops[k * 2]][0]} at ${formatClock( times[k] )}` : "arriving";
+    return `${data.routes[route][0]}  for ${headsign}\n`
+        + `left ${data.stops[stops[0]][0]} at ${formatClock( start )}\n${next}\n`
+        + `(from the GTFS-JP timetable, not live GPS)`;
+}
+
+
+function describeStop( stop, time )
+{
+    const hour = Math.min( 24, Math.floor( time / 3600 ) );
+    let total = 0;
+    for ( let h = 0; h < 25; ++h ) total += stop_departures[stop * 25 + h];
+    return `${data.stops[stop][0]}\n${stop_departures[stop * 25 + hour]} departures in the ${hour}:00 hour, ${total} today`;
+}
+
+
+function applyView( name )
+{
+    const view = VIEWS[name];
+    if ( view === undefined ) return;
+    viewer.setCameraPosition( view.camera );
+    viewer.setLookAtPosition( view.look );
+}
+
+
+async function load()
+{
+    data = await ( await fetch( DATA_URL ) ).json();
+
+    route_rgb = data.routes.map( ( [ , hex ] ) => {
+        const v = parseInt( hex, 16 );
+        return [ ( v >> 16 & 0xFF ) / 0xFF, ( v >> 8 & 0xFF ) / 0xFF, ( v & 0xFF ) / 0xFF ];
+    } );
+    shape_dist = data.shapes.map( coords => {
+        const n = coords.length / 2, dist = new Float64Array( n );
+        for ( let i = 1; i < n; ++i ) {
+            const dx = ( coords[i * 2] - coords[i * 2 - 2] ) * DEG * mapray.GeoMath.EARTH_RADIUS * Math.cos( coords[i * 2 + 1] * DEG );
+            const dy = ( coords[i * 2 + 1] - coords[i * 2 - 1] ) * DEG * mapray.GeoMath.EARTH_RADIUS;
+            dist[i] = dist[i - 1] + Math.hypot( dx, dy );
+        }
+        return dist;
+    } );
+    shape_height = data.shapes.map( coords => new Float64Array( coords.length / 2 ) );
+    trip_times = data.trips.map( ( [ , , , start, deltas ] ) => {
+        const times = new Float64Array( deltas.length + 1 );
+        times[0] = start;
+        deltas.forEach( ( d, i ) => { times[i + 1] = times[i] + d; } );
+        return times;
+    } );
+    trip_end = trip_times.map( times => times[times.length - 1] );
+    stop_departures = new Uint16Array( data.stops.length * 25 );
+    data.trips.forEach( ( trip, i ) => {
+        const stops = data.patterns[trip[1]][1], times = trip_times[i];
+        for ( let k = 0; k + 1 < times.length; ++k ) stop_departures[stops[k * 2] * 25 + Math.min( 24, Math.floor( times[k] / 3600 ) )] += 1;
+    } );
+    stop_last_arrival = new Float64Array( data.stops.length ).fill( -1e9 );
+    stop_flash = new Float32Array( data.stops.length );
+    stop_base = new Float32Array( data.stops.length * 16 );
+    stop_matrix = new Float32Array( data.stops.length * 16 );
+
+    center = new mapray.GeoPoint( CENTER.lon, CENTER.lat, 0 ).getAsGocs( mapray.GeoMath.createVector3() );
+
+    // どのノードも、中心に置いた回転の無いノードの下に置く。
+    // インスタンスの行列には中心からの差を書くので、単精度でも cm の精度で並ぶ
+    const holder = new mapray.Node();
+    holder.setLocalPosition( center );
+    scene.addNode( holder );
+
+    const material = new mapray.PbrMaterial( { base_color: [ 1, 1, 1, 1 ], metallic: 0.0, roughness: 0.4 } );
+    const translate = ( x, y, z ) => { const m = mapray.GeoMath.setIdentity( mapray.GeoMath.createMatrix() ); m[12] = x; m[13] = y; m[14] = z; return m; };
+
+    // 車体は 2.5 m × 3 m × 10.5 m (都営バスの大型車の大きさ)
+    buses = new mapray.InstancedMeshNode( MAX_BUSES, {
+        levels: [ { geometric_error: 0, parts: [
+            { mesh: scene.createBoxMesh( { width: 2.5, height: 3, depth: 10.5 } ), material,
+              material_hook: bus_hook, transform: translate( 0, 1.5, 0 ) },
+        ] } ],
+        attributes: [ { name: "route_rgb", size: 3 } ],
+    } );
+    holder.addChild( buses );
+
+    tails = new mapray.InstancedMeshNode( MAX_BUSES * TAIL_SEGMENTS, {
+        levels: [ { geometric_error: 0, parts: [
+            { mesh: scene.createBoxMesh( { width: 1.2, height: 0.3, depth: 1 } ), material,
+              material_hook: tail_hook, transform: translate( 0, 0, -0.5 ), cast_shadows: false },
+        ] } ],
+        attributes: [ { name: "tail", size: 4 } ],
+    } );
+    holder.addChild( tails );
+
+    stop_node = new mapray.InstancedMeshNode( data.stops.length, {
+        levels: [ { geometric_error: 0, parts: [
+            { mesh: scene.createCylinderMesh( { radius_top: 1, radius_bottom: 1, height: 1, radial_segments: 10 } ), material,
+              material_hook: stop_hook, transform: translate( 0, 0.5, 0 ), cast_shadows: false },
+        ] } ],
+        attributes: [ { name: "stop", size: 1 } ],
+    } );
+    stop_node.setCount( data.stops.length );
+    holder.addChild( stop_node );
+
+    sampleHeights();
+    if ( !ui.sun.checked ) applySun( 12 * 3600 );
+}
+
+
+ui.play.addEventListener( "click", () => {
+    playing = !playing;
+    ui.play.textContent = playing ? "Pause" : "Play";
+} );
+ui.clock.addEventListener( "input", () => {
+    viewer.clock = Number( ui.clock.value ) * 3600;
+    updateStops.previous = undefined;
+} );
+ui.speed.addEventListener( "input", () => { ui.speed_value.textContent = ui.speed.value; } );
+ui.marker.addEventListener( "input", () => { ui.marker_value.textContent = ui.marker.value; } );
+ui.sun.addEventListener( "change", () => { if ( !ui.sun.checked && data !== null ) applySun( 12 * 3600 ); } );
+ui.view.addEventListener( "change", () => applyView( ui.view.value ) );
+
+// WebGPU のデバイスが使えるようになってから、シーンのリソースを作る。
+viewer.viewer.init_promise.then( () => {
+    wards = WARD_TILESETS.map( path => {
+        const ward = viewer.viewer.b3d_collection.createTiles3DScene(
+            new mapray.StandardTiles3DProvider( { url: PLATEAU + path + "/tileset.json" } ),
+            { show_attributions: true, vertical_offset: GEOID_OFFSET } );
+        ward.setMaterialHook( building_hook );
+        return ward;
+    } );
+    applyOpacity();
+    return load();
+} ).catch( error => { ui.status.textContent = "load failed: " + error.message; } );
+</script>
+</body>
+</html>

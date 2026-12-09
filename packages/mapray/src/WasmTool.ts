@@ -96,13 +96,9 @@ class WasmTool {
      */
     private static async _createArrayBuffer( wasm_base64: string ): Promise<ArrayBuffer>
     {
-        const response = await fetch( "data:application/wasm;base64," + wasm_base64 );
-
-        if ( !response.ok ) {
-            throw new Error( response.statusText );
-        }
-
-        return response.arrayBuffer();
+        const binary = atob( wasm_base64 );
+        const uint8_array = Uint8Array.from( binary, c => c.charCodeAt( 0 ) );
+        return uint8_array.buffer;
     }
 
 }

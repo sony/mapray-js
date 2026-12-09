@@ -3,9 +3,11 @@
  */
 
 precision highp float;
+
+out vec4 o_color;
 uniform vec4 u_rid; // rid
 
 void main()
 {
-    gl_FragColor = u_rid;
+    o_color = u_rid;
 }

@@ -13,18 +13,18 @@ import TypeMismatchError from "./TypeMismatchError";
  * オブジェクトのアニメーション可能パラメータにアニメーションを設定 (バインド)
  * するための標準的なインタフェースを提供する。
  *
- * 具体的には内部で各パラメータに適した [[Binder]]
- * インスタンスの生成し、ユーザーが簡単にアニメーションを設定できるようにする。<p>
+ * 具体的には内部で各パラメータに適した {@link Binder}
+ * インスタンスの生成し、ユーザーが簡単にアニメーションを設定できるようにする。
  *
  * 一般的に、アニメーション可能パラメータを持つオブジェクトの <em>animation</em>
  * プロパティから、このインタフェースを得ることができる。
  *
  * 注意: アニメーションを設定しているパラメータは
- * [[Updater]] のメソッドを通してのみ更新することができる。
+ * {@link Updater} のメソッドを通してのみ更新することができる。
  * それ以外の手段でパラメータを更新した場合はパラメータ値に矛盾が生じる可能性がある。
  *
- * @see [[Binder]]
- * @see [[Updater]]
+ * @see {@link Binder}
+ * @see {@link Updater}
  */
 abstract class BindingBlock
 {
@@ -94,13 +94,13 @@ abstract class BindingBlock
      * @param updater  アニメーションパラメータ更新管理
      * @param curve  アニメーション関数
      *
-     * @throws [[AnimationError]]
+     * @throws {@link AnimationError}
      *         id が示すパラメータはアニメーションに対応していない
      *
-     * @throws [[TypeMismatchError]]
+     * @throws {@link TypeMismatchError}
      *         id が示すパラメータの型と curve の型に互換性がないとき
      *
-     * @see [[Binder]]
+     * @see {@link Binder}
      *
      * @abstract
      */
@@ -148,7 +148,7 @@ namespace BindingBlock {
 /**
  * アニメーション可能パラメータの情報
  *
- * @see [[BindingBlock.enumSupportedParameters]]
+ * @see {@link BindingBlock.enumSupportedParameters}
  */
 export class Parameter {
 
@@ -181,7 +181,7 @@ export class Parameter {
      *
      * 配列は 1 またはそれ以上の型を含む。
      *
-     * @see [[Curve.isTypeSupported]]
+     * @see {@link Curve.isTypeSupported}
      */
     get types(): Type[] { return this._types; }
 

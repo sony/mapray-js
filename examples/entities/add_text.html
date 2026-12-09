@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Add a text</title>
+  <meta property="og:description" content="Add a text entity with Entity API" />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body {margin: 0; padding: 0;}
+    html, body, div#mapray-container { height: 100%; }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+</body>
+</html>
+
+<script>
+  const cloudApi = new mapray.cloud.CloudApiV2({
+        tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+        token: "<your access token here>"
+    });
+
+    // The StandardUIView in the ui package includes mouse-based camera manipulation.
+    const uiviewer = new maprayui.StandardUIViewer( "mapray-container", { 
+        dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() )
+    } );
+
+  uiviewer.setCameraPosition({
+    longitude: 139.766365,
+    latitude: 35.657281,
+    height: 500
+  });
+
+  uiviewer.setLookAtPosition({
+    longitude: 139.745340,
+    latitude: 35.658694,
+    height: 0
+  });
+
+  var entity = new mapray.TextEntity( uiviewer.viewer.scene );
+  entity.setColor( [1, 0, 0] );
+  entity.setFontSize( 25 );
+  entity.setText( "Tokyo Tower" );
+  entity.setPosition( new mapray.GeoPoint( 139.745340, 35.658694, 100 ) );
+  uiviewer.viewer.scene.addEntity( entity );
+
+</script>
+
+
+

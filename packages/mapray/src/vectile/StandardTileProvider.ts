@@ -1,7 +1,8 @@
 import { TileProvider } from "./TileProvider";
+import Resource, { URLResource } from "../Resource";
 import { RequestResult } from "../RequestResult";
-import { Json, isObject as json_isObject } from "../util/json_type";
-import CredentialMode, { convertCredentialModeToString } from "../CredentialMode";
+import { Json, isObject, isArray } from "../util/json_type";
+import CredentialMode from "../CredentialMode";
 
 type Area     = TileProvider.Area;
 type MetaData = TileProvider.MetaData;
@@ -10,41 +11,90 @@ type MetaData = TileProvider.MetaData;
 /**
  * ベクトルタイルのための汎用的なプロバイダ実装である。
  *
- * [[requestMeta]]`()` は次の URL のオブジェクトを要求する。
+ * {@link constructor} の第一引数でデータを指定する。
+ * 指定可能なオブジェクトは下記
+ *
+ * - (a) {@link mapray.cloud.CloudApi CloudApi} から取得した `VectileDatasetResource`
+ * - (b) 任意の {@link mapray.Resource} オブジェクト
+ * - (c) 任意の {@link ResourceInfo} オブジェクト
+ *
+ * このうち (a) については、MaprayCloud 仕様に基づきアクセスを行う。
+ * (b), (c) については、それぞれのオブジェクトが示す場所を基準とし、下記2種類の相対パスに対してアクセスを行う。
+ *
+ * {@link requestMeta | requestMeta()} は次の URL のオブジェクトを要求する。
  * ```
- * prefix + options.metadata_path
+ * `${resource}/${options.metadata_path}`
  * ```
  *
- * [[requestTile]]`( area )` は次の URL のオブジェクトを要求する。
+ * {@link requestTile | requestTile( area )} は次の URL のオブジェクトを要求する。
  * ```
- * prefix + area.z + '/' + area.x + '/' + area.y + options.tile_suffix
+ * `${resource}/${area.z}/${area.x}/${area.y}${options.tile_suffix}
  * ```
  *
- * `prefix` は一般的に `"http://"` または `"https://"` で始まる
- * 文字列を指定する。
- *
- * @see [[constructor]], [[Option]]
+ * @see {@link constructor}, {@link Option}
  */
 class StandardTileProvider extends TileProvider {
 
     /**
-     * @param prefix  - URL の先頭文字列
+     * @param resource - Vectileデータセット か データの場所
      * @param options - オプション辞書
      */
-    constructor( prefix:   string,
-                 options?: StandardTileProvider.Option )
+    constructor( resource: Resource | StandardTileProvider.ResourceInfo, options: StandardTileProvider.Option = {} )
     {
         super();
 
-        this._prefix        = prefix;
-        this._metadata_path = options?.metadata_path ?? "metadata.json";
-        this._tile_suffix   = options?.tile_suffix ?? ".pbf";
+        if ( !options.metadata && !options.metadata_path ) {
+            throw new Error( "either metadata or metadata_path is required" );
+        }
+        this._metadata = options.metadata;
+        this._metadata_path = options.metadata_path;
 
-        this._meta_credentials = convertCredentialModeToString( options?.meta_credentials ?? CredentialMode.OMIT );
-        this._meta_headers     = Object.assign( {}, options?.meta_headers );
+        if ( options.tile_url_pattern ) {
+            const tile_url_pattern = options.tile_url_pattern;
+            this._create_tile_path = ( area: Area ) => {
+                return (
+                    tile_url_pattern
+                    .replace( "{x}", area.x.toString() )
+                    .replace( "{y}", area.y.toString() )
+                    .replace( "{z}", area.z.toString() )
+                );
+            };
+        }
+        else {
+            const tile_suffix = options.tile_suffix ?? ".pbf";
+            this._create_tile_path = ( area: Area ) => {
+                return area.z + "/" + area.x + "/" + area.y + tile_suffix;
+            }
+        }
 
-        this._tile_credentials = convertCredentialModeToString( options?.tile_credentials ?? CredentialMode.OMIT );
-        this._tile_headers     = Object.assign( {}, options?.tile_headers );
+        if ( resource instanceof Resource ) {
+            this._resource = resource;
+        }
+        else {
+            const meta_credentials = resource.meta_credentials ?? CredentialMode.SAME_ORIGIN;
+            const meta_headers     = Object.assign( {}, resource.meta_headers );
+
+            const tile_credentials = resource.tile_credentials ?? CredentialMode.SAME_ORIGIN;
+            const tile_headers     = Object.assign( {}, resource.tile_headers );
+            this._resource = new URLResource( resource.url, {
+                    transform: ( url: string, type: any ) => {
+                        if ( url === this._metadata_path ) {
+                            return {
+                                url,
+                                credentials: meta_credentials,
+                                headers: meta_headers,
+                            };
+                        }
+                        else {
+                            return {
+                                url,
+                                credentials: tile_credentials,
+                                headers: tile_headers,
+                            };
+                        }
+                    },
+            });
+        }
     }
 
 
@@ -52,9 +102,8 @@ class StandardTileProvider extends TileProvider {
     override requestMeta(): RequestResult<MetaData>
     {
         const controller = new AbortController();
-
         return {
-            promise:   this._getMetaData( controller.signal ),
+            promise: this._getMetaData( controller.signal ),
             canceller: () => { controller.abort(); },
         };
     }
@@ -66,141 +115,92 @@ class StandardTileProvider extends TileProvider {
         const controller = new AbortController();
 
         return {
-            promise:   this._getTileBinary( area, controller.signal ),
+            promise: this._resource.loadSubResourceAsBinary( this._create_tile_path( area ), { signal: controller.signal } ),
             canceller: () => { controller.abort(); },
         };
     }
 
 
     /**
-     * メタデータの URL を作成
-     */
-    private _makeMetaDataURL(): string
-    {
-        return `${this._prefix}${this._metadata_path}`;
-    }
-
-
-    /**
-     * タイルデータの URL を作成
-     */
-    private _makeTileDataURL( area: Area ): string
-    {
-        return `${this._prefix}${area.z}/${area.x}/${area.y}${this._tile_suffix}`;
-    }
-
-
-    /**
      * `MetaData` インスタンスを取得 (Promise)
      */
-    private async _getMetaData( asignal: AbortSignal ): Promise<MetaData>
+    private async _getMetaData( signal: AbortSignal ): Promise<MetaData>
     {
-        const json_meta = await this._getMetaDataAsJson( asignal );
+        let attributions = this._metadata?.attributions;
+        let min_level: number;
+        let max_level: number;
 
-        if ( !json_isObject( json_meta ) ) {
-            // 予期しないデータ形式
-            throw new SyntaxError( "invalid meta data" );
+        if ( this._metadata_path ) {
+            const json_meta = await this._resource.loadSubResourceAsJson( this._metadata_path, { signal } ) as Json;
+
+            if ( !isObject( json_meta ) ) {
+                // 予期しないデータ形式
+                throw new SyntaxError( "invalid meta data" );
+            }
+
+            if ( isArray( json_meta.vector_layers ) ) { // Mapray Cloud Format
+                const vector_layer = json_meta.vector_layers[0];
+                if ( !isObject( vector_layer ) ) throw new SyntaxError( "invalid meta data: vector_layers" );
+                if ( typeof vector_layer.minzoom !== "number" ) throw new SyntaxError( "invalid meta data: minzoom" );
+                if ( typeof vector_layer.maxzoom !== "number" ) throw new SyntaxError( "invalid meta data: maxzoom" );
+                min_level = vector_layer.minzoom;
+                max_level = vector_layer.maxzoom;
+            }
+            else { // Tippecanoe format
+                if ( typeof json_meta.minzoom !== "string" ) throw new SyntaxError( "invalid meta data: minzoom" );
+                if ( typeof json_meta.maxzoom !== "string" ) throw new SyntaxError( "invalid meta data: maxzoom" );
+                min_level = parseInt( json_meta.minzoom );
+                max_level = parseInt( json_meta.maxzoom );
+            }
+            if ( this._metadata ) { // merge regions
+                min_level = Math.max( min_level, this._metadata.min_level );
+                max_level = Math.min( max_level, this._metadata.max_level );
+            }
         }
-
-        const minzoom = json_meta['minzoom'];
-        const maxzoom = json_meta['maxzoom'];
-
-        if ( typeof minzoom !== 'string' || typeof maxzoom !== 'string' ) {
-            // 予期しないデータ形式
-            throw new SyntaxError( "invalid meta data" );
+        else if ( this._metadata ) {
+            min_level = this._metadata.min_level;
+            max_level = this._metadata.max_level;
+        }
+        else {
+            throw new Error( "either metadata or metadata_path is required" );
         }
 
         // メタデータを返す
-        return {
-            min_level: Number( minzoom ),
-            max_level: Number( maxzoom ),
-        };
+        return { min_level, max_level, attributions };
     }
 
 
-    /**
-     * メタデータが記述された Json インスタンスを取得 (Promise)
-     */
-    private async _getMetaDataAsJson( asignal: AbortSignal ): Promise<Json>
-    {
-        const fetch_init = {
-            credentials: this._meta_credentials,
-            headers:     this._meta_headers,
-            signal:      asignal,
-        };
+    private _resource!: Resource;
 
-        const response = await fetch( this._makeMetaDataURL(), fetch_init );
-
-        if ( response.ok ) {
-            return response.json();
-        }
-        else {
-            throw new Error( response.statusText );
-        }
-    }
-
-
-    /**
-     * タイルのバイナリーデータを取得 (Promise)
-     */
-    private async _getTileBinary( area:    Area,
-                                  asignal: AbortSignal ): Promise<ArrayBuffer>
-    {
-        const fetch_init = {
-            credentials: this._tile_credentials,
-            headers:     this._tile_headers,
-            signal:      asignal,
-        };
-
-        const response = await fetch( this._makeTileDataURL( area ), fetch_init );
-
-        if ( response.ok ) {
-            return response.arrayBuffer();
-        }
-        else {
-            throw new Error( response.statusText );
-        }
-    }
-
-
-    private readonly _prefix: string;
-    private readonly _metadata_path: string;
-    private readonly _tile_suffix: string;
-    private readonly _meta_credentials: RequestCredentials;
-    private readonly _meta_headers: StandardTileProvider.Headers;
-    private readonly _tile_credentials: RequestCredentials;
-    private readonly _tile_headers: StandardTileProvider.Headers;
+    private readonly _metadata?: MetaData;
+    private readonly _metadata_path?: string;
+    private readonly _create_tile_path: ( area: Area ) => string;
 
 }
+
+const STANDARD_TILE_URL_PATTERN = new RegExp( "^(.+)\\{z\\}/\\{x\\}/\\{y\\}(.*)$" ); // [...]{z}/{x}/{y}[...] : url, suffix
+
+const HTML_LINK_PATTERN          = new RegExp("(.*)<a([^>]*)>([^<]*)</a>(.*)");                // [...]<a[...]>[...]</a>[...] : prev, attributes, inner, next
+const HTML_LINK_HREF_PATTERN     = new RegExp(".*\\shref\\s*=\\s*('([^']+)'|\"([^\"]+)\").*"); // ... href = [["..."]|['...']] ...
+const HTML_IMG_PATTERN           = new RegExp("(.*)<img([^>]*)/?\\s*>(.*)");                   // [...]<img[...]>[...] : prev, attributes, next
+const HTML_IMG_SRC_PATTERN       = new RegExp(".*\\ssrc\\s*=\\s*('([^']+)'|\"([^\"]+)\").*");  // ... src = [["..."]|['...']] ... : src
+
 
 
 namespace StandardTileProvider {
 
-/**
- * [[StandardTileProvider.constructor]] に与えるオプションの型である。
- */
-export interface Option {
+
+export interface ResourceInfo {
 
     /**
-     * メタデータの `prefix` からの パス
-     *
-     * @defaultValue "metadata.json"
+     * URL の先頭文字列
      */
-    metadata_path?: string;
-
-
-    /**
-     * タイルデータの URL の末尾文字列
-     *
-     * @defaultValue ".pbf"
-     */
-    tile_suffix?: string;
-
+    url: string;
 
     /**
      * メタデータ用のクレデンシャルモード
      *
-     * @defaultValue [[CredentialMode.OMIT]]
+     * @defaultValue {@link CredentialMode.SAME_ORIGIN}
      */
     meta_credentials?: CredentialMode;
 
@@ -216,7 +216,7 @@ export interface Option {
     /**
      * タイルデータ用のクレデンシャルモード
      *
-     * @defaultValue [[CredentialMode.OMIT]]
+     * @defaultValue {@link CredentialMode.SAME_ORIGIN}
      */
     tile_credentials?: CredentialMode;
 
@@ -232,9 +232,42 @@ export interface Option {
 
 
 /**
+ * {@link StandardTileProvider.constructor} に与えるオプションの型である。
+ *
+ * Metadata
+ *
+ * `metadata` か `metadata_path` のうち少なくとも一方は値を指定しなければならない。
+ * `metadata` と `metadata_path` の両方が指定された場合は両方の値が考慮される。
+ */
+export interface Option {
+
+    /**
+     * メタデータのパス
+     */
+    metadata_path?: string;
+
+    /**
+     * メタデータ
+     */
+    metadata?: MetaData;
+
+    /**
+     * タイルデータパスの末尾
+     */
+    tile_suffix?: string;
+
+    /**
+     * タイルデータパスのパターン
+     */
+    tile_url_pattern?: string;
+
+}
+
+
+/**
  * リクエストに追加するヘッダーの辞書
  *
- * @see [[Option.meta_headers]], [[Option.tile_headers]]
+ * @see {@link ResourceInfo.meta_headers}, {@link ResourceInfo.tile_headers}
  */
 export interface Headers {
 

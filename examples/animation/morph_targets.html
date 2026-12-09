@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Morph targets on a mesh</title>
+  <meta property="og:description" content="Give a mesh morph targets with MeshData.morph_targets and blend them with MeshNode.setMorphWeights" />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body { margin: 0; padding: 0; font-family: sans-serif; }
+    html, body { height: 100%; }
+    div#mapray-container { position: relative; height: calc(100% - 42px); }
+    div#panel {
+        display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px;
+        background-color: #E0E0E0; border-top: solid 1px #000000; padding: 8px;
+        font-size: 13px;
+    }
+    div#panel label { display: inline-flex; align-items: center; gap: 4px; }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+
+<div id="panel"></div>
+
+<script>
+const cloudApi = new mapray.cloud.CloudApiV2( {
+    tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+    token: "<your access token here>",
+} );
+
+const uiviewer = new maprayui.StandardUIViewer( "mapray-container", {
+    dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() ),
+} );
+const scene = uiviewer.viewer.scene;
+
+const RADIUS = 10;  // 球の半径 (m)
+const SEGMENTS = 48;
+const RINGS = 24;
+
+
+/**
+ * 球の頂点 (位置 + 法線) と、2 つのモーフターゲットの差分を作る。
+ * - cube:    各頂点を、球に外接する立方体の面へ押し出す。法線も面の向きへ変える
+ * - stretch: 縦 (z) に 2 倍へ伸ばす。法線の差分は省略する (省略できることを示すため)
+ */
+function createMorphingSphere() {
+    const vertices = [];
+    const cube = { name: "cube", position: [], normal: [] };
+    const stretch = { name: "stretch", position: [] };
+
+    for ( let j = 0; j <= RINGS; ++j ) {
+        const theta = Math.PI * j / RINGS;
+        for ( let i = 0; i <= SEGMENTS; ++i ) {
+            const phi = 2 * Math.PI * i / SEGMENTS;
+            const n = [ Math.sin( theta ) * Math.cos( phi ), Math.sin( theta ) * Math.sin( phi ), Math.cos( theta ) ];
+            const p = n.map( v => v * RADIUS );
+            vertices.push( ...p, ...n );
+
+            // 絶対値が最大の成分の軸が、押し出す先の立方体の面
+            const axis = [ 0, 1, 2 ].reduce( ( a, b ) => Math.abs( n[b] ) > Math.abs( n[a] ) ? b : a );
+            const on_cube = n.map( v => v * RADIUS / Math.abs( n[axis] ) );
+            const face_normal = [ 0, 0, 0 ];
+            face_normal[axis] = Math.sign( n[axis] );
+            cube.position.push( ...on_cube.map( ( v, k ) => v - p[k] ) );
+            cube.normal.push( ...face_normal.map( ( v, k ) => v - n[k] ) );
+
+            stretch.position.push( 0, 0, p[2] );
+        }
+    }
+
+    const indices = [];
+    for ( let j = 0; j < RINGS; ++j ) {
+        for ( let i = 0; i < SEGMENTS; ++i ) {
+            const a = j * ( SEGMENTS + 1 ) + i;
+            const b = a + SEGMENTS + 1;
+            indices.push( a, b, a + 1,  a + 1, b, b + 1 );
+        }
+    }
+
+    return scene.createMesh( { vtype: "PN", vertices, indices, morph_targets: [ cube, stretch ] } );
+}
+
+
+const anchor = new mapray.GeospatialAnchor();
+anchor.setPosition( new mapray.GeoPoint( 139.7671, 35.6790, 0 ) );
+anchor.setAltitudeMode( mapray.AltitudeMode.CLAMP );
+scene.addNode( anchor );
+
+const node = new mapray.MeshNode(
+    createMorphingSphere(),
+    new mapray.PbrMaterial( { base_color: [ 0.85, 0.45, 0.15, 1.0 ], metallic: 0.0, roughness: 0.4 } )
+);
+// stretch で上下に伸びても地面に埋まらない高さ
+node.setLocalPosition( [ 0, 0, 2 * RADIUS + 1 ] );
+anchor.addChild( node );
+
+
+// ターゲットごとの重みのスライダ。名前は MeshData.MorphTarget.name から取る
+const weights = new Float32Array( node.morph_weights.length );
+const panel = document.getElementById( "panel" );
+node.morph_target_names.forEach( ( name, index ) => {
+    const label = document.createElement( "label" );
+    const slider = document.createElement( "input" );
+    const value = document.createElement( "span" );
+    slider.type = "range";
+    slider.min = "0";
+    slider.max = "1";
+    slider.step = "0.01";
+    slider.value = "0";
+    value.textContent = "0.00";
+    slider.addEventListener( "input", () => {
+        weights[index] = Number( slider.value );
+        value.textContent = weights[index].toFixed( 2 );
+        node.setMorphWeights( weights );
+    } );
+    label.append( name, slider, value );
+    panel.appendChild( label );
+} );
+
+
+uiviewer.setCameraPosition( { longitude: 139.7678, latitude: 35.6784, height: 40 } );
+uiviewer.setLookAtPosition( { longitude: 139.7671, latitude: 35.6790, height: 24 } );
+</script>
+</body>
+</html>

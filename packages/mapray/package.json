@@ -1,6 +1,6 @@
 {
   "name": "@mapray/mapray-js",
-  "version": "0.9.5",
+  "version": "1.0.0",
   "description": "3D Rendering Engine for GIS",
   "keywords": [
     "3D",
@@ -12,35 +12,50 @@
     "globe"
   ],
   "type": "module",
-  "main": "./dist/umd/mapray.js",
+  "main": "./dist/es/mapray.js",
   "module": "./dist/es/mapray.js",
-  "types": "./dist/es/@types/index.d.ts",
-  "sideEffects": true,
+  "types": "./dist/es/@types/mapray.d.ts",
+  "sideEffects": [
+    "./dist/es/animation/Type.js"
+  ],
   "directories": {
     "doc": "doc"
   },
   "exports": {
     ".": {
-      "types": "./dist/es/@types/index.d.ts",
-      "import": "./dist/es/mapray.js",
-      "require": "./dist/umd/mapray.js"
+      "types": "./dist/es/@types/mapray.d.ts",
+      "import": "./dist/es/mapray.js"
     }
   },
   "files": [
     "dist",
-    "src"
+    "src",
+    "third_party"
   ],
   "scripts": {
-    "build": "node build.js",
-    "build-min": "node build.js min",
-    "build-devel": "node build.js devel",
-    "build-watch": "node build.js watch",
+    "build": "npm-run-all2 -s build-worker \"build-main -- {@}\" --",
+    "build-main": "node build.js",
+    "build-min": "npm-run-all2 -s build-worker \"build-min-main -- {@}\" --",
+    "build-min-main": "node build.js min",
+    "build-devel": "npm-run-all2 -s build-worker \"build-devel-main -- {@}\" --",
+    "build-devel-main": "node build.js devel",
+    "build-watch": "npm-run-all2 -s build-worker -p build-worker-watch \"build-main-watch -- {@}\" --",
+    "build-main-watch": "node build.js watch",
+    "build-worker-watch": "cd ./src/worker/ && rollup -c ./rollup.config.js --watch",
+    "build-worker": "cd ./src/worker/ && rollup -c ./rollup.config.js",
     "doc": "typedoc --tsconfig tsconfig.json",
     "doc-devel": "typedoc --tsconfig tsconfig-devel.json",
+    "clean": "node build.js clean",
     "tests-devel": "cross-env webpack --watch --mode=development --env.NODE_ENV=tests",
     "test": "jest",
     "lint": "eslint ./src",
-    "lint-file": "eslint"
+    "lint-file": "eslint",
+    "vendor:draco": "node scripts/vendor-draco.mjs",
+    "dts:check": "node scripts/dts-typecheck.mjs",
+    "vendor:meshopt": "node scripts/vendor-meshopt.mjs",
+    "vendor:basis": "node scripts/vendor-basis.mjs",
+    "prepack": "node ../../scripts/copy-license-files.mjs",
+    "postpack": "node ../../scripts/copy-license-files.mjs --clean"
   },
   "contributors": [
     {
@@ -65,9 +80,25 @@
     },
     {
       "name": "m-watakabe"
+    },
+    {
+      "name": "Taishin Shimada",
+      "url": "https://github.com/tsim22"
+    },
+    {
+      "name": "Yusuke Yanaka",
+      "url": "https://github.com/yanakayus"
+    },
+    {
+      "name": "Naoki Kato",
+      "url": "https://github.com/Naoki-Kato"
+    },
+    {
+      "name": "lyuantzu",
+      "url": "https://github.com/lyuantzu"
     }
   ],
-  "license": "Apache-2.0",
+  "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
     "url": "https://github.com/sony/mapray-js.git"
@@ -76,36 +107,47 @@
     "url": "https://github.com/sony/mapray-js/issues"
   },
   "homepage": "https://mapray.com",
+  "engines": {
+    "node": ">=22.22.2"
+  },
   "devDependencies": {
-    "@babel/core": "^7.8.4",
+    "@babel/core": "^7.29.6",
     "@babel/polyfill": "^7.10.1",
     "@babel/preset-env": "^7.8.4",
+    "@eslint/js": "^10.0.1",
     "@rollup/plugin-babel": "^6.0.3",
-    "@rollup/plugin-commonjs": "^25.0.0",
+    "@rollup/plugin-commonjs": "^29.0.0",
     "@rollup/plugin-node-resolve": "^15.0.1",
+    "@rollup/plugin-replace": "^6.0.2",
     "@rollup/plugin-strip": "^3.0.2",
-    "@rollup/plugin-terser": "^0.4.0",
-    "@types/node": "^20.2.3",
-    "@typescript-eslint/eslint-plugin": "^5.3.0",
-    "@typescript-eslint/parser": "^5.3.0",
+    "@rollup/plugin-terser": "^1.0.0",
+    "@types/node": "^22.20.1",
+    "@typescript-eslint/eslint-plugin": "^8.71.0",
+    "@typescript-eslint/parser": "^8.71.0",
     "babel-jest": "^29.4.2",
-    "babel-loader": "^9.1.2",
+    "chokidar": "^3.5.3",
     "core-js": "3",
     "cross-env": "^7.0.0",
-    "eslint": "^8.1.0",
+    "draco3d": "1.5.6",
+    "eslint": "^10.0.2",
     "eslint-config-eslint": "^7.0.0",
-    "jest": "^29.4.2",
+    "globals": "^17.6.0",
+    "jest": "30.2.0",
     "jest-environment-jsdom": "^29.5.0",
-    "jest-html-reporter": "^3.10.0",
-    "rollup": "^3.15.0",
+    "jest-html-reporter": "^4.3.0",
+    "meshoptimizer": "1.3.0",
+    "rollup": "^3.30.0",
     "rollup-plugin-base64": "^1.0.1",
     "rollup-plugin-string": "^3.0.0",
     "rollup-plugin-typescript2": "^0.34.1",
+    "three": "0.186.0",
+    "typedoc-plugin-markdown": "4.0.3",
     "typescript": "^5.0.4",
-    "whatwg-fetch": "^3.6.2",
-    "chokidar": "^3.5.3"
+    "whatwg-fetch": "^3.6.2"
   },
   "dependencies": {
+    "@webgpu/types": "^0.1.72",
+    "localforage": "^1.10.0",
     "mapbox-gl": "1.13.3",
     "tslib": "^2.2.0"
   }

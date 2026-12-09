@@ -1,14 +1,13 @@
 import DemProvider from "./DemProvider";
-import { cfa_assert } from "./util/assertion";
 
 /**
  * 標高0の地形を生成する DEM プロバイダ
  *
- * 標高が一定 (フラット) な地形を生成する [[DemProvider]] の実装である。
+ * 標高が一定 (フラット) な地形を生成する {@link DemProvider} の実装である。
  *
  * 同一レベルのタイルは同じインスタンスを返却します。
  *
- * 標高は [[constructor]] の `options` で [[Option.height]] を指定する。
+ * 標高は {@link constructor} の `options` で {@link Option.height} を指定する。
  */
 class FlatDemProvider extends DemProvider {
 
@@ -19,7 +18,7 @@ class FlatDemProvider extends DemProvider {
 }
 
 
-const FLT_BYTES = 4;
+const UINT16_BYTES = 2;
 
 
 namespace FlatDemProvider {
@@ -42,8 +41,11 @@ export class Hook implements DemProvider.Hook {
     private readonly _rho: number;
 
 
+    private readonly _info: DemProvider.Info;
+
+
     /**
-     * これは互換用の初期化で、[[Option.max_level]] プロパティ
+     * これは互換用の初期化で、{@link Option.max_level} プロパティ
      * を指定することと同じである。
      *
      * @param max_level - 最大レベル
@@ -78,7 +80,7 @@ export class Hook implements DemProvider.Hook {
         this._rho = options.rho ?? 8;
 
         // タイルデータのバイト数
-        const tile_bytes = Hook.HEADER_BYTES + FLT_BYTES * this._num_samples();
+        const tile_bytes = Hook.HEADER_BYTES + UINT16_BYTES * this._num_samples();
 
         const height = options.height ?? 0.0;
 
@@ -87,14 +89,20 @@ export class Hook implements DemProvider.Hook {
             this._setTileData( buffer, i, height );
             this._buffers.push( buffer );
         }
+
+        this._info = {
+            version: "1.0",
+            contains_nan: false,
+            max_level: this._max_level,
+            height_range: [ height, height ],
+            bbox: [ -180, -90, 180, 90 ]
+        }
     }
 
 
     init( _options?: { signal?: AbortSignal } ): Promise<DemProvider.Info>
     {
-        return Promise.resolve( {
-            resolution_power: this._rho,
-        } );
+        return Promise.resolve( this._info );
     }
 
 
@@ -112,16 +120,16 @@ export class Hook implements DemProvider.Hook {
         view.setUint8( Hook.OFFSET_QLEVEL_10, this._max_level - z );
         view.setUint8( Hook.OFFSET_QLEVEL_01, this._max_level - z );
         view.setUint8( Hook.OFFSET_QLEVEL_11, this._max_level - z );
-        view.setFloat32( Hook.OFFSET_HMIN, height, true );
-        view.setFloat32( Hook.OFFSET_HMAX, height, true );
+        view.setFloat32( Hook.OFFSET_TILE_HMIN, height, true );
+        view.setFloat32( Hook.OFFSET_TILE_HMAX, height, true );
+        view.setFloat32( Hook.OFFSET_DESC_HMIN, height, true );
+        view.setFloat32( Hook.OFFSET_DESC_HMAX, height, true );
 
-        const offset = this._setOmegaArray( view );
-
-        this._setHeight( view, offset, height );
+        this._setOmegaArray( view );
     }
 
 
-    private _setOmegaArray( view: DataView ): number
+    private _setOmegaArray( view: DataView ): void
     {
         const FLT_BYTES = 4;
 
@@ -132,22 +140,6 @@ export class Hook implements DemProvider.Hook {
                 view.setFloat32( offset, Hook.OMEGA_VALUE, true );
                 offset += FLT_BYTES;
             }
-        }
-        return offset;
-    }
-
-
-    private _setHeight( view: DataView, current: number, height: number ): void
-    {
-        cfa_assert( current === Hook.HEADER_BYTES );
-
-        let offset = current
-
-        const num_samples = this._num_samples();
-
-        for ( let p = 0; p < num_samples; ++p ) {
-            view.setFloat32( offset, height, true );
-            offset += FLT_BYTES;
         }
     }
 
@@ -169,10 +161,12 @@ export class Hook implements DemProvider.Hook {
     private static readonly OFFSET_QLEVEL_10 = 1;
     private static readonly OFFSET_QLEVEL_01 = 2;
     private static readonly OFFSET_QLEVEL_11 = 3;
-    private static readonly OFFSET_HMIN      = 4;
-    private static readonly OFFSET_HMAX      = 8;
-    private static readonly OFFSET_ω        = 12;
-    private static readonly HEADER_BYTES     = 96;
+    private static readonly OFFSET_TILE_HMIN = 4;
+    private static readonly OFFSET_TILE_HMAX = 8;
+    private static readonly OFFSET_DESC_HMIN = 12;
+    private static readonly OFFSET_DESC_HMAX = 16;
+    private static readonly OFFSET_ω         = 20;
+    private static readonly HEADER_BYTES     = 105;
     private static readonly OMEGA_VALUE = -99.0;
 
 }
@@ -182,7 +176,7 @@ export class Hook implements DemProvider.Hook {
 /**
  * 生成オプション
  *
- * @see [[FlatDemProvider.constructor]]
+ * @see {@link FlatDemProvider.constructor}
  */
 export interface Option {
 
@@ -204,7 +198,7 @@ export interface Option {
      *
      * @defaultValue 8
      *
-     * @see [[DemProvider.getResolutionPower]]
+     * @see {@link DemLayer.getResolutionPower}
      */
     rho?: number;
 

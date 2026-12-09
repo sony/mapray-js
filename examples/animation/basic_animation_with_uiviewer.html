@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Basic animation with UI Viewer</title>
+  <meta property="og:description" content="Basic animation sample utilizing Mapray animation engine through UIViewer" />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body {margin: 0; padding: 0;}
+    html, body, div#mapray-container { height: 100%; }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+</body>
+</html>
+
+<script>
+  class AnimationView extends maprayui.StandardUIViewer {
+    constructor(container, options) {
+      super(container, options);
+
+      // Create keyframes
+      let curve = new mapray.animation.KFLinearCurve(mapray.animation.Type.find("number"));
+
+      let keyframes = [];
+      keyframes.push(mapray.animation.Time.fromNumber(0));
+      keyframes.push(5.0);
+      keyframes.push(mapray.animation.Time.fromNumber(10));
+      keyframes.push(40.0);
+      curve.setKeyFrames(keyframes);
+
+      // Create Entity
+      let pin_entity = new mapray.PinEntity(this.viewer.scene);
+      let pin_point = new mapray.GeoPoint(138.238888, 35.674444, 3200);
+      pin_entity.setSize([40, 40]);
+      pin_entity.setBGColor([1, 0, 0]);
+      pin_entity.setPosition(pin_point);
+      this.viewer.scene.addEntity(pin_entity);
+
+      // Setting up a function to update animations for an Entity
+      this.updater = new mapray.animation.Updater();
+      pin_entity.animation.bind("size", this.updater, curve);
+
+      this.total_time = 0.0;
+    }
+
+    onUpdateFrame(delta_time) {
+      super.onUpdateFrame(delta_time);
+      this.total_time += delta_time;
+      // calculate the frame
+      this.updater.update(mapray.animation.Time.fromNumber(this.total_time));
+      if (this.total_time > 10.0) {
+        this.total_time = 0.0;
+      }
+    }
+  }
+
+  const cloudApi = new mapray.cloud.CloudApiV2({
+        tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+        token: "<your access token here>"
+    });
+
+  // The StandardUIView in the ui package includes mouse-based camera manipulation.
+  var uiviewer = new AnimationView( "mapray-container", { 
+      dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() )
+  } );
+
+  uiviewer.setCameraPosition({
+    longitude: 138.368549,
+    latitude: 35.658995,
+    height: 10000
+  });
+
+  uiviewer.setLookAtPosition({
+    longitude: 138.238888,
+    latitude:  35.674444,
+    height: 2800
+  });
+
+
+</script>

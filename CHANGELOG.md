@@ -1,4 +1,28 @@
-# Change Log
+# Changelog
+
+## 1.0.0
+
+> [!IMPORTANT]
+> The license has changed as of 1.0.0. Please review the new [license](LICENSE) carefully before using this version.
+
+### Features and improvements
+
+- Added rendering with WebGPU in addition to WebGL2 (`Viewer.Option.backend`).
+- Reworked the atmosphere: a physically based sky lit by the sun and the moon, HDR rendering with tonemapping, bloom and auto exposure, shadows (`Viewer.light_shadow`), and water surfaces for seas, lakes and rivers (`WaterPolygonEntity`).
+- Added support for OGC 3D Tiles 1.0 and 1.1, including Google Photorealistic 3D Tiles, styling and picking (`Tiles3DScene`).
+- Added the scene graph, which loads glTF models with animations (`ModelAsset`) and lights them with point, spot and directional lights and image-based lighting.
+- Added Scene file v2, with animation, playback clocks and time-series datasets.
+- Various bug fixes.
+
+See the [developer documentation](https://mapray.com/documents/) for how to use these features.
+
+### Breaking Changes
+
+This release contains many breaking changes. See [Breaking changes in 1.0.0](https://mapray.com/documents/api/changelog/breaking-changes-1.0.0/) on the website.
+
+## 0.9.6
+
+- Fixed issue that occur when using Webpack with TypeScript
 
 ## 0.9.5
 
@@ -103,7 +127,7 @@
 - The old b3dtiles format in the prototype can no longer be loaded because b3dtiles has been updated to the latest format.
 ### Bug fix
 - Set default url for Mapray Cloud [#213](https://github.com/sony/mapray-js/issues/213)
-- 
+
 ## 0.8.8
 ### Bug fix
 - Exported FlatDemProvider [#207](https://github.com/sony/mapray-js/issues/207), [#210](https://github.com/sony/mapray-js/pull/210)
@@ -175,7 +199,7 @@
 
 ## 0.8.0
 - Build the foundation of the animation engine [#101](https://github.com/sony/mapray-js/pull/101)
-- Modulized maprayJS and ui packages [#107](https://github.com/sony/mapray-js/pull/107)
+- Modulized Mapray JS and ui packages [#107](https://github.com/sony/mapray-js/pull/107)
 
 ## 0.7.3
 - fixed that glTF rendering is black and nolighting [#97](https://github.com/sony/mapray-js/issues/97)
@@ -239,7 +263,7 @@ Renamed `height` variable to `altitude` in GeoPoint.
   - kml_model_matrix()
 - Add entity class mapray.ModelEntity [#18](https://github.com/sony/mapray-js/pull/18)
 - Support rotate and scale to the transform property in mapray scene file [#16](https://github.com/sony/mapray-js/pull/16)
-- Added some samples for maprayJS [#10](https://github.com/sony/mapray-js/pull/10)
+- Added some samples for Mapray JS [#10](https://github.com/sony/mapray-js/pull/10)
 - Support CI with TravisCI [#23](https://github.com/sony/mapray-js/pull/23)
 
 ### Changed
@@ -314,7 +338,7 @@ It can be selected by specifying.
 - Supports layering of image provider
 
 ### Changed
-- Renamed Inou to maprayJS
+- Renamed Inou to Mapray JS
 
 
 ## 0.4.2

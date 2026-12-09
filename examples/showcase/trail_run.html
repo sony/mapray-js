@@ -1,0 +1,885 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>A trail race replayed from GPX</title>
+  <meta property="og:description" content="Two trail races replayed from plain GPX files: an animated glTF runner with a headlamp under the moon, a light curtain behind it whose height and color show speed, heart rate or grade, a guide line flowing ahead, decorated checkpoints, and the sun following the record's timestamps" />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body { margin: 0; padding: 0; font-family: sans-serif; }
+    html, body { height: 100%; overflow: hidden; }
+    div#mapray-container { position: relative; height: calc(100% - 96px); }
+    div#panel {
+        display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px;
+        background-color: #E0E0E0; border-top: solid 1px #000000; padding: 8px;
+        font-size: 13px;
+    }
+    div#panel label { display: inline-flex; align-items: center; gap: 4px; }
+    input#time { width: 320px; }
+    div#credit { flex-basis: 100%; font-size: 11px; color: #404040; }
+    div#hud {
+        position: absolute; top: 12px; left: 12px; z-index: 2; width: 300px; padding: 10px 12px;
+        color: #E6FBFF; font-family: Menlo, Consolas, monospace; pointer-events: none;
+        background-color: rgba( 2, 10, 18, 0.55 ); border: solid 1px rgba( 110, 230, 255, 0.55 );
+    }
+    div#hud .head { display: flex; justify-content: space-between; font-size: 11px; letter-spacing: 0.12em; color: #7FDBF0;
+                    border-bottom: solid 1px rgba( 110, 230, 255, 0.35 ); padding-bottom: 4px; margin-bottom: 6px; }
+    div#hud .grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px 8px; }
+    div#hud .cell small { display: block; font-size: 9px; letter-spacing: 0.14em; color: #7FDBF0; }
+    div#hud .cell b { font-size: 20px; font-weight: normal; }
+    div#hud .cell i { font-size: 10px; font-style: normal; color: #9FC8D4; margin-left: 2px; }
+    div#hud .next { display: flex; justify-content: space-between; margin: 8px 0 4px; font-size: 12px; color: #FFD27A; }
+    div#hud .next span#hud_fps { color: #9FC8D4; }
+    div#hud canvas { display: block; }
+    div#hud .legend { margin-top: 8px; font-size: 10px; color: #9FC8D4; }
+    div#hud .legend b { color: #E6FBFF; font-weight: normal; }
+    div#hud .legend .bar { position: relative; height: 8px; margin: 3px 0 2px; }
+    div#hud .legend span#ramp { position: absolute; inset: 0; }
+    div#hud .legend span#legend_marker { position: absolute; top: -3px; width: 2px; height: 14px; margin-left: -1px; background-color: #FFFFFF; }
+    div#hud .legend .ticks { display: flex; justify-content: space-between; }
+    div#labels, svg#leaders { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 1; pointer-events: none; overflow: hidden; }
+    div#labels div { position: absolute; padding: 1px 5px; white-space: nowrap; font: 11px Menlo, Consolas, monospace; color: #E6FBFF;
+                     background-color: rgba( 2, 10, 18, 0.7 ); border: solid 1px rgba( 110, 230, 255, 0.6 ); }
+    div#labels div.next { font-size: 14px; font-weight: bold; color: #FFD27A; border-color: #FFD27A; }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container">
+  <svg id="leaders"></svg>
+  <div id="labels"></div>
+  <div id="hud">
+    <div class="head"><span id="hud_race">LOADING</span><span id="hud_clock">--:--</span></div>
+    <div class="grid">
+      <div class="cell"><small>PACE</small><b id="v_pace">-</b><i>/km</i></div>
+      <div class="cell"><small>HEART</small><b id="v_hr">-</b><i>bpm</i></div>
+      <div class="cell"><small>GRADE</small><b id="v_grade">-</b><i>%</i></div>
+      <div class="cell"><small>ELAPSED</small><b id="v_elapsed">-</b></div>
+      <div class="cell"><small>DISTANCE</small><b id="v_dist">-</b><i>km</i></div>
+      <div class="cell"><small>ELEVATION</small><b id="v_ele">-</b><i>m</i></div>
+    </div>
+    <div class="next"><span id="v_next"></span><span id="hud_fps"></span></div>
+    <canvas id="profile" width="300" height="48"></canvas>
+    <div class="legend">
+      <div>CURTAIN <b id="legend_name"></b> <span id="legend_meaning"></span></div>
+      <div class="bar"><span id="ramp"></span><span id="legend_marker"></span></div>
+      <div class="ticks"><span id="legend_min"></span><span id="legend_mid"></span><span id="legend_max"></span></div>
+    </div>
+  </div>
+</div>
+
+<div id="panel">
+  <label>Race <select id="race">
+    <option value="fuji" selected>Mt.FUJI 100</option>
+    <option value="volcano">VOLCANO 60</option>
+  </select></label>
+  <label>Show <select id="metric">
+    <option value="speed" selected>Speed (km/h)</option>
+    <option value="hr">Heart rate (bpm)</option>
+    <option value="slope">Grade (%)</option>
+  </select></label>
+  <label>View <select id="view">
+    <option value="runner" selected>Runner</option>
+    <option value="overview">Overview</option>
+  </select></label>
+  <label><input id="shadow" type="checkbox"> Shadow</label>
+  <label>Trees <select id="trees">
+    <option value="0" selected>0</option>
+    <option value="1000">1,000</option>
+    <option value="10000">10,000</option>
+    <option value="50000">50,000</option>
+    <option value="200000">200,000</option>
+  </select> <span id="tree_info"></span></label>
+  <button id="play">Pause</button>
+  <label>Time <input id="time" type="range" min="0" max="1" step="1" value="0"></label>
+  <label>Speed <select id="speed">
+    <option value="10">10x</option>
+    <option value="60" selected>1 min/s</option>
+    <option value="300">5 min/s</option>
+    <option value="1200">20 min/s</option>
+  </select></label>
+  <div id="credit">
+    Race records: the author's own GPS logs (personal data removed). Checkpoints: race course files.
+    Kept as plain GPX in <code>examples/data/trail-run/</code> (remade with <code>make-trail-run.mjs</code> there).
+    Runner and checkpoint props: Kenney (CC0).
+  </div>
+</div>
+
+<script>
+const ACCESS_TOKEN = "<your access token here>";
+
+const RACES = {
+    fuji:    { name: "MT.FUJI 100 / 2024", url: "../data/trail-run/fuji100.gpx" },
+    volcano: { name: "VOLCANO 60 / 2026",  url: "../data/trail-run/volcano60.gpx" },
+};
+const GPXTPX = "http://www.garmin.com/xmlschemas/TrackPointExtension/v1";
+const DEG = Math.PI / 180;
+// 光の幕と案内線は記録を STEP (m) ごとに区切って地形に沿わせる
+const STEP = 15;
+// glTF の座標系 (+Y 上・+Z 前) をアンカーのローカル系 (+Z 上) へ回す。ModelAsset は軸を変換しない
+const GLTF_TO_ANCHOR = [ 0, Math.SQRT1_2, Math.SQRT1_2, 0 ];
+// 走者のモデルは身長 3.77 (モデルの単位) なので 1.7 m に縮める
+const RUNNER_SCALE = 1.7 / 3.77;
+// 地点の飾り。layout は地点から見た [ コースの右へ (m), 前へ (m), 向き (度) ]。scale はモデルを実寸にする倍率
+const PROPS = [
+    { file: "tent_detailedOpen.glb", scale: 3.5, layout: [ [ 9, 3, 200 ] ] },
+    { file: "campfire_stones.glb",   scale: 2.5, layout: [ [ 6, -3, 0 ] ] },
+    { file: "log_stack.glb",         scale: 2.5, layout: [ [ 12, -5, 30 ] ] },
+    { file: "tree_pineTallA.glb",    scale: 8,   layout: [ [ 17, 9, 0 ], [ -12, 11, 40 ], [ -15, -9, 80 ] ] },
+    { file: "tree_pineDefaultA.glb", scale: 7,   layout: [ [ 19, -11, 10 ], [ -10, -17, 0 ], [ 22, 2, 60 ] ] },
+];
+// 走った区間とこれからの区間の色 (線形)
+const PAST_COLOR = [ 1, 0.45, 0.1 ], AHEAD_COLOR = [ 0.15, 0.8, 1 ];
+// 俯瞰で使う地表の線は、この本数に分けて走った区間から色を変える
+const CHUNKS = 150;
+// コース沿いの林。木はコースから TREE_NEAR〜TREE_FAR (m) 離して置き、TREE_CULL の幾何誤差より遠いものは描かない
+// (遠くの木は画面で 1 画素に満たないので、空のパーツの LOD レベルを足して描画から外す)
+const TREE_NEAR = 8, TREE_FAR = 60, TREE_CULL = 0.5;
+
+// 幕の色 (sRGB) は min〜max を RAMP に、高さは CURTAIN_LOW〜CURTAIN_HIGH (m) に写す
+// 案内線のシアンと見分けられるよう、青紫から黄へ変わる色にする
+const RAMP = [ "#3a1fd1", "#9b20c9", "#ef3d7a", "#ff9a3c", "#fff35a" ];
+const CURTAIN_LOW = 2, CURTAIN_HIGH = 15;
+const METRICS = {
+    speed: { name: "SPEED", unit: "km/h", min: 0, max: 10, meaning: "taller = faster", value: s => s.pace > 0 && s.pace < 60 ? 60 / s.pace : 0 },
+    hr:    { name: "HEART RATE", unit: "bpm", min: 80, max: 160, meaning: "taller = higher", value: s => s.hr },
+    slope: { name: "GRADE", unit: "%", min: -30, max: 30, meaning: "taller = steeper, violet down / yellow up", value: s => s.slope, height: v => Math.abs( v ) / 30 },
+};
+
+const ui = Object.fromEntries( [ "race", "metric", "view", "play", "time", "speed", "panel", "hud_race", "hud_clock", "v_pace", "v_hr",
+    "v_grade", "v_elapsed", "v_dist", "v_ele", "v_next", "profile", "legend_name", "legend_meaning", "legend_min", "legend_mid", "legend_max",
+    "legend_marker", "ramp", "hud_fps", "shadow", "labels", "leaders", "trees", "tree_info" ]
+    .map( id => [ id, document.getElementById( id ) ] ) );
+
+let race = null;        // 読み込んだ大会 (loadRace を参照)
+let playing = true;
+let next_cp = null;
+let runner = null;      // 走者のモデルとアニメーション (loadAssets を参照)
+let assets_loading = null;
+let race_request = 0;   // 大会を続けて切り替えたとき、最後に選んだものだけを読み込み終える
+let props = [];
+
+
+// URL に ?backend=webgpu を付けると、同じフックの WGSL 版を使って描画する。
+const BACKEND = new URLSearchParams( location.search ).get( "backend" ) === "webgpu" ? mapray.Viewer.Backend.WEBGPU : mapray.Viewer.Backend.WEBGL2;
+
+const cloudApi = new mapray.cloud.CloudApiV2({
+    tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+    token: ACCESS_TOKEN,
+});
+
+
+class TrailViewer extends maprayui.StandardUIViewer {
+
+    constructor( container )
+    {
+        // Atmosphere が無いと太陽の向きで昼と夜が変わらない
+        super( container, {
+            dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() ),
+            backend: BACKEND,
+            atmosphere: new mapray.Atmosphere(),
+            moon_visualizer: new mapray.MoonVisualizer( "https://resource.mapray.com/assets/images/moon.jpg" ),
+            star_visualizer: new mapray.StarVisualizer( "https://resource.mapray.com/assets/data/star75.json", "https://resource.mapray.com/assets/images/starmap_512n2.jpg" ),
+        } );
+        this.elapsed = 0;
+        this.rebuild_timer = 0;
+        this.fps_frames = 0;
+        this.fps_time = 0;
+    }
+
+    onUpdateFrame( delta_time )
+    {
+        // 性能を比べられるよう、約 1 秒ごとの平均フレームレートを出す
+        this.fps_frames += 1;
+        this.fps_time += delta_time;
+        if ( this.fps_time >= 1 ) {
+            ui.hud_fps.textContent = `${( this.fps_frames / this.fps_time ).toFixed( 0 )} FPS`;
+            this.fps_frames = 0;
+            this.fps_time = 0;
+        }
+        if ( race !== null ) {
+            if ( playing ) {
+                this.elapsed = Math.min( race.duration, this.elapsed + delta_time * Number( ui.speed.value ) );
+                ui.time.value = String( this.elapsed );
+            }
+            // 地形は粗い段から順に届くので、幕と案内線の高さをときどき取り直す
+            this.rebuild_timer -= delta_time;
+            if ( this.rebuild_timer <= 0 ) {
+                buildMeshes();
+                this.rebuild_timer = 3;
+            }
+            update( this.elapsed, delta_time );
+        }
+        super.onUpdateFrame( delta_time );
+    }
+}
+
+const viewer = new TrailViewer( "mapray-container" );
+viewer.viewer.render_effects.setHDRMode( mapray.RenderEffects.HDRMode.ON );
+// 光る玉・幕・案内線に暈を付ける (既定の強さでは見えないほど弱い)
+viewer.viewer.render_effects.setBloomIntensity( 0.15 );
+// 地面すれすれのカメラを粗い地形の高さで押し上げないようにする
+viewer.setCameraAltitudeRange( -1000 );
+const scene = viewer.viewer.scene;
+// 月夜の地表がうっすら読める明るさにする (既定 0.05 は太陽照度に対する比)
+viewer.viewer.moon.setIlluminance( 0.1 );
+viewer.viewer.moon.setAngularDiameterDegree( 1.5 * mapray.Moon.DEFAULT_ANGULAR_DIAMETER_DEGREE );
+
+
+// 光の幕。texcoord = ( 記録の経過時間 (s), 幕の高さ (m)。地面の頂点は 0 )、頂点色 = 指標の色。
+// 俯瞰では height_scale 倍に伸ばす。走者より先は描かず、直近の数分を強く光らせる
+const curtain_hook = new mapray.MaterialHook( { vertex_glsl: `
+void materialVertex( inout VertexInputs v ) {
+    v.position.z += v.texcoord.y * ( height_scale - 1.0 );
+    // 経過時間 (最大 14 万秒) は精度の低い varying では足りないので、走者からの差 (秒) を絞って渡す
+    v.custom0 = vec4( clamp( now - v.texcoord.x, -10.0, 10000.0 ), v.texcoord.y > 0.0 ? 1.0 : 0.0, 0.0, 0.0 );
+}`, fragment_glsl: `
+void material( inout MaterialInputs m ) {
+    float age = m.custom0.x;
+    if ( age < 0.0 ) discard;
+    float h = m.custom0.y;
+    float streak = exp( -age / 240.0 );
+    float edge = smoothstep( 0.88, 1.0, h );
+    // カメラのすぐ前を横切る幕は薄くして、走者と先のコースを隠さない
+    float body = ( 1.0 - h ) * ( 1.0 - h ) * smoothstep( 8.0, 30.0, length( m.position ) );
+    edge *= smoothstep( 8.0, 30.0, length( m.position ) );
+    m.emissive = m.baseColor.rgb * ( 0.9 * body + 2.5 * edge + 2.0 * streak * body );
+    m.baseColor = vec4( 0.0, 0.0, 0.0, clamp( 0.25 + 0.45 * body + 0.7 * edge + 0.3 * streak * body, 0.0, 1.0 ) );
+}`, vertex_wgsl: `
+fn materialVertex( v : ptr<function, VertexInputs> ) {
+    (*v).position.z += (*v).texcoord.y * ( u_hook.height_scale - 1.0 );
+    (*v).custom0 = vec4<f32>( clamp( u_hook.now - (*v).texcoord.x, -10.0, 10000.0 ), select( 0.0, 1.0, (*v).texcoord.y > 0.0 ), 0.0, 0.0 );
+}`, fragment_wgsl: `
+fn material( m : ptr<function, MaterialInputs> ) {
+    let age = (*m).custom0.x;
+    if ( age < 0.0 ) { discard; }
+    let h = (*m).custom0.y;
+    let streak = exp( -age / 240.0 );
+    var edge = smoothstep( 0.88, 1.0, h );
+    let body = ( 1.0 - h ) * ( 1.0 - h ) * smoothstep( 8.0, 30.0, length( (*m).position ) );
+    edge *= smoothstep( 8.0, 30.0, length( (*m).position ) );
+    (*m).emissive = (*m).baseColor.rgb * ( 0.9 * body + 2.5 * edge + 2.0 * streak * body );
+    (*m).baseColor = vec4<f32>( 0.0, 0.0, 0.0, clamp( 0.25 + 0.45 * body + 0.7 * edge + 0.3 * streak * body, 0.0, 1.0 ) );
+}` } );
+curtain_hook.setFloat( "now", 0 );
+curtain_hook.setFloat( "height_scale", 1 );
+
+// 足もとの光の帯。texcoord = ( 先頭からの距離 (m), 0〜1 )、頂点色 = 指標の色。
+// 走った区間は橙で、走者の直後だけ指標の色で光って尾を引く。この先はシアンの光が前へ流れる案内線にする
+const guide_hook = new mapray.MaterialHook( { fragment_glsl: `
+void material( inout MaterialInputs m ) {
+    float ahead = m.texcoord.x - now_dist;
+    float h = m.texcoord.y;
+    vec3 cyan = ahead_color;
+    if ( ahead < 0.0 ) {
+        float streak = exp( ahead / 400.0 );
+        m.emissive = mix( past * 0.6, m.baseColor.rgb * 4.0, streak ) * ( 1.0 - 0.5 * h );
+        m.baseColor = vec4( 0.0, 0.0, 0.0, 0.55 + 0.4 * streak * ( 1.0 - h ) );
+        return;
+    }
+    float pulse = smoothstep( 0.7, 1.0, fract( ahead / 30.0 - clock ) );
+    float near = exp( -ahead / 600.0 );
+    m.emissive = cyan * ( 0.5 + near * ( 1.0 + 3.0 * pulse ) ) * ( 1.0 - 0.6 * h );
+    m.baseColor = vec4( 0.0, 0.0, 0.0, 0.25 + 0.6 * ( 1.0 - h ) );
+}`, fragment_wgsl: `
+fn material( m : ptr<function, MaterialInputs> ) {
+    let ahead = (*m).texcoord.x - u_hook.now_dist;
+    let h = (*m).texcoord.y;
+    let cyan = u_hook.ahead_color;
+    if ( ahead < 0.0 ) {
+        let streak = exp( ahead / 400.0 );
+        (*m).emissive = mix( u_hook.past * 0.6, (*m).baseColor.rgb * 4.0, streak ) * ( 1.0 - 0.5 * h );
+        (*m).baseColor = vec4<f32>( 0.0, 0.0, 0.0, 0.55 + 0.4 * streak * ( 1.0 - h ) );
+        return;
+    }
+    let pulse = smoothstep( 0.7, 1.0, fract( ahead / 30.0 - u_hook.clock ) );
+    let near = exp( -ahead / 600.0 );
+    (*m).emissive = cyan * ( 0.5 + near * ( 1.0 + 3.0 * pulse ) ) * ( 1.0 - 0.6 * h );
+    (*m).baseColor = vec4<f32>( 0.0, 0.0, 0.0, 0.25 + 0.6 * ( 1.0 - h ) );
+}` } );
+guide_hook.setFloat( "now_dist", 0 );
+guide_hook.setFloat( "clock", 0 );
+guide_hook.setVector3( "past", PAST_COLOR );
+guide_hook.setVector3( "ahead_color", AHEAD_COLOR );
+
+const glow = ( color, strength, opts = {} ) => new mapray.PbrMaterial( {
+    base_color: [ 0, 0, 0, 1 ], emissive: color, emissive_strength: strength, roughness: 1, ...opts } );
+const trail_material = new mapray.PbrMaterial( { base_color: [ 1, 1, 1, 1 ], roughness: 1, alpha_mode: mapray.PbrMaterial.AlphaMode.BLEND, double_sided: true } );
+const pole_material = glow( [ 0.2, 0.8, 1 ], 1.5 );
+const next_material = glow( [ 1, 0.7, 0.2 ], 4 );
+
+
+function distance( a, b )
+{
+    const x = ( b.lon - a.lon ) * DEG * Math.cos( ( a.lat + b.lat ) / 2 * DEG ), y = ( b.lat - a.lat ) * DEG;
+    return Math.hypot( x, y ) * mapray.GeoMath.EARTH_RADIUS;
+}
+
+const srgbToLinear = c => c <= 0.04045 ? c / 12.92 : Math.pow( ( c + 0.055 ) / 1.055, 2.4 );
+function rampColor( t )
+{
+    const x = Math.min( 1, Math.max( 0, t ) ) * ( RAMP.length - 1 ), k = Math.min( RAMP.length - 2, Math.floor( x ) ), f = x - k;
+    return [ 1, 3, 5 ].map( j => srgbToLinear( ( parseInt( RAMP[k].slice( j, j + 2 ), 16 ) * ( 1 - f ) + parseInt( RAMP[k + 1].slice( j, j + 2 ), 16 ) * f ) / 255 ) );
+}
+
+
+/** GPX を読み、STEP ごとの点 (経過時間・距離・ペース・心拍・勾配) と、通った順の地点を返す */
+async function loadGpx( url )
+{
+    const doc = new DOMParser().parseFromString( await ( await fetch( url ) ).text(), "application/xml" );
+    const points = [];
+    for ( const seg of doc.getElementsByTagName( "trkseg" ) ) {
+        [ ...seg.getElementsByTagName( "trkpt" ) ].forEach( ( pt, i ) => points.push( {
+            lat: Number( pt.getAttribute( "lat" ) ), lon: Number( pt.getAttribute( "lon" ) ),
+            ele: Number( pt.getElementsByTagName( "ele" )[0].textContent ),
+            t: Date.parse( pt.getElementsByTagName( "time" )[0].textContent ) / 1000,
+            hr: Number( pt.getElementsByTagNameNS( GPXTPX, "hr" )[0]?.textContent ?? NaN ),
+            gap: i === 0 && points.length > 0,
+        } ) );
+    }
+    points.forEach( ( p, i ) => { p.dist = i === 0 ? 0 : points[i - 1].dist + distance( points[i - 1], p ); } );
+    // 点は 60 m ほどの間隔なので、前後 3 点 (約 ±180 m) で均してからペースと勾配を出す
+    points.forEach( ( p, i ) => {
+        const a = points[Math.max( 0, i - 3 )], b = points[Math.min( points.length - 1, i + 3 )], run = b.dist - a.dist;
+        p.pace = run > 1 ? ( b.t - a.t ) / 60 / ( run / 1000 ) : Infinity;
+        p.slope = run > 30 ? ( b.ele - a.ele ) / run * 100 : 0;
+    } );
+    const start = points[0].t, samples = [];
+    points.forEach( ( b, i ) => {
+        const a = points[i - 1];
+        const n = a === undefined || b.gap ? 1 : Math.max( 1, Math.ceil( ( b.dist - a.dist ) / STEP ) );
+        for ( let k = n - 1; k >= 0; --k ) {
+            const f = a === undefined || b.gap ? 1 : 1 - k / n, mix = key => a ? a[key] + ( b[key] - a[key] ) * f : b[key];
+            samples.push( { lat: mix( "lat" ), lon: mix( "lon" ), ele: mix( "ele" ), dist: mix( "dist" ), t: mix( "t" ) - start,
+                            pace: b.pace, hr: b.hr, slope: b.slope, gap: b.gap && k === n - 1, h: 0 } );
+        }
+    } );
+    const waypoints = [ ...doc.getElementsByTagName( "wpt" ) ].map( w => {
+        const pos = { lat: Number( w.getAttribute( "lat" ) ), lon: Number( w.getAttribute( "lon" ) ) };
+        const nearest = points.reduce( ( best, p ) => distance( pos, p ) < distance( pos, best ) ? p : best );
+        return { ...pos, name: w.getElementsByTagName( "name" )[0].textContent, dist: nearest.dist };
+    } ).sort( ( a, b ) => a.dist - b.dist );
+    return { samples, waypoints, start, duration: points.at( -1 ).t - start, has_hr: points.some( p => !isNaN( p.hr ) ) };
+}
+
+
+/** 経度・緯度・高さを、大会の中心に置いたアンカーの座標 (東・北・上、m) へ */
+function toLocal( lon, lat, height )
+{
+    const g = new mapray.GeoPoint( lon, lat, height ).getAsGocs( mapray.GeoMath.createVector3() ), m = race.frame;
+    const d = [ g[0] - m[12], g[1] - m[13], g[2] - m[14] ];
+    return [ 0, 4, 8 ].map( k => d[0] * m[k] + d[1] * m[k + 1] + d[2] * m[k + 2] );
+}
+
+function toGeo( local )
+{
+    const m = race.frame, g = mapray.GeoMath.createVector3();
+    for ( let i = 0; i < 3; ++i ) g[i] = m[12 + i] + local[0] * m[i] + local[1] * m[4 + i] + local[2] * m[8 + i];
+    const p = new mapray.GeoPoint().setFromGocs( g );
+    return { longitude: p.longitude, latitude: p.latitude, height: p.altitude };
+}
+
+
+/** 地形の今の高さで、光の幕と案内線のメッシュを作り直す。幕の色と高さは選んだ指標 */
+function buildMeshes()
+{
+    const metric = METRICS[ui.metric.value];
+    const curtain = [], guide = [], ci = [];
+    const runner_dist = sampleAtTime( viewer.elapsed ).dist, point = new mapray.GeoPoint();
+    race.samples.forEach( ( s, i ) => {
+        // 走者の近くだけ、細かい地形を読み込ませる
+        s.h = viewer.viewer.getElevation( point.setFromArray( [ s.lon, s.lat, 0 ] ), Math.abs( s.dist - runner_dist ) < 2000 );
+        const v = metric.value( s ), t = ( v - metric.min ) / ( metric.max - metric.min );
+        const height = isNaN( v ) ? 0 : CURTAIN_LOW + ( CURTAIN_HIGH - CURTAIN_LOW ) * Math.min( 1, metric.height ? metric.height( v ) : Math.max( 0, t ) );
+        const color = isNaN( v ) ? [ 0, 0, 0 ] : rampColor( t );
+        const ground = toLocal( s.lon, s.lat, s.h + 0.3 );
+        for ( const k of [ 0, 1 ] ) {
+            curtain.push( ground[0], ground[1], ground[2] + k * height, 0, 0, 1, s.t, k * height, ...color );
+            guide.push( ground[0], ground[1], ground[2] + k * 1.0, 0, 0, 1, s.dist, k, ...color );
+        }
+        if ( i > 0 && !s.gap ) {
+            const a = 2 * i - 2;
+            ci.push( a, a + 2, a + 1, a + 1, a + 2, a + 3 );
+        }
+    } );
+    const vtype = [ { name: "a_position", size: 3 }, { name: "a_normal", size: 3 }, { name: "a_texcoord", size: 2 }, { name: "a_color", size: 3 } ];
+    for ( const [ node, vertices ] of [ [ race.curtain, curtain ], [ race.guide, guide ] ] ) {
+        const old = node.mesh;
+        node.setMesh( scene.createMesh( { vtype, vertices, indices: ci } ) );
+        old.dispose();
+    }
+    race.waypoints.forEach( ( w, k ) => {
+        const s = sampleAtDist( w.dist );
+        race.poles[k].setLocalPosition( toLocal( w.lon, w.lat, s.h + 6 ) );
+    } );
+    placeProps();
+    race.waypoints.forEach( ( w, k ) => {
+        new mapray.GeoPoint( w.lon, w.lat, sampleAtDist( w.dist ).h + 12 ).getAsGocs( race.label_gocs[k] );
+    } );
+    ui.legend_name.textContent = `${metric.name} (${metric.unit})`;
+    ui.legend_meaning.textContent = `height + color, ${metric.meaning}`;
+    ui.legend_min.textContent = metric.min;
+    ui.legend_mid.textContent = ( metric.min + metric.max ) / 2;
+    ui.legend_max.textContent = metric.max + " " + metric.unit;
+    ui.ramp.style.background = `linear-gradient( to right, ${RAMP.join( ", " )} )`;
+}
+
+
+/** 地点ごとに、コースの右側へテント・焚き火・薪・針葉樹を置く。焚き火には火の明かりも置く */
+function placeProps()
+{
+    const point = new mapray.GeoPoint();
+    const ground = local => {
+        const geo = toGeo( local );
+        return toLocal( geo.longitude, geo.latitude, viewer.viewer.getElevation( point.setFromArray( [ geo.longitude, geo.latitude, 0 ] ) ) );
+    };
+    const frames = race.waypoints.map( w => {
+        const a = sampleAtDist( w.dist - 20 ), b = sampleAtDist( w.dist + 20 ), s = sampleAtDist( w.dist );
+        const pa = toLocal( a.lon, a.lat, 0 ), pb = toLocal( b.lon, b.lat, 0 ), len = Math.hypot( pb[0] - pa[0], pb[1] - pa[1] ) || 1;
+        return { origin: toLocal( s.lon, s.lat, 0 ), fx: ( pb[0] - pa[0] ) / len, fy: ( pb[1] - pa[1] ) / len };
+    } );
+    race.props.forEach( ( node, k ) => {
+        const { scale, layout } = PROPS[k];
+        const transforms = new Float32Array( frames.length * layout.length * 16 );
+        frames.forEach( ( { origin, fx, fy }, j ) => layout.forEach( ( [ right, forward, deg ], i ) => {
+            const pos = ground( [ origin[0] + fy * right + fx * forward, origin[1] - fx * right + fy * forward, 0 ] );
+            const yaw = Math.atan2( -fx, fy ) + deg * DEG, c = Math.cos( yaw ) * scale, sn = Math.sin( yaw ) * scale;
+            // 列は glTF の X・Y・Z 軸の行き先。X は -X、Y (上) は +Z、Z は +Y へ回してから yaw だけ Z 軸まわりに回す
+            transforms.set( [ -c, -sn, 0, 0,  0, 0, scale, 0,  -sn, c, 0, 0,  pos[0], pos[1], pos[2], 1 ], ( j * layout.length + i ) * 16 );
+            if ( PROPS[k].file.startsWith( "campfire" ) ) race.fires[j].setLocalPosition( [ pos[0], pos[1], pos[2] + 1 ] );
+        } ) );
+        node.setInstanceTransforms( 0, transforms );
+        node.setCount( frames.length * layout.length );
+    } );
+}
+
+
+/**
+ * コースの両側に木を count 本ばらまく (毎回同じ配置)。高さは作った時点で読み込まれている地形から取る。
+ * 2 種類の針葉樹を半分ずつ、種類ごとに 1 つの InstancedMeshNode で描く
+ */
+function buildTrees()
+{
+    for ( const node of race.trees ) race.anchor.removeChild( node );
+    race.trees = [];
+    const count = Number( ui.trees.value );
+    ui.tree_info.textContent = "";
+    if ( count === 0 ) return;
+    const started = performance.now();
+    let seed = 20240426;
+    const random = () => ( seed = ( Math.imul( seed, 1664525 ) + 1013904223 ) >>> 0 ) / 4294967296;
+    const samples = race.samples, point = new mapray.GeoPoint();
+    const locals = samples.map( s => toLocal( s.lon, s.lat, s.h ) );
+    const M_PER_DEG = mapray.GeoMath.EARTH_RADIUS * DEG;
+    const kinds = [ 3, 4 ].map( k => ( { k, transforms: new Float32Array( Math.ceil( count / 2 ) * 16 ), n: 0 } ) );
+    for ( let t = 0; t < count; ++t ) {
+        const i = Math.floor( random() * ( samples.length - 1 ) ), a = samples[i], b = samples[i + 1];
+        const cos_lat = Math.cos( a.lat * DEG );
+        const east = ( b.lon - a.lon ) * cos_lat * M_PER_DEG, north = ( b.lat - a.lat ) * M_PER_DEG, len = Math.hypot( east, north ) || 1;
+        const offset = ( TREE_NEAR + ( TREE_FAR - TREE_NEAR ) * random() ) * ( random() < 0.5 ? -1 : 1 );
+        const dx = north / len * offset, dy = -east / len * offset;
+        const h = viewer.viewer.getElevation( point.setFromArray( [ a.lon + dx / ( cos_lat * M_PER_DEG ), a.lat + dy / M_PER_DEG, 0 ] ) );
+        const kind = kinds[t % 2], scale = PROPS[kind.k].scale * ( 0.7 + 0.6 * random() ), yaw = random() * 2 * Math.PI;
+        const c = Math.cos( yaw ) * scale, sn = Math.sin( yaw ) * scale, p = locals[i];
+        kind.transforms.set( [ -c, -sn, 0, 0,  0, 0, scale, 0,  -sn, c, 0, 0,  p[0] + dx, p[1] + dy, p[2] + h - a.h, 1 ], kind.n++ * 16 );
+    }
+    for ( const { k, transforms, n } of kinds ) {
+        const node = props[k].createInstancedNode( n, { levels: [ { geometric_error: TREE_CULL, parts: [] } ] } );
+        node.setInstanceTransforms( 0, transforms );
+        node.setCount( n );
+        race.anchor.addChild( node );
+        race.trees.push( node );
+    }
+    ui.tree_info.textContent = `built in ${( performance.now() - started ).toFixed( 0 )} ms`;
+}
+
+
+function sampleAtDist( dist )
+{
+    const samples = race.samples;
+    let lo = 0, hi = samples.length - 1;
+    while ( hi - lo > 1 ) { const mid = ( lo + hi ) >> 1; if ( samples[mid].dist <= dist ) lo = mid; else hi = mid; }
+    return samples[lo];
+}
+
+
+/** 経過時間 elapsed (s) の位置。記録の切れ目 (時計を止めていた間) は、止めた所に留める */
+function sampleAtTime( elapsed )
+{
+    const samples = race.samples;
+    let lo = 0, hi = samples.length - 1;
+    while ( hi - lo > 1 ) { const mid = ( lo + hi ) >> 1; if ( samples[mid].t <= elapsed ) lo = mid; else hi = mid; }
+    const a = samples[lo], b = samples[hi];
+    const f = b.gap || b.t === a.t ? 0 : Math.min( 1, Math.max( 0, ( elapsed - a.t ) / ( b.t - a.t ) ) );
+    const mix = key => a[key] + ( b[key] - a[key] ) * f;
+    return { ...a, lat: mix( "lat" ), lon: mix( "lon" ), ele: mix( "ele" ), dist: mix( "dist" ), h: mix( "h" ) };
+}
+
+
+/** UTC の時刻 t (s) の太陽の向き (GOCS)。米海軍天文台の略算式で、誤差は 1 分角ほど */
+function sunDirection( t )
+{
+    const d = t / 86400 - 10957.5;      // J2000.0 からの日数
+    const g = ( 357.529 + 0.98560028 * d ) * DEG;
+    const l = ( 280.459 + 0.98564736 * d ) * DEG + ( 1.915 * Math.sin( g ) + 0.020 * Math.sin( 2 * g ) ) * DEG;
+    const e = ( 23.439 - 0.00000036 * d ) * DEG;
+    const ra = Math.atan2( Math.cos( e ) * Math.sin( l ), Math.cos( l ) ), dec = Math.asin( Math.sin( e ) * Math.sin( l ) );
+    const hour = ra - ( 280.46061837 + 360.98564736629 * d ) * DEG;     // 赤経からグリニッジ恒星時を引いた経度
+    return mapray.GeoMath.createVector3( [ Math.cos( dec ) * Math.cos( hour ), Math.cos( dec ) * Math.sin( hour ), Math.sin( dec ) ] );
+}
+
+
+/** -Z をベクトル d (単位) へ向ける四元数 [x, y, z, w] */
+function quatFromMinusZ( d )
+{
+    const w = 1 - d[2], len = Math.hypot( d[1], -d[0], w );
+    return len < 1e-6 ? [ 1, 0, 0, 0 ] : [ d[1] / len, -d[0] / len, 0, w / len ];
+}
+
+
+/** 走者を位置へ置いて進む向きへ回し、動いていれば "run" を速さに合わせた歩調で、止まっていれば "idle" を再生する */
+function animateRunner( here, step, s, delta_time )
+{
+    // モデルの正面 (glTF の +Z) はアンカーでは +Y なので、+Y を進む向きへ回す
+    const yaw = Math.atan2( -( step[0] - here[0] ), step[1] - here[1] );
+    runner.root.setLocalPosition( here );
+    runner.root.setLocalQuaternion( [ 0, 0, Math.sin( yaw / 2 ), Math.cos( yaw / 2 ) ] );
+    const speed = s.pace > 0 && s.pace < 40 ? 1000 / ( s.pace * 60 ) : 0;      // m/s
+    const clip = speed > 0 ? "run" : "idle";
+    if ( clip !== runner.clip ) {
+        // 前のクリップの束縛は Updater に残るので、Updater ごと取り替える
+        runner.clip = clip;
+        runner.updater = new mapray.animation.Updater();
+        runner.asset.bindAnimation( runner.instance, clip, runner.updater );
+        runner.time = 0;
+    }
+    // "run" は秒速 3 m ほどの歩調なので、記録の速さに比例させる (遅い登りでも足が止まって見えないよう下限を置く)
+    const rate = clip === "run" ? Math.min( 1.6, Math.max( 0.5, speed / 3 ) ) : 1;
+    const duration = runner.asset.getAnimationDuration( clip );
+    runner.time = ( runner.time + delta_time * rate ) % duration;
+    runner.updater.update( mapray.animation.Time.fromNumber( runner.time ) );
+}
+
+
+/** 走者のモデルと地点の飾りを読む。大会を切り替えても読み直さない */
+async function loadAssets()
+{
+    const load = async file => { const asset = new mapray.ModelAsset( scene, "../data/trail-run/" + file ); await asset.load(); return asset; };
+    const [ runner_asset, ...prop_assets ] = await Promise.all( [ "runner.glb", ...PROPS.map( p => "props/" + p.file ) ].map( load ) );
+    const root = new mapray.Node(), holder = new mapray.Node(), instance = runner_asset.createInstance();
+    holder.setLocalQuaternion( GLTF_TO_ANCHOR );
+    holder.setLocalScale( [ RUNNER_SCALE, RUNNER_SCALE, RUNNER_SCALE ] );
+    holder.addChild( instance );
+    root.addChild( holder );
+    runner = { asset: runner_asset, instance, root, clip: null, updater: null, time: 0 };
+    props = prop_assets;
+}
+
+
+const clock = new Intl.DateTimeFormat( "en-GB", { timeZone: "Asia/Tokyo", weekday: "short", hour: "2-digit", minute: "2-digit" } );
+const smooth = ( from, to, k ) => from === null ? to.slice() : from.map( ( v, i ) => v + ( to[i] - v ) * k );
+let camera_pos = null, camera_look = null;
+
+
+function update( elapsed, delta_time )
+{
+    const s = sampleAtTime( elapsed );
+    const ahead = sampleAtDist( s.dist + 150 ), mid = sampleAtDist( s.dist + 18 ), near = sampleAtDist( s.dist + 15 );
+    const here = toLocal( s.lon, s.lat, s.h ), front = toLocal( ahead.lon, ahead.lat, ahead.h ), step = toLocal( near.lon, near.lat, near.h );
+    const look = toLocal( mid.lon, mid.lat, mid.h );
+    curtain_hook.setFloat( "now", elapsed );
+    guide_hook.setFloat( "now_dist", s.dist );
+    guide_hook.setFloat( "clock", performance.now() / 1000 );
+    const sun = sunDirection( race.start + elapsed );
+    viewer.viewer.sun.setSunDirection( sun );
+    // 夜 (太陽が地平線の 6° より下) だけ自動露出にして、月明かりの地形を読めるようにする。昼に使うと白っぽく褪せる
+    const sin_sun = sun[0] * race.frame[8] + sun[1] * race.frame[9] + sun[2] * race.frame[10];
+    viewer.viewer.render_effects.setAutoExposureEnabled( sin_sun < Math.sin( -6 * DEG ) );
+
+    const overview = ui.view.value === "overview";
+    const camera = viewer.getCameraPosition();
+    const camera_distance = Math.hypot( distance( { lon: camera.longitude, lat: camera.latitude }, s ), camera.height - s.h );
+    // 足もとの輪と光の柱。俯瞰では遠くからも見えるよう大きくする
+    const scale = overview ? Math.max( 1, camera_distance / 150 ) : 1;
+    for ( const node of [ race.ring, race.beacon ] ) {
+        node.setLocalPosition( [ here[0], here[1], here[2] + 0.3 ] );
+        node.setLocalScale( [ scale, scale, scale ] );
+    }
+    race.beacon.setVisible( overview );
+    // 走者の明かり。俯瞰では光源を高く広くして、地面を照らす光の輪が遠くからも見えるようにする。
+    // 局所光源はカメラから punctual_distance の 0.85 倍より先で消えるので、俯瞰ではカメラまでの距離より広げる
+    const reach = overview ? Math.min( 3000, Math.max( 15, camera_distance * 0.03 ) ) : 15;
+    race.aura.setLocalPosition( [ here[0], here[1], here[2] + ( overview ? reach * 0.5 : 1 ) ] );
+    race.aura.setRange( reach );
+    race.aura.setLuminousIntensity( overview ? 40 * reach * reach : 40 );
+    scene.setPunctualDistance( overview ? Math.max( 200, camera_distance * 1.3 ) : 200 );
+    // 俯瞰では幕を伸ばし、遠くからでも高さの違いが読めるようにする
+    curtain_hook.setFloat( "height_scale", overview ? Math.max( 1, camera_distance / 80 ) : 1 );
+    if ( overview ) {
+        for ( const chunk of race.chunks ) {
+            const past = chunk.end <= s.dist;
+            if ( past !== chunk.past ) { chunk.past = past; chunk.line.setColor( past ? PAST_COLOR : AHEAD_COLOR ); }
+        }
+    }
+    if ( runner !== null ) animateRunner( here, step, s, delta_time );
+    // ヘッドランプは頭の高さから 15 m 先の足もとへ向ける
+    const head = [ here[0], here[1], here[2] + 1.8 ];
+    const dir = mapray.GeoMath.normalize3( step.map( ( v, i ) => v - head[i] ), mapray.GeoMath.createVector3() );
+    race.headlamp.setLocalPosition( head );
+    race.headlamp.setLocalQuaternion( quatFromMinusZ( dir ) );
+
+    if ( !overview ) {
+        // 150 m 先へ向かう向きで、走者の 14 m 後ろ・右へ 7 m・5 m 上から 18 m 先を見る (真後ろからだと後ろの幕と帯が線にしか見えない)。揺れないよう少しずつ追う
+        const len = Math.hypot( front[0] - here[0], front[1] - here[1] ) || 1, fx = ( front[0] - here[0] ) / len, fy = ( front[1] - here[1] ) / len;
+        const eye = [ here[0] - fx * 14 + fy * 7, here[1] - fy * 14 - fx * 7, 0 ];
+        const eye_geo = toGeo( eye );
+        eye[2] = Math.max( here[2], toLocal( eye_geo.longitude, eye_geo.latitude, viewer.viewer.getElevation( new mapray.GeoPoint( eye_geo.longitude, eye_geo.latitude, 0 ) ) )[2] ) + 5;
+        const k = 1 - Math.exp( -delta_time / 0.5 );
+        camera_pos = smooth( camera_pos, eye, k );
+        camera_look = smooth( camera_look, [ look[0], look[1], look[2] + 1.5 ], k );
+        viewer.setCameraPosition( toGeo( camera_pos ) );
+        viewer.setLookAtPosition( toGeo( camera_look ) );
+    }
+
+    const next = race.waypoints.findIndex( w => w.dist > s.dist + 30 );
+    if ( next !== next_cp ) showNext( next );
+    const pace = Math.round( s.pace * 60 );
+    ui.hud_clock.textContent = clock.format( ( race.start + elapsed ) * 1000 ).toUpperCase() + " JST";
+    ui.v_pace.textContent = pace < 3600 ? `${Math.floor( pace / 60 )}:${String( pace % 60 ).padStart( 2, "0" )}` : "STOP";
+    ui.v_hr.textContent = isNaN( s.hr ) ? "--" : s.hr;
+    ui.v_grade.textContent = ( s.slope > 0 ? "+" : "" ) + s.slope.toFixed( 0 );
+    ui.v_elapsed.textContent = `${Math.floor( elapsed / 3600 )}:${String( Math.floor( elapsed / 60 ) % 60 ).padStart( 2, "0" )}`;
+    ui.v_dist.textContent = ( s.dist / 1000 ).toFixed( 1 );
+    ui.v_ele.textContent = Math.round( s.ele );
+    ui.v_next.textContent = next < 0 ? "FINISHED" : `NEXT ▸ ${race.waypoints[next].name}  ${( ( race.waypoints[next].dist - s.dist ) / 1000 ).toFixed( 1 )} km`;
+    drawProfile( s.dist );
+    updateLabels();
+    const metric = METRICS[ui.metric.value], value = metric.value( s );
+    ui.legend_marker.style.display = isNaN( value ) ? "none" : "block";
+    ui.legend_marker.style.left = Math.min( 100, Math.max( 0, ( value - metric.min ) / ( metric.max - metric.min ) * 100 ) ) + "%";
+}
+
+
+/** 次の地点の柱とラベルだけを目立たせる */
+function showNext( index )
+{
+    next_cp = index;
+    race.poles.forEach( ( pole, k ) => pole.setMaterial( k === index ? next_material : pole_material ) );
+    race.labels.forEach( ( label, k ) => { label.className = k === index ? "next" : ""; label.size = null; } );
+}
+
+
+/**
+ * 全地点の名前を、柱の上端を画面へ写した位置に出す。次の地点から順に置き、先に置いたラベルと重なるときは
+ * 上へずらして、元の位置まで引き出し線を引く
+ */
+const to_view = mapray.GeoMath.createMatrix(), to_canvas = mapray.GeoMath.createMatrix(), view_pos = mapray.GeoMath.createVector3();
+function updateLabels()
+{
+    const camera = viewer.viewer.camera, canvas = viewer.viewer.canvas_element;
+    mapray.GeoMath.inverse_A( camera.view_to_gocs, to_view );
+    camera.getViewToCanvas( to_canvas );
+    const k = canvas.clientWidth / canvas.width, m = to_canvas;
+    const order = race.labels.map( ( label, i ) => i ).sort( ( a, b ) => ( b === next_cp ) - ( a === next_cp ) );
+    const placed = [];
+    let lines = "";
+    for ( const i of order ) {
+        const label = race.labels[i];
+        mapray.GeoMath.transformPosition_A( to_view, race.label_gocs[i], view_pos );
+        const w = -view_pos[2];
+        const x = ( m[0] * view_pos[0] + m[8] * view_pos[2] ) / w * k, y = ( m[5] * view_pos[1] + m[9] * view_pos[2] ) / w * k;
+        if ( w < 1 || x < 0 || y < 0 || x > canvas.clientWidth || y > canvas.clientHeight ) {
+            label.style.display = "none";
+            continue;
+        }
+        label.style.display = "block";
+        label.size ??= [ label.offsetWidth, label.offsetHeight ];
+        const [ lw, lh ] = label.size;
+        const box = { left: x - lw / 2, top: y - lh - 6, width: lw, height: lh };
+        const hits = () => placed.some( p => box.left < p.left + p.width && p.left < box.left + box.width && box.top < p.top + p.height && p.top < box.top + box.height );
+        for ( let tries = 0; tries < 12 && hits(); ++tries ) box.top -= lh + 2;
+        placed.push( box );
+        label.style.left = box.left + "px";
+        label.style.top = box.top + "px";
+        lines += `<line x1="${x}" y1="${y}" x2="${x}" y2="${box.top + lh}" stroke="${i === next_cp ? "#FFD27A" : "rgba( 110, 230, 255, 0.7 )"}" />`;
+    }
+    ui.leaders.innerHTML = lines;
+}
+
+
+function drawProfile( dist )
+{
+    const ctx = ui.profile.getContext( "2d" ), w = ui.profile.width, h = ui.profile.height;
+    const total = race.samples.at( -1 ).dist, x = d => d / total * w;
+    ctx.clearRect( 0, 0, w, h );
+    ctx.drawImage( race.profile, 0, 0 );
+    ctx.fillStyle = "#FFD27A";
+    for ( const wp of race.waypoints ) ctx.fillRect( x( wp.dist ), h - 4, 1, 4 );
+    ctx.fillStyle = "#FFFFFF";
+    ctx.fillRect( x( dist ) - 1, 0, 2, h );
+}
+
+
+/** 標高断面は大会ごとに 1 回だけ描いておく */
+function makeProfile( samples )
+{
+    const canvas = document.createElement( "canvas" );
+    canvas.width = ui.profile.width;  canvas.height = ui.profile.height;
+    const ctx = canvas.getContext( "2d" ), w = canvas.width, h = canvas.height, total = samples.at( -1 ).dist;
+    const eles = samples.map( s => s.ele ), low = Math.min( ...eles ), high = Math.max( ...eles );
+    ctx.beginPath();
+    ctx.moveTo( 0, h );
+    for ( let i = 0; i < samples.length; i += 10 ) ctx.lineTo( samples[i].dist / total * w, h - 6 - ( samples[i].ele - low ) / ( high - low ) * ( h - 16 ) );
+    ctx.lineTo( w, h );
+    ctx.fillStyle = "rgba( 110, 230, 255, 0.18 )";
+    ctx.strokeStyle = "rgba( 110, 230, 255, 0.9 )";
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = "#9FC8D4";
+    ctx.font = "9px monospace";
+    ctx.fillText( `${Math.round( low )}-${Math.round( high )} m`, 2, 9 );
+    return canvas;
+}
+
+
+async function loadRace()
+{
+    const request = ++race_request;
+    const info = RACES[ui.race.value];
+    if ( race !== null ) scene.removeNode( race.anchor );
+    race = null;
+    scene.clearEntities();
+    if ( runner === null ) await ( assets_loading ??= loadAssets() );
+    if ( request !== race_request ) return;
+    next_cp = null;  camera_pos = null;  camera_look = null;
+    ui.labels.innerHTML = "";
+    ui.hud_race.textContent = "LOADING";
+    const loaded = await loadGpx( info.url );
+    if ( request !== race_request ) return;
+    ui.metric.querySelector( 'option[value="hr"]' ).disabled = !loaded.has_hr;
+    if ( !loaded.has_hr && ui.metric.value === "hr" ) ui.metric.value = "speed";
+
+    const lats = loaded.samples.map( s => s.lat ), lons = loaded.samples.map( s => s.lon );
+    const center = new mapray.GeoPoint( ( Math.min( ...lons ) + Math.max( ...lons ) ) / 2, ( Math.min( ...lats ) + Math.max( ...lats ) ) / 2, 0 );
+    const anchor = new mapray.GeospatialAnchor();
+    anchor.setPosition( center );
+    scene.addNode( anchor );
+
+    const curtain = new mapray.MeshNode( scene.createBoxMesh(), trail_material );
+    curtain.setMaterialHook( curtain_hook );
+    const guide = new mapray.MeshNode( scene.createBoxMesh(), trail_material );
+    guide.setMaterialHook( guide_hook );
+    const ring = new mapray.MeshNode( scene.createTorusMesh( { radius: 1.6, tube: 0.06 } ), glow( [ 1, 0.3, 0.02 ], 3 ) );
+    const beacon = new mapray.MeshNode( scene.createCylinderMesh( { radius_top: 0.08, radius_bottom: 0.08, height: 80 } ), glow( [ 1, 0.6, 0.25 ], 2 ) );
+    // 円柱は Y 軸が上なので、アンカーの上 (Z) へ向けて立てる。光の柱は根元を走者に合わせる
+    const beacon_holder = new mapray.Node();
+    beacon.setLocalQuaternion( [ Math.SQRT1_2, 0, 0, Math.SQRT1_2 ] );
+    beacon.setLocalPosition( [ 0, 0, 40 ] );
+    beacon_holder.addChild( beacon );
+    const poles = loaded.waypoints.map( () => new mapray.MeshNode( scene.createCylinderMesh( { radius_top: 0.3, radius_bottom: 0.3, height: 12 } ), pole_material ) );
+    poles.forEach( pole => pole.setLocalQuaternion( [ Math.SQRT1_2, 0, 0, Math.SQRT1_2 ] ) );
+    const headlamp = new mapray.SpotLight();
+    headlamp.setColor( [ 1, 0.92, 0.8 ] );
+    headlamp.setLuminousIntensity( 1500 );
+    headlamp.setRange( 80 );
+    headlamp.setOuterConeAngle( 35 );
+    const aura = new mapray.PointLight();
+    aura.setColor( [ 1, 0.6, 0.3 ] );
+    const props_nodes = props.map( asset => asset.createInstancedNode( loaded.waypoints.length * 3 ) );
+    const fires = loaded.waypoints.map( () => {
+        const fire = new mapray.PointLight();
+        fire.setColor( [ 1, 0.5, 0.15 ] );
+        fire.setLuminousIntensity( 3000 );
+        fire.setRange( 25 );
+        return fire;
+    } );
+    if ( runner.root.parent !== null ) runner.root.parent.removeChild( runner.root );
+    for ( const node of [ curtain, guide, ring, beacon_holder, runner.root, ...poles, ...props_nodes, ...fires, headlamp, aura ] ) anchor.addChild( node );
+    for ( const node of [ curtain, guide, ring, beacon ] ) node.setCastShadows( false );
+
+    // 俯瞰でも分かるよう、コース全体を地表に細い線でも引く。走った区間は色を変える
+    const per_chunk = Math.ceil( loaded.samples.length / CHUNKS );
+    const chunks = [];
+    for ( let i = 0; i < loaded.samples.length - 1; i += per_chunk ) {
+        const part = loaded.samples.slice( i, i + per_chunk + 1 ).filter( ( s, k, all ) => k % 4 === 0 || k === all.length - 1 );
+        const line = new mapray.MarkerLineEntity( scene );
+        line.setAltitudeMode( mapray.AltitudeMode.CLAMP );
+        line.addPoints( part.flatMap( s => [ s.lon, s.lat, 0 ] ) );
+        line.setLineWidth( 2.5 );
+        line.setColor( AHEAD_COLOR );
+        line.setVisibility( ui.view.value === "overview" );
+        scene.addEntity( line );
+        chunks.push( { line, end: part.at( -1 ).dist, past: false } );
+    }
+
+    const frame = center.getMlocsToGocsMatrix( mapray.GeoMath.createMatrix() );
+    // 月は南南西の空 40° に置いたままにする
+    const el = 40 * DEG, az = 200 * DEG;
+    viewer.viewer.moon.setMoonDirection( mapray.GeoMath.createVector3( [ 0, 1, 2 ].map( i =>
+        Math.cos( el ) * Math.sin( az ) * frame[i] + Math.cos( el ) * Math.cos( az ) * frame[4 + i] + Math.sin( el ) * frame[8 + i] ) ) );
+
+    const labels = loaded.waypoints.map( w => {
+        const label = document.createElement( "div" );
+        label.textContent = w.name;
+        ui.labels.appendChild( label );
+        return label;
+    } );
+    race = { ...loaded, name: info.name, anchor, chunks, labels, label_gocs: loaded.waypoints.map( () => mapray.GeoMath.createVector3() ), curtain, guide, ring, beacon: beacon_holder, aura, poles, headlamp,
+             props: props_nodes, fires, frame, trees: [], profile: makeProfile( loaded.samples ) };
+    ui.time.max = String( race.duration );
+    viewer.elapsed = Math.min( viewer.elapsed, race.duration );
+    viewer.rebuild_timer = 0;
+    buildMeshes();
+    buildTrees();
+    ui.hud_race.textContent = race.name;
+    if ( ui.view.value === "overview" ) showOverview();
+}
+
+
+/** コース全体を南から見下ろす */
+function showOverview()
+{
+    const lats = race.samples.map( s => s.lat ), lons = race.samples.map( s => s.lon );
+    const lat = ( Math.min( ...lats ) + Math.max( ...lats ) ) / 2, lon = ( Math.min( ...lons ) + Math.max( ...lons ) ) / 2;
+    const span = Math.max( Math.max( ...lats ) - Math.min( ...lats ), ( Math.max( ...lons ) - Math.min( ...lons ) ) * Math.cos( lat * DEG ) ) * 111000;
+    viewer.setCameraPosition( { longitude: lon, latitude: lat - span * 0.9 / 111000, height: span * 0.9 } );
+    viewer.setLookAtPosition( { longitude: lon, latitude: lat, height: 0 } );
+}
+
+
+/** 地図の高さを下のパネルの実際の高さから決め、Mapray のロゴがパネルに重ならないようにする */
+function fitMap()
+{
+    document.getElementById( "mapray-container" ).style.height = `${window.innerHeight - ui.panel.offsetHeight}px`;
+}
+// パネルは操作の表示で折り返して高さが変わるので、パネルの大きさの変化でも合わせ直す
+new ResizeObserver( fitMap ).observe( ui.panel );
+window.addEventListener( "resize", fitMap );
+
+
+ui.race.addEventListener( "change", () => { viewer.elapsed = 0; loadRace().catch( error => { ui.hud_race.textContent = "LOAD FAILED: " + error.message; } ); } );
+ui.metric.addEventListener( "change", () => { if ( race !== null ) buildMeshes(); } );
+ui.trees.addEventListener( "change", () => { if ( race !== null ) buildTrees(); } );
+ui.shadow.addEventListener( "change", () => { viewer.viewer.light_shadow?.setEnabled( ui.shadow.checked ); } );
+ui.view.addEventListener( "change", () => {
+    camera_pos = null;  camera_look = null;
+    if ( race !== null ) race.chunks.forEach( chunk => chunk.line.setVisibility( ui.view.value === "overview" ) );
+    if ( race !== null && ui.view.value === "overview" ) showOverview();
+} );
+ui.play.addEventListener( "click", () => {
+    playing = !playing;
+    ui.play.textContent = playing ? "Pause" : "Play";
+} );
+ui.time.addEventListener( "input", () => { viewer.elapsed = Number( ui.time.value ); } );
+
+// WebGPU のデバイスが使えるようになってから、シーンのリソースを作る。
+viewer.viewer.init_promise.then( () => {
+    ui.shadow.checked = viewer.viewer.light_shadow?.enabled ?? false;
+    return loadRace();
+} ).catch( error => { ui.hud_race.textContent = "LOAD FAILED: " + error.message; } );
+</script>
+</body>
+</html>

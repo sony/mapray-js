@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PBR gallery of glTF sample models</title>
+  <meta property="og:description" content="Khronos glTF sample models on pedestals, with HDR, punctual lights, shadows, a material hook and rotation switched one call at a time" />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body { margin: 0; padding: 0; font-family: sans-serif; }
+    html, body { height: 100%; }
+    div#mapray-container { height: calc(100% - 182px); }
+    div#panel {
+        display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px;
+        background-color: #E0E0E0; border-top: solid 1px #000000; padding: 8px;
+        font-size: 13px;
+    }
+    div#panel label { display: inline-flex; align-items: center; gap: 4px; }
+    pre#code {
+        flex-basis: 100%; margin: 0; padding: 6px 8px; background-color: #202020; color: #E0F0C0;
+        font-size: 12px; line-height: 1.4; border-radius: 3px; overflow-x: auto;
+    }
+    div#status { flex-basis: 100%; font-family: monospace; font-size: 12px; }
+    div#credit { flex-basis: 100%; font-size: 11px; color: #404040; }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+
+<div id="panel">
+  <label>Model <select id="model"></select></label>
+  <label><input id="hdr" type="checkbox" checked> HDR</label>
+  <label><input id="shadow" type="checkbox" checked> Shadow</label>
+  <label><input id="light" type="checkbox"> Point light</label>
+  <label>Color <input id="light_color" type="color" value="#ffcc88"></label>
+  <label>cd <input id="light_cd" type="range" min="0" max="600000" step="10000" value="200000"></label>
+  <label><input id="hook" type="checkbox"> Material hook</label>
+  <label><input id="spin" type="checkbox" checked> Rotate</label>
+  <pre id="code">// pick a control to see the call it makes</pre>
+  <div id="status">loading the models...</div>
+  <div id="credit">
+    Models from <a href="https://github.com/KhronosGroup/glTF-Sample-Assets">Khronos glTF Sample Assets</a>,
+    all CC0 1.0, fetched from GitHub at run time (about 55 MB in total).
+    <span id="model_credit"></span>
+  </div>
+</div>
+
+<script>
+const ACCESS_TOKEN = "<your access token here>";
+
+const ASSET_BASE = "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/8f492390ddc7a2ae221a1369ef560589cf8c70fb/Models";
+
+// glTF の座標系 (+Y 上・+Z 前) をアンカーのローカル系 (+Z 上) へ回す
+const GLTF_TO_ANCHOR = [ 0, Math.SQRT1_2, Math.SQRT1_2, 0 ];
+
+// 原寸が 0.02 m から 2.9 m までばらばらなので、scale は見かけを揃える倍率、base は台座に載せるための glTF 座標系の最下点
+const MODELS = [
+    { name: "Suzanne",     scale: 1.3,  base: -0.9746, artist: "Norbert Nopper" },
+    { name: "BoomBox",     scale: 90,   base: -0.0098, artist: "Microsoft" },
+    { name: "ToyCar",      scale: 30,   base: -0.0162, artist: "Guido Odendahl, Eric Chadwick" },
+    { name: "WaterBottle", scale: 9,    base: -0.1302, artist: "Microsoft" },
+    { name: "SciFiHelmet", scale: 0.8,  base: -1.4587, artist: "Michael Pavlovic, Norbert Nopper" },
+];
+
+const PEDESTAL_SPACING = 9;
+const PEDESTAL_TOP = 1;
+const SITE = new mapray.GeoPoint( 139.7570, 35.6802, 0 );
+const site_geo = new mapray.GeoPoint( SITE.longitude, SITE.latitude, 0 );
+
+const DEG = Math.PI / 180;
+const M_PER_DEG_LAT = mapray.GeoMath.EARTH_RADIUS * DEG;
+const M_PER_DEG_LON = M_PER_DEG_LAT * Math.cos( SITE.latitude * DEG );
+
+// URL に ?backend=webgpu を付けると、同じフックの WGSL 版を使って描画する。
+const BACKEND = new URLSearchParams( location.search ).get( "backend" ) === "webgpu" ? mapray.Viewer.Backend.WEBGPU : mapray.Viewer.Backend.WEBGL2;
+
+const cloudApi = new mapray.cloud.CloudApiV2({
+    tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+    token: ACCESS_TOKEN,
+});
+
+const ui = {
+    model:        document.getElementById( "model" ),
+    hdr:          document.getElementById( "hdr" ),
+    shadow:       document.getElementById( "shadow" ),
+    light:        document.getElementById( "light" ),
+    light_color:  document.getElementById( "light_color" ),
+    light_cd:     document.getElementById( "light_cd" ),
+    hook:         document.getElementById( "hook" ),
+    spin:         document.getElementById( "spin" ),
+    code:         document.getElementById( "code" ),
+    status:       document.getElementById( "status" ),
+    model_credit: document.getElementById( "model_credit" ),
+};
+
+const spin_nodes = [];
+let selected = 2;
+let loaded = 0;
+let point_light = null;
+
+
+// 高度で色を差し替えるフック。台座の上端から選んだモデルの高さまでを勾配にする
+const hook = new mapray.MaterialHook( {
+    fragment_glsl: `
+      void material( inout MaterialInputs m ) {
+          float t = clamp( ( m.altitude - hook_low ) / ( hook_high - hook_low ), 0.0, 1.0 );
+          m.baseColor.rgb = mix( vec3( 0.1, 0.35, 0.9 ), vec3( 1.0, 0.85, 0.2 ), t );
+      }`,
+    fragment_wgsl: `
+      fn material( m : ptr<function, MaterialInputs> ) {
+          let t = clamp( ( (*m).altitude - u_hook.hook_low ) / ( u_hook.hook_high - u_hook.hook_low ), 0.0, 1.0 );
+          (*m).baseColor = vec4<f32>( mix( vec3<f32>( 0.1, 0.35, 0.9 ), vec3<f32>( 1.0, 0.85, 0.2 ), t ), (*m).baseColor.a );
+      }`,
+} );
+
+// MaterialInputs.altitude は length(GOCS) - 地球半径 の近似なので、基準も同じ式で求める。
+// アンカーは CLAMP なので、台座の上端はこれに地表の標高を足した高さにある
+const HOOK_BASE = ( () => {
+    const gocs = site_geo.getAsGocs( mapray.GeoMath.createVector3() );
+    return Math.hypot( gocs[0], gocs[1], gocs[2] ) - mapray.GeoMath.EARTH_RADIUS;
+} )();
+
+function setHookRange( ground )
+{
+    hook.setFloat( "hook_low", HOOK_BASE + ground + PEDESTAL_TOP );
+    hook.setFloat( "hook_high", HOOK_BASE + ground + PEDESTAL_TOP + 2.6 );
+}
+setHookRange( 0 );
+
+
+class GalleryViewer extends maprayui.StandardUIViewer {
+
+    constructor( container )
+    {
+        // Atmosphere が無いと太陽と PBR のライティングが効かない
+        super( container, {
+            dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() ),
+            backend: BACKEND,
+            atmosphere: new mapray.Atmosphere(),
+        } );
+        this.angle = 0;
+    }
+
+    onUpdateFrame( delta_time )
+    {
+        super.onUpdateFrame( delta_time );
+        if ( !ui.spin.checked ) return;
+        this.angle += delta_time * 0.5;
+        const node = spin_nodes[selected];
+        if ( node ) node.setLocalQuaternion( [ 0, 0, Math.sin( this.angle / 2 ), Math.cos( this.angle / 2 ) ] );
+    }
+}
+
+const viewer = new GalleryViewer( "mapray-container" );
+const scene = viewer.viewer.scene;
+
+const anchor = new mapray.GeospatialAnchor();
+anchor.setPosition( site_geo );
+anchor.setAltitudeMode( mapray.AltitudeMode.CLAMP );
+scene.addNode( anchor );
+
+
+function localToGeo( east, north )
+{
+    return { longitude: SITE.longitude + east / M_PER_DEG_LON, latitude: SITE.latitude + north / M_PER_DEG_LAT };
+}
+
+
+function showCode( text )
+{
+    ui.code.textContent = text;
+}
+
+
+/** 選んだモデルの正面へカメラを置く */
+function lookAtSelected()
+{
+    const east = ( selected - ( MODELS.length - 1 ) / 2 ) * PEDESTAL_SPACING;
+    const ground = viewer.viewer.getElevation( site_geo );
+    setHookRange( ground );
+    const eye = localToGeo( east, -16 );
+    const target = localToGeo( east, 0 );
+    viewer.setCameraPosition( { longitude: eye.longitude, latitude: eye.latitude, height: ground + 7 } );
+    viewer.setLookAtPosition( { longitude: target.longitude, latitude: target.latitude, height: ground + 2.2 } );
+}
+
+
+// DEM は粗い段から順に届いて getElevation の値が動くので、落ち着くまでの間はカメラを置き直す
+const camera_settle_until = performance.now() + 8000;
+
+function placeCamera()
+{
+    lookAtSelected();
+    if ( performance.now() < camera_settle_until ) setTimeout( placeCamera, 400 );
+}
+
+
+/** instance 配下の全 MeshNode にフックを付ける / 外す */
+function applyHookTo( node, value )
+{
+    if ( node instanceof mapray.MeshNode ) node.setMaterialHook( value );
+    for ( const child of node.children ) applyHookTo( child, value );
+}
+
+
+function applyHook()
+{
+    spin_nodes.forEach( ( node, index ) => {
+        applyHookTo( node, ui.hook.checked && index === selected ? hook : null );
+    } );
+    showCode( 'const hook = new mapray.MaterialHook( { fragment_glsl: "void material( inout MaterialInputs m ) { ... }",\n'
+        + '                                         fragment_wgsl: "fn material( m : ptr<function, MaterialInputs> ) { ... }" } );\n'
+        + 'hook.setFloat( "hook_low", altitude_at_pedestal_top );\n'
+        + 'mesh_node.setMaterialHook( ' + ( ui.hook.checked ? "hook" : "null" ) + ' );' );
+}
+
+
+/** sRGB の成分 (0〜1) を線形の値へ (IEC 61966-2-1 の式) */
+function srgbToLinear( c )
+{
+    return c <= 0.04045 ? c / 12.92 : Math.pow( ( c + 0.055 ) / 1.055, 2.4 );
+}
+
+
+function applyLight()
+{
+    if ( ui.light.checked && point_light === null ) {
+        point_light = new mapray.PointLight();
+        point_light.setRange( 40 );
+        anchor.addChild( point_light );
+    }
+    if ( point_light !== null ) {
+        const east = ( selected - ( MODELS.length - 1 ) / 2 ) * PEDESTAL_SPACING;
+        point_light.setLocalPosition( [ east - 2, -3.5, 3.5 ] );
+        // 色の入力は sRGB、ライトの色は線形色空間なので変換して渡す
+        const hex = ui.light_color.value;
+        point_light.setColor( [ srgbToLinear( parseInt( hex.slice( 1, 3 ), 16 ) / 255 ),
+                                srgbToLinear( parseInt( hex.slice( 3, 5 ), 16 ) / 255 ),
+                                srgbToLinear( parseInt( hex.slice( 5, 7 ), 16 ) / 255 ) ] );
+        point_light.setLuminousIntensity( Number( ui.light_cd.value ) );
+    }
+    if ( !ui.light.checked && point_light !== null ) {
+        anchor.removeChild( point_light );
+        point_light = null;
+    }
+    showCode( 'const light = new mapray.PointLight();\n'
+        + 'light.setColor( [ r, g, b ] );  light.setLuminousIntensity( ' + ui.light_cd.value + ' );  light.setRange( 40 );\n'
+        + ( ui.light.checked ? "anchor.addChild( light );" : "anchor.removeChild( light );" ) );
+}
+
+
+function applyHDR()
+{
+    const mode = ui.hdr.checked ? mapray.RenderEffects.HDRMode.ON : mapray.RenderEffects.HDRMode.OFF;
+    viewer.viewer.render_effects.setHDRMode( mode );
+    showCode( "viewer.render_effects.setHDRMode( mapray.RenderEffects.HDRMode."
+        + ( ui.hdr.checked ? "ON" : "OFF" ) + " );" );
+}
+
+
+function applyShadow()
+{
+    viewer.viewer.light_shadow?.setEnabled( ui.shadow.checked );
+    showCode( "viewer.light_shadow.setEnabled( " + ui.shadow.checked + " );" );
+}
+
+
+function applySelection()
+{
+    selected = Number( ui.model.value );
+    const model = MODELS[selected];
+    ui.model_credit.textContent = `Selected: ${model.name} by ${model.artist}.`;
+    placeCamera();
+    applyHook();
+    applyLight();
+    showCode( `const asset = new mapray.ModelAsset( viewer.scene, "${ASSET_BASE}/${model.name}/glTF/${model.name}.gltf" );\n`
+        + "await asset.load();\n"
+        + "node.addChild( asset.createInstance() );" );
+}
+
+
+MODELS.forEach( ( model, index ) => {
+    const option = document.createElement( "option" );
+    option.value = String( index );
+    option.textContent = model.name;
+    ui.model.appendChild( option );
+} );
+ui.model.value = String( selected );
+
+viewer.viewer.sun.setSunDirection( ( () => {
+    const phi = SITE.latitude * DEG;
+    const lambda = SITE.longitude * DEG;
+    const up    = [ Math.cos( phi ) * Math.cos( lambda ), Math.cos( phi ) * Math.sin( lambda ), Math.sin( phi ) ];
+    const east  = [ -Math.sin( lambda ), Math.cos( lambda ), 0 ];
+    const north = [ -Math.sin( phi ) * Math.cos( lambda ), -Math.sin( phi ) * Math.sin( lambda ), Math.cos( phi ) ];
+    // 仰角 38 度・方位 150 度 (南南東) の太陽。台座の影が横へ伸びる
+    const dir = mapray.GeoMath.createVector3();
+    for ( let i = 0; i < 3; ++i ) {
+        dir[i] = Math.cos( 38 * DEG ) * Math.sin( 150 * DEG ) * east[i]
+               + Math.cos( 38 * DEG ) * Math.cos( 150 * DEG ) * north[i]
+               + Math.sin( 38 * DEG ) * up[i];
+    }
+    return mapray.GeoMath.normalize3( dir, dir );
+} )() );
+
+
+async function loadModel( model, index )
+{
+    const url = `${ASSET_BASE}/${model.name}/glTF/${model.name}.gltf`;
+    const asset = new mapray.ModelAsset( scene, url );
+    await asset.load();
+
+    const fit = new mapray.Node();
+    fit.setLocalQuaternion( GLTF_TO_ANCHOR );
+    fit.setLocalScale( [ model.scale, model.scale, model.scale ] );
+    fit.setLocalPosition( [ 0, 0, -model.base * model.scale ] );
+    fit.addChild( asset.createInstance() );
+    spin_nodes[index].addChild( fit );
+
+    loaded += 1;
+    ui.status.textContent = `loaded ${loaded} / ${MODELS.length} models`;
+    if ( index === selected ) applyHook();
+}
+
+// WebGPU のデバイスが使えるようになってから、シーンのリソースを作る。
+viewer.viewer.init_promise.then( () => {
+    applyShadow();
+    const pedestal_mesh = scene.createBoxMesh( { width: 3.6, height: 3.6, depth: PEDESTAL_TOP } );
+    const pedestal_material = new mapray.PbrMaterial( { base_color: [ 0.55, 0.55, 0.58, 1.0 ], metallic: 0.0, roughness: 0.8 } );
+
+    MODELS.forEach( ( model, index ) => {
+        const pedestal = new mapray.MeshNode( pedestal_mesh, pedestal_material );
+        pedestal.setLocalPosition( [ ( index - ( MODELS.length - 1 ) / 2 ) * PEDESTAL_SPACING, 0, PEDESTAL_TOP / 2 ] );
+        anchor.addChild( pedestal );
+
+        const spin = new mapray.Node();
+        spin.setLocalPosition( [ ( index - ( MODELS.length - 1 ) / 2 ) * PEDESTAL_SPACING, 0, PEDESTAL_TOP ] );
+        anchor.addChild( spin );
+        spin_nodes.push( spin );
+    } );
+
+    Promise.all( MODELS.map( ( model, index ) => loadModel( model, index ).catch( error => {
+        ui.status.textContent = `${model.name}: load failed: ${error.message}`;
+    } ) ) );
+} );
+
+ui.model.addEventListener( "change", applySelection );
+ui.hdr.addEventListener( "change", applyHDR );
+ui.shadow.addEventListener( "change", applyShadow );
+ui.light.addEventListener( "change", applyLight );
+ui.light_color.addEventListener( "input", applyLight );
+ui.light_cd.addEventListener( "input", applyLight );
+ui.hook.addEventListener( "change", applyHook );
+ui.spin.addEventListener( "change", () => {
+    showCode( "node.setLocalQuaternion( [ 0, 0, Math.sin( angle / 2 ), Math.cos( angle / 2 ) ] );" );
+} );
+
+applyHDR();
+applySelection();
+showCode( "// pick a control to see the call it makes" );
+</script>
+</body>
+</html>

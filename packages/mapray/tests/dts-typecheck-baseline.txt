@@ -1,0 +1,38 @@
+B3dScene.d.ts TS2515: Non-abstract class 'B3dScene' does not implement inherited abstract member getRayIntersection from class 'B3dSceneBase'.
+ConvexPolygon.d.ts TS2304: Cannot find name 'ConvexPolygon'.
+Entity.d.ts TS2307: Cannot find module './ModelContainer' or its corresponding type declarations.
+EventEmitter.d.ts TS2304: Cannot find name 'EventEmitter'.
+FlakeMesh.d.ts TS2304: Cannot find name 'FlakeMesh'.
+FlakeRenderObject.d.ts TS2709: Cannot use namespace 'GLEnv' as a type.
+Globe.d.ts TS2304: Cannot find name 'Globe'.
+IconLoader.d.ts TS2304: Cannot find name 'ImageIconLoader'.
+IconLoader.d.ts TS2304: Cannot find name 'ImageIconLoaderItem'.
+IconLoader.d.ts TS2304: Cannot find name 'TextIconLoader'.
+IconLoader.d.ts TS2304: Cannot find name 'URLTemplateIconLoader'.
+Layer.d.ts TS2709: Cannot use namespace 'GLEnv' as a type.
+Material.d.ts TS2709: Cannot use namespace 'GLEnv' as a type.
+QAreaManager.d.ts TS2304: Cannot find name 'QAreaManager'.
+RenderStage.d.ts TS2305: Module '"./vectile/style_layer"' has no exported member 'LayerFeature'.
+RenderStage.d.ts TS2694: Namespace 'Camera' has no exported member 'RenderInfo'.
+RenderStage.d.ts TS2709: Cannot use namespace 'GLEnv' as a type.
+RenderStage.d.ts TS2709: Cannot use namespace 'PickTool' as a type.
+Scene.d.ts TS2307: Cannot find module './ModelContainer' or its corresponding type declarations.
+SceneLoader.d.ts TS2307: Cannot find module './ModelContainer' or its corresponding type declarations.
+TileTextureCache.d.ts TS2709: Cannot use namespace 'GLEnv' as a type.
+WaterShoreMap.d.ts TS2304: Cannot find name 'ShoreSegments'.
+animation/Updater.d.ts TS2304: Cannot find name 'Tracked'.
+animation/Updater.d.ts TS2304: Cannot find name 'VaryCurves'.
+cloud/CloudApi.d.ts TS2305: Module '"./CloudApiResource"' has no exported member 'DatasetFeaturesResource'.
+cloud/CloudApi.d.ts TS2305: Module '"./CloudApiResource"' has no exported member 'PointCloudDatasetResource'.
+cloud/CloudApi.d.ts TS2305: Module '"./CloudApiResource"' has no exported member 'SceneResource'.
+cloud/CloudApi.d.ts TS2305: Module '"./CloudApiResource"' has no exported member 'TilesetDatasetResource'.
+cloud/CloudApi.d.ts TS2305: Module '"./CloudApiResource"' has no exported member 'VectileDatasetResource'.
+cloud/CloudApi.d.ts TS2724: '"./CloudApiResource"' has no exported member named 'B3dDatasetResource'. Did you mean 'Dataset3DResource'?
+cloud/CloudApi.d.ts TS2724: '"./CloudApiResource"' has no exported member named 'DatasetResource'. Did you mean 'Dataset3DResource'?
+cloud/CloudApi.d.ts TS2724: '"./CloudApiResource"' has no exported member named 'DemDatasetResource'. Did you mean 'Dataset3DResource'?
+cloud/CloudApiResource.d.ts TS2304: Cannot find name 'AbstractDatasetResource'.
+cloud/CloudApiResource.d.ts TS2552: Cannot find name 'Dataset3DSceneResource'. Did you mean 'Dataset3DResource'?
+cloud/CloudApiV2.d.ts TS2515: Non-abstract class 'CloudApiV2' does not implement inherited abstract member getTilesetDataset from class 'CloudApi'.
+vectile/style_layer.d.ts TS2304: Cannot find name 'LayerFlake'.
+vectile/style_layer.d.ts TS2304: Cannot find name 'LayerJson'.
+vectile/style_manager.d.ts TS2305: Module '"../cloud/CloudApiResource"' has no exported member 'VectileDatasetResource'.

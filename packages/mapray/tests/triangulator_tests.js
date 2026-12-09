@@ -1,4 +1,12 @@
 import Triangulator from "../dist/es/Triangulator";
+import vertical_geojson from "./triangulator_tests/vertical.json";
+import vertical2_geojson from "./triangulator_tests/vertical2.json";
+import horizontal_geojson from "./triangulator_tests/horizontal.json";
+import horizontal2_geojson from "./triangulator_tests/horizontal2.json";
+import shared_diagonal_test_geojson from "./triangulator_tests/shared_diagonal_9_453_202.json";
+import merge_left_shared_y_geojson from "./triangulator_tests/merge_left_shared_y.json";
+import test_diagonal_v1_v2_5_28_12_geojson from "./triangulator_tests/test_diagonal_v1_v2_5_28_12.json";
+import test_diagonal_v1next_v2_geojson from "./triangulator_tests/test_diagonal_v1next_v2.json";
 
 const make_serial_indices = ( start, count ) => {
     let array = new Uint32Array( count );
@@ -9,10 +17,94 @@ const make_serial_indices = ( start, count ) => {
 }
 
 
+/** 符号付き三角形面積の 2 倍 */
+const cross2 = ( ax, ay, bx, by, cx, cy ) => (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+
+
+/**
+ * 領域 (境界の偶奇で決まる内側) の各点を、ちょうど 1 枚の三角形が覆うことを見る。
+ * 枚数と面積の和だけでは、重なりと隙間が同じ面積なら見分けられない。
+ */
+const expect_covers = ( points, indices, rings ) => {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for ( let i = 0; i < points.length; i += 2 ) {
+        x0 = Math.min( x0, points[i] ); x1 = Math.max( x1, points[i] );
+        y0 = Math.min( y0, points[i+1] ); y1 = Math.max( y1, points[i+1] );
+    }
+    const inside = ( px, py ) => {
+        let odd = false;
+        for ( const ring of rings ) {
+            for ( let k = 0, j = ring.length - 1; k < ring.length; j = k++ ) {
+                const xa = points[2*ring[k]], ya = points[2*ring[k]+1];
+                const xb = points[2*ring[j]], yb = points[2*ring[j]+1];
+                if ( ( ya > py ) !== ( yb > py ) && px < ( xb - xa ) * ( py - ya ) / ( yb - ya ) + xa ) odd = !odd;
+            }
+        }
+        return odd;
+    };
+    const covering = ( px, py ) => {
+        let count = 0;
+        for ( let i = 0; i < indices.length; i += 3 ) {
+            const [ a, b, c ] = [ indices[i], indices[i+1], indices[i+2] ];
+            const s = Math.sign( cross2( points[2*a], points[2*a+1], points[2*b], points[2*b+1], points[2*c], points[2*c+1] ) );
+            if ( s * cross2( points[2*a], points[2*a+1], points[2*b], points[2*b+1], px, py ) > 0 &&
+                 s * cross2( points[2*b], points[2*b+1], points[2*c], points[2*c+1], px, py ) > 0 &&
+                 s * cross2( points[2*c], points[2*c+1], points[2*a], points[2*a+1], px, py ) > 0 ) ++count;
+        }
+        return count;
+    };
+    // 辺や頂点の上を避けるため、無理数比でずらした点を使う。
+    const N = 40;
+    for ( let n = 1; n <= N * N; ++n ) {
+        const px = x0 + ( x1 - x0 ) * ( ( n * 0.7548776662 ) % 1 );
+        const py = y0 + ( y1 - y0 ) * ( ( n * 0.5698402909 ) % 1 );
+        expect( [ px, py, covering( px, py ) ] ).toEqual( [ px, py, inside( px, py ) ? 1 : 0 ] );
+    }
+};
+
+
+/**
+ * 単一境界の分割結果を検証する。
+ *
+ * run() の戻り値を捨てると、空の索引配列を返すようになっても通ってしまう。
+ * 面積の一致と三角形の枚数の両方を見る。
+ */
+const expect_valid_triangulation = ( points, indices ) => {
+    const n = points.length / 2;
+
+    expect(indices).not.toBeNull();
+    expect(indices.length).toBe( 3 * (n - 2) );
+
+    let poly_area = 0;
+    for ( let i = 1; i < n - 1; ++i ) {
+        poly_area += cross2( points[0], points[1],
+                             points[2*i], points[2*i+1],
+                             points[2*i+2], points[2*i+3] );
+    }
+
+    let tri_area = 0;
+    for ( let i = 0; i < indices.length; i += 3 ) {
+        const i0 = indices[i], i1 = indices[i+1], i2 = indices[i+2];
+        for ( const idx of [ i0, i1, i2 ] ) {
+            expect(idx).toBeGreaterThanOrEqual( 0 );
+            expect(idx).toBeLessThan( n );
+        }
+        const a = cross2( points[2*i0], points[2*i0+1],
+                          points[2*i1], points[2*i1+1],
+                          points[2*i2], points[2*i2+1] );
+        expect(Math.abs( a )).toBeGreaterThan( 0 );
+        tri_area += a;
+    }
+
+    expect(tri_area).toBeCloseTo( poly_area, 9 );
+    expect_covers( points, indices, [ Array.from( { length: n }, ( _, i ) => i ) ] );
+};
+
+
 test('empty', () => {
     let points = [];
     let tr = new Triangulator( points, 0, 2, points.length / 2 );
-    tr.run();
+    expect(tr.run().length).toBe( 0 );
 });
 
 
@@ -24,7 +116,8 @@ test('triangle', () => {
     ];
     let tr = new Triangulator( points, 0, 2, points.length / 2 );
     tr.addBoundary( make_serial_indices( 0, points.length / 2 ) );
-    tr.run();
+    expect_valid_triangulation( points, tr.run() );
+
 });
 
 
@@ -56,7 +149,8 @@ test('square', () => {
     ];
     let tr = new Triangulator( points, 0, 2, points.length / 2 );
     tr.addBoundary( make_serial_indices( 0, points.length / 2 ) );
-    tr.run();
+    expect_valid_triangulation( points, tr.run() );
+
 });
 
 
@@ -70,7 +164,8 @@ test('pentagon_1', () => {
     ];
     let tr = new Triangulator( points, 0, 2, points.length / 2 );
     tr.addBoundary( make_serial_indices( 0, points.length / 2 ) );
-    tr.run();
+    expect_valid_triangulation( points, tr.run() );
+
 });
 
 
@@ -85,7 +180,8 @@ test('polygon_N', () => {
     ];
     let tr = new Triangulator( points, 0, 2, points.length / 2 );
     tr.addBoundary( make_serial_indices( 0, points.length / 2 ) );
-    tr.run();
+    expect_valid_triangulation( points, tr.run() );
+
 });
 
 test('polygon_8', () => {
@@ -101,7 +197,8 @@ test('polygon_8', () => {
     ];
     let tr = new Triangulator( points, 0, 2, points.length / 2 );
     tr.addBoundary( make_serial_indices( 0, points.length / 2 ) );
-    tr.run();
+    expect_valid_triangulation( points, tr.run() );
+
 });
 
 test('polygon_swirl', () => {
@@ -167,7 +264,8 @@ test('polygon_swirl', () => {
     ];
     let tr = new Triangulator( points, 0, 2, points.length / 2 );
     tr.addBoundary( make_serial_indices( 0, points.length / 2 ) );
-    tr.run();
+    expect_valid_triangulation( points, tr.run() );
+
 });
 
 test('triangle_hole', () => {
@@ -184,5 +282,193 @@ test('triangle_hole', () => {
     let tr = new Triangulator( points, 0, 2, points.length / 2 );
     tr.addBoundary( make_serial_indices( 0, 3 ) );
     tr.addBoundary( make_serial_indices( 3, 3 ) );
-    tr.run();
+    const indices = tr.run();
+    // 穴が 1 つある n 頂点の多角形は n + 2 - 2 枚。
+    expect(indices.length).toBe( 3 * 6 );
+    expect_covers( points, indices, [ [ 0, 1, 2 ], [ 3, 4, 5 ] ] );
+});
+
+
+/**
+ * Triangulator を起動して、分割前と分割後の面積の差がないことを確認する。
+ */
+class TriangulatorChecker {
+
+    constructor()
+    {
+        this._points_array = []  // number[][] : 境界頂点配列の配列
+    }
+
+    /**
+     * 境界頂点配列の追加 + x, y 座標のシリアライズ
+     */
+    add_points( points /* number[][2] : GeoJson 頂点配列 */ )
+    {
+        let temp_points = [];
+        for ( const point of points ) {
+            temp_points.push( point[0] );
+            temp_points.push( point[1] );
+        }
+        this._points_array.push( temp_points );
+    }
+
+    /**
+     * 三角板面積の計算
+     */
+    calc_triangle_area( p0x, p0y, p1x, p1y, p2x, p2y )
+    {
+        const p01x = p1x - p0x;
+        const p01y = p1y - p0y;
+        const p02x = p2x - p0x;
+        const p02y = p2y - p0y;
+
+        return p01x * p02y - p01y * p02x;
+    }
+
+    /**
+     * 多角形面積の計算
+     */
+    calc_polygon_area( points_serial_array, index_array )
+    {
+        let area = 0;
+        const idx0 = 2 * index_array[0];
+        const p0x = points_serial_array[idx0];
+        const p0y = points_serial_array[idx0+1];
+        
+        for ( let i = 1; i < index_array.length-1; ++i ) {
+            const idx1 = 2 * index_array[i];
+            const idx2 = 2 * index_array[i+1];
+            const p1x = points_serial_array[idx1];
+            const p1y = points_serial_array[idx1+1];
+            const p2x = points_serial_array[idx2];
+            const p2y = points_serial_array[idx2+1];
+            area += this.calc_triangle_area( p0x, p0y, p1x, p1y, p2x, p2y );
+        }
+        return area;
+    }
+
+    /**
+     * 三角形分割後の三角板総面積の計算
+     */
+    calc_triangles_area( points_serial_array, index_array )
+    {
+        let area = 0;
+        for ( let i = 0; i < index_array.length; i += 3 ) {
+            const idx0 = 2 * index_array[i];
+            const idx1 = 2 * index_array[i+1];
+            const idx2 = 2 * index_array[i+2];
+            const p0x = points_serial_array[idx0];
+            const p0y = points_serial_array[idx0+1];
+            const p1x = points_serial_array[idx1];
+            const p1y = points_serial_array[idx1+1];
+            const p2x = points_serial_array[idx2];
+            const p2y = points_serial_array[idx2+1];
+            area += this.calc_triangle_area( p0x, p0y, p1x, p1y, p2x, p2y );
+        }
+        return area;
+    }
+
+    /**
+     * 三角形分割の実行 + 実行後の面積変化のテスト
+     */
+    test_triangulate()
+    {
+        let points_serial_array = [];
+        for ( let points of this._points_array ) {
+            Array.prototype.push.apply( points_serial_array, points );
+        }
+
+        const triangulator = new Triangulator( points_serial_array, 0, 2, points_serial_array.length );
+        let index_offset = 0;
+        let polygon_area = 0;
+        for ( let points of this._points_array ) {
+            let index_array = [];
+            const point_count = points.length / 2;
+            for ( let i = 0; i < point_count; ++i ) {
+                index_array.push( i + index_offset );
+            }
+            triangulator.addBoundary( index_array );
+            polygon_area += this.calc_polygon_area( points_serial_array, index_array );
+            index_offset += point_count;
+        }
+
+        const tri_index_array = triangulator.run();
+        const tri_area = this.calc_triangles_area( points_serial_array, tri_index_array );
+        const diff_area = Math.abs( polygon_area - tri_area );
+
+        // テスト結果の確認
+        expect( polygon_area / 1000000 > diff_area ).toBeTruthy()
+    }
+
+    clean()
+    {
+        this._points_array = []  // number[][]
+    }
+
+};
+
+
+/**
+ * geo json の読み込み
+ */
+function read_geo_json( data /* geojson */, tri_checker /* TriangulatorChecker */ )
+{
+    const features = data["features"];
+    const geometry = features[0]["geometry"];
+    const points = geometry["coordinates"];
+
+    for ( let i = 0; i < points.length; ++i ) {
+        const point = points[i];
+        tri_checker.add_points( point );
+    }
+}
+
+
+/**
+ * 外側境界と内側境界の共有頂点のテスト
+ * 外側境界内や内側境界内での共有頂点は許していないです。
+ */
+test('shared_vertex_test', () => {
+    const tri_checker = new TriangulatorChecker();
+
+    // 縦に長い長方形の内部に１つ穴があり、上、左、右が共有頂点
+    read_geo_json( vertical_geojson, tri_checker );
+    tri_checker.test_triangulate();
+    tri_checker.clean();
+
+    // 縦に長い長方形の内部に２つ穴があり、上、下、左、右が共有頂点
+    read_geo_json( vertical2_geojson, tri_checker );
+    tri_checker.test_triangulate();
+    tri_checker.clean();
+
+    // 横に長い長方形の内部に１つ穴があり、上、下、左が共有頂点
+    read_geo_json( horizontal_geojson, tri_checker );
+    tri_checker.test_triangulate();
+    tri_checker.clean();
+
+    // 横に長い長方形の内部に２つ穴があり、上、下、左、右が共有頂点
+    read_geo_json( horizontal2_geojson, tri_checker );
+    tri_checker.test_triangulate();
+    tri_checker.clean();
+
+    // 共有頂点から二つの対角線が出ている場合
+    read_geo_json( shared_diagonal_test_geojson, tri_checker );
+    tri_checker.test_triangulate();
+    tri_checker.clean();
+
+    // 統合点 (merge vertex) の左に同じ y 座標で共有頂点が存在していて対角線が引かれる場合
+    read_geo_json( merge_left_shared_y_geojson, tri_checker );
+    tri_checker.test_triangulate();
+    tri_checker.clean();
+
+    // DiagonalManager::_testDiagonal() で v1 と v2 が同じになる場合
+    read_geo_json( test_diagonal_v1_v2_5_28_12_geojson, tri_checker );
+    tri_checker.test_triangulate();
+    tri_checker.clean();
+
+    // DiagonalManager::_testDiagonal() で v1.next と v2 が同じになる場合
+    read_geo_json( test_diagonal_v1next_v2_geojson, tri_checker );
+    tri_checker.test_triangulate();
+    tri_checker.clean();
+
 });

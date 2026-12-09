@@ -3,7 +3,7 @@ import Binder from "./Binder";
 /**
  * アニメーション共通のエラー
  *
- * @see [[Binder]]
+ * @see {@link Binder}
  */
 class AnimationError extends Error {
 

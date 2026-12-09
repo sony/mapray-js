@@ -1,15 +1,27 @@
-import GeoMath, { Vector3 } from "./GeoMath";
+import GeoMath, { Vector3, Vector4 } from "./GeoMath";
 import RenderStage from "./RenderStage";
 import Scene from "./Scene";
 import Entity from "./Entity";
 import Type from "./animation/Type";
 import AbstractLineEntity from "./AbstractLineEntity";
 import LineMaterial from "./LineMaterial";
+import AltitudeMode from "./AltitudeMode";
 
 
 
 /**
  * 太さ付き連続線エンティティ
+ *
+ * @animationBinding
+ *
+ * | Name         | Type                      |
+ * | ------------ | ------------------------- |
+ * | width        | number                    |
+ * | color        | vector3                   |
+ * | opacity      | number                    |
+ * | lower_length | number                    |
+ * | upper_length | number                    |
+ *
  */
 class PathEntity extends AbstractLineEntity {
 
@@ -22,11 +34,18 @@ class PathEntity extends AbstractLineEntity {
 
     /**
      * @param scene 所属可能シーン
-     * @param opts  オプション集合
+     * @param option  オプション集合
      */
-    constructor( scene: Scene, opts: PathEntity.Option = {} )
+    constructor( scene: Scene, option: PathEntity.Option = {} )
     {
-        super( scene, true, opts );
+        option.attribute_info = [
+            {
+                name: "a_length",
+                size: 1,
+            }
+        ];
+
+        super( scene, option ); 
 
         this._length_array = new Float64Array( 0 );
 
@@ -39,9 +58,21 @@ class PathEntity extends AbstractLineEntity {
         this._setupAnimationBindingBlock();
 
         // 生成情報から設定
-        if ( opts && opts.json ) {
-            this._setupByJson( opts.json );
+        if ( option && option.json ) {
+            this._setupByJson( option.json );
         }
+    }
+
+
+    /** @internal */
+    protected override createProducer(): { producer: PathEntity.FlakePrimitiveProducer | PathEntity.PrimitiveProducer, is_flake_mode: boolean }
+    {
+        const is_flake_mode = this.altitude_mode === AltitudeMode.CLAMP;
+        const producer = ( is_flake_mode ? new PathEntity.FlakePrimitiveProducer( this ) :
+                           new PathEntity.PrimitiveProducer( this )
+        );
+        // producer.onChangeBoundary();
+        return { producer, is_flake_mode };
     }
 
 
@@ -61,21 +92,21 @@ class PathEntity extends AbstractLineEntity {
         block.addEntry( "width", [number], null, (value: number) => {
             this.setLineWidth( value );
         } );
-        
+
         // パラメータ名: color
         // パラメータ型: vector3
         //   色
         block.addEntry( "color", [vector3], null, (value: Vector3) => {
             this.setColor( value );
         } );
-        
+
         // パラメータ名: opacity
         // パラメータ型: number
         //   不透明度
         block.addEntry( "opacity", [number], null, (value: number) => {
             this.setOpacity( value );
         } );
-        
+
         // パラメータ名: lower_length
         // パラメータ型: number
         //   距離の下限値
@@ -187,6 +218,73 @@ class PathEntity extends AbstractLineEntity {
         this._producer.onChangePoints();
     }
 
+
+    override removePointAt( index: number ) {
+
+        super.removePointAt( index );
+
+        const idx = (index >= 0 ? index : this._num_points + index );
+
+        if ( idx !== this._num_points ) {
+            for ( let i = idx ; i < this._num_points ; ++i ) {
+                this._length_array[i] = this._length_array[i+1];
+            }
+        }
+    }
+
+     /**
+     * 指定された距離情報を返す
+     * @experimental
+     * @param index
+     */
+    getLengthAt( index: number) : number | undefined {
+        // 負の値は後ろから数える
+        let idx = (index >= 0 ? index : this._num_points + index );
+
+        if ( idx < 0 || idx >= this._num_points ) {
+            throw new Error( `index out of bounds: ${index} (${this._num_points})` );
+        }
+
+        return this._length_array[ idx++ ];
+    }
+
+
+    /**
+     * 指定された頂点座標を変更する
+     * @experimental
+     * @param index 変更対象の頂点Index
+     * @param point 変更後の座標
+     * @param length 変更後の距離
+     */
+    replacePointAt( index: number, point: Vector3, length: number ) {
+        // 負の値は後ろから数える
+        const idx = (index >= 0 ? index : this._num_points + index );
+
+        if ( idx < 0 || idx >= this._num_points ) {
+            throw new Error( `index out of bounds: ${index} (${this._num_points})` );
+        }
+
+        let p = idx * 3;
+        for ( let i = 0; i < 3; ++i ) {
+          this._point_array[p++] = point[i];
+        }
+
+        this._length_array[idx] = length;
+
+        // 形状が変化した可能性がある
+        this._producer.onChangePoints();
+    }
+
+
+    /**
+     * @internal
+     */
+    getAttributeArray(): Float64Array | undefined
+    {
+        return this._length_array;
+    }
+
+
     /**
      */
     private _setupByJson( json: PathEntity.Json )
@@ -209,6 +307,7 @@ class PathEntity extends AbstractLineEntity {
 
     /**
      * 専用マテリアルを取得
+     * @internal
      */
     protected override getLineMaterial( render_target: RenderStage.RenderTarget ): LineMaterial
     {
@@ -219,16 +318,16 @@ class PathEntity extends AbstractLineEntity {
         );
 
         // @ts-ignore
-        let material = scene[cache_id];
-        if ( !material ) {
+        const material = scene[cache_id];
+        if ( material ) {
+            return material;
+        }
+        else {
             // scene にマテリアルをキャッシュ
             const opt = { ridMaterial: render_target === RenderStage.RenderTarget.RID };
-            material = new LineMaterial( scene.glenv, true, opt );
             // @ts-ignore
-            scene[cache_id] = material;
+            return scene[cache_id] = new LineMaterial( scene.glenv, true, opt );
         }
-
-        return material;
     }
 }
 
@@ -264,6 +363,49 @@ export interface PointsJson {
     lengths: number[];
 }
 
+
+
+/** @internal */
+export class PrimitiveProducer extends AbstractLineEntity.PrimitiveProducer {
+
+    constructor( entity: AbstractLineEntity ) {
+        super( entity );
+    }
+
+
+    protected override _updateProperties()
+    {
+        const entity = this.getEntity();
+        const props  = this._properties;
+        super._updateProperties();
+        // @ts-ignore
+        props.lower_length = entity._lower_length;
+        // @ts-ignore
+        props.upper_length = entity._upper_length;
+    }
+
+}
+
+
+/** @internal */
+export class FlakePrimitiveProducer extends AbstractLineEntity.FlakePrimitiveProducer {
+
+    constructor( entity: AbstractLineEntity ) {
+        super( entity );
+    }
+
+    override getMaterialAndProperties( stage: RenderStage )
+    {
+        const obj = super.getMaterialAndProperties( stage );
+        const entity = this.getEntity();
+        // @ts-ignore
+        obj.properties.lower_length = entity._lower_length;
+        // @ts-ignore
+        obj.properties.upper_length = entity._upper_length;
+        return obj;
+    }
+
+}
 
 
 } // namespace PathEntity

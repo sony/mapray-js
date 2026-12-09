@@ -1,9 +1,10 @@
-attribute vec4 a_position;
-attribute vec2 a_uv;
+#version 300 es
+in vec4 a_position;
+in vec2 a_uv;
 
 uniform mat4 u_obj_to_clip;
 
-varying vec2 v_uv;
+out vec2 v_uv;
 
 void main()
 {

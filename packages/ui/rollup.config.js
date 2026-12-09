@@ -1,12 +1,15 @@
 import terser from '@rollup/plugin-terser'
+import { LICENSE_BANNER } from '../../scripts/license-banner.mjs'
 import babel from '@rollup/plugin-babel'
 import resolve from '@rollup/plugin-node-resolve'
 import commonjs from '@rollup/plugin-commonjs'
 import typescript from 'rollup-plugin-typescript2';
 
-const {BUILD, MINIFY} = process.env;
+
+const {BUILD, MINIFY, TARGETS} = process.env;
 const production = BUILD === 'production';
 const minified = MINIFY === 'true';
+const targets = ((TARGETS && TARGETS.length > 0) ? TARGETS : "es:umd").split(":");
 var outdir = "dist/";
 const outputFileUMD= umdBuildType(production, minified);
 
@@ -21,9 +24,9 @@ function umdBuildType(isProd, minified) {
   return outdir + 'umd/maprayui-dev.js'
 }
 
-export default [
-  // ES
-  {
+
+const defs = {
+  es: {
     input: 'src/maprayui.ts',
     output: {
       dir: outdir + 'es/',
@@ -42,6 +45,7 @@ export default [
       typescript({
         useTsconfigDeclarationDir: true,
         tsconfig: './tsconfig.json',
+        include: ['**/*.ts', '**/*.tsx'],
         tsconfigOverride: {
           compilerOptions: {
             outDir: outdir + 'es/',
@@ -52,13 +56,13 @@ export default [
       minified ? terser() : false
     ]
   },
-  // UMD
-  {
+  umd: {
     input: 'src/index.ts',
     output: {
       file: outputFileUMD,
       format: 'umd',
       name: 'maprayui',
+      banner: LICENSE_BANNER,
       exports: 'named',
       indent: false,
       sourcemap: production ? true : 'inline'
@@ -72,19 +76,34 @@ export default [
       typescript({
         useTsconfigDeclarationDir: true,
         tsconfig: './tsconfig.json',
+        include: ['**/*.ts', '**/*.tsx'],
         tsconfigOverride: {
           compilerOptions: {
             outDir: outdir + 'umd/',
             declarationDir: outdir + 'umd/@types',
-            target: 'es5',
-            module: 'es2015',
           }
         }
       }),
-      babel({ // this is for js file in src dir
-        exclude: 'node_modules/**'
-      }),
+      babel( {
+        babelrc: false,
+        configFile: false,
+        exclude: 'node_modules/**',
+        babelHelpers: 'bundled',
+        presets: [
+          [
+            '@babel/preset-env',
+            {
+              targets: '> 0.25%, not dead',
+            },
+          ],
+        ],
+        extensions: ['.js', '.ts'],
+      } ),
       minified ? terser() : false
     ]
   }
-]
+}
+
+
+// Only items specified with targets will be exported
+export default targets.map(target => defs[target]);

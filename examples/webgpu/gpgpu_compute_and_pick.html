@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GpuLayer: compute, draw and pick in one layer</title>
+  <link rel="icon" href="data:," />
+  <meta property="og:description" content="GpuLayer sample: one layer runs a compute pass (particles advected by a flow field, compacted by atomics), draws them additively with drawIndirect, and is picked through Viewer.pick. GpuLayer is an experimental API." />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body {margin: 0; padding: 0;}
+    html, body, div#mapray-container { height: 100%; }
+    #message {
+      position: absolute; top: 8px; left: 8px; max-width: 420px; padding: 6px 10px;
+      font: 13px/1.4 sans-serif; color: #fff; background: rgba(0, 0, 0, 0.6); border-radius: 4px;
+    }
+    #message.error { background: rgba(160, 0, 0, 0.85); }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+<div id="message">One GpuLayer: a compute pass moves 40,000 particles, the scene draws them as glowing streaks, and a click picks them. Drag to move the camera.</div>
+</body>
+</html>
+
+<script>
+    // GpuLayer は試験的な API です。今後、互換性のない変更が入る場合があります。
+
+    const message = document.getElementById( "message" );
+    function showError( text ) {
+        message.textContent = text;
+        message.className = "error";
+    }
+
+    // ローカル座標の原点。指定した高度の ENU 平面内で粒子を動かす (単位は m)。
+    const ORIGIN = new mapray.GeoPoint( 139.7671, 35.6812, 60 );
+    const COUNT = 40000;
+    const HALF_SIZE = 2000;      // the field spans [-HALF_SIZE, HALF_SIZE] in east and north
+    const PARTICLE_SIZE = 3;     // half width of a streak in meters
+    const STREAK_SECONDS = 1.5;  // a streak is as long as the distance covered in this time
+    const PICK_SCALE = 2.5;      // streaks are drawn wider into the pick target to make them easier to hit
+
+    // 粒子はローカル座標の (x, y, age, life) で表す。life が 0 の要素は空きとみなす。
+    // 各フレームで `src` から `dst` に更新し、有効な粒子をアトミックカウンタで `alive` に追加する。
+    // 間接描画のインスタンス数は args[1] に記録する。頂点数 args[0] はレイヤーを追加したときに設定する。
+    const FLOW_WGSL = `
+        // divergence-free: a sum of shear waves, v = speed * perp( dir ) * cos( k dir.p + w t )
+        fn shear( p : vec2<f32>, t : f32, angle : f32, wavelength : f32, speed : f32, period : f32 ) -> vec2<f32> {
+            let d = vec2<f32>( cos( angle ), sin( angle ) );
+            let k = 6.2831853 / wavelength;
+            return speed * vec2<f32>( d.y, -d.x ) * cos( k * dot( d, p ) + 6.2831853 * t / period );
+        }
+
+        fn flow( p : vec2<f32>, t : f32 ) -> vec2<f32> {
+            return vec2<f32>( 10.0, 4.0 )
+                 + shear( p, t, 0.4, 1700.0, 32.0, 40.0 )
+                 + shear( p, t, 2.1,  900.0, 22.0, 25.0 )
+                 + shear( p, t, 4.0, 2600.0, 28.0, 60.0 );
+        }
+    `;
+
+    const SIM_WGSL = FLOW_WGSL + `
+        struct Params { dt : f32, time : f32, count : u32, step : u32, half_size : f32, spawn_p : f32, pad0 : f32, pad1 : f32 };
+        @group(0) @binding(0) var<uniform> params : Params;
+        @group(0) @binding(1) var<storage, read> src : array<vec4<f32>>;
+        @group(0) @binding(2) var<storage, read_write> dst : array<vec4<f32>>;
+        @group(0) @binding(3) var<storage, read_write> alive : array<vec4<f32>>;
+        @group(0) @binding(4) var<storage, read_write> args : array<atomic<u32>, 4>;
+
+        fn next( s : ptr<function, u32> ) -> f32 {
+            // PCG hash -> [0, 1)
+            let state = *s * 747796405u + 2891336453u;
+            *s = state;
+            let word = ( ( state >> ( ( state >> 28u ) + 4u ) ) ^ state ) * 277803737u;
+            return f32( ( word >> 22u ) ^ word ) / 4294967296.0;
+        }
+
+        @compute @workgroup_size(64)
+        fn main( @builtin(global_invocation_id) gid : vec3<u32> ) {
+            let i = gid.x;
+            if ( i >= params.count ) { return; }
+            var seed = i * 9781u + params.step * 6271u + 1u;
+            var p = src[ i ];
+            if ( p.w <= 0.0 ) {
+                if ( next( &seed ) < params.spawn_p ) {
+                    let xy = ( vec2<f32>( next( &seed ), next( &seed ) ) * 2.0 - 1.0 ) * params.half_size;
+                    p = vec4<f32>( xy, 0.0, 12.0 + next( &seed ) * 12.0 );
+                }
+            }
+            else {
+                let v = flow( p.xy, params.time );
+                p = vec4<f32>( p.xy + v * params.dt, p.z + params.dt, p.w );
+                if ( p.z >= p.w || any( abs( p.xy ) > vec2<f32>( params.half_size ) ) ) { p.w = 0.0; }
+            }
+            dst[ i ] = p;
+            if ( p.w > 0.0 ) {
+                let slot = atomicAdd( &args[ 1 ], 1u );
+                alive[ slot ] = p;
+            }
+        }`;
+
+    const DRAW_WGSL = FLOW_WGSL + `
+        struct Frame { local_to_view : mat4x4<f32>, view_to_clip : mat4x4<f32>, color : vec4<f32>, params : vec4<f32>, ldr_output : vec4<f32> };
+        @group(0) @binding(0) var<uniform> frame : Frame;
+        @group(0) @binding(1) var<storage, read> alive : array<vec4<f32>>;
+
+        struct VsOut {
+            @builtin(position) pos : vec4<f32>,
+            @location(0) uv : vec2<f32>,
+            @location(1) t : f32,
+        };
+
+        @vertex fn vs( @builtin(vertex_index) vi : u32, @builtin(instance_index) ii : u32 ) -> VsOut {
+            // x: 0 = tail, 1 = head; y: side
+            var corners = array<vec2<f32>, 6>(
+                vec2<f32>( 0.0, -1.0 ), vec2<f32>( 1.0, -1.0 ), vec2<f32>( 1.0, 1.0 ),
+                vec2<f32>( 0.0, -1.0 ), vec2<f32>( 1.0, 1.0 ), vec2<f32>( 0.0, 1.0 ) );
+            let p = alive[ ii ];
+            let t = p.z / p.w;
+            let c = corners[ vi ];
+            // a streak from where the particle was to where it is: stretched along the velocity, longer when faster
+            let vel = flow( p.xy, frame.params.z );
+            let speed = length( vel );
+            let tail = p.xy - vel * frame.params.w;
+            let a = frame.local_to_view * vec4<f32>( tail, 0.0, 1.0 );
+            let b = frame.local_to_view * vec4<f32>( p.xy, 0.0, 1.0 );
+            var along = b.xy - a.xy;
+            let len = length( along );
+            along = select( vec2<f32>( 1.0, 0.0 ), along / len, len > 1e-6 );
+            // grow in and shrink out so that particles do not pop
+            let size = frame.params.x * smoothstep( 0.0, 0.1, t ) * ( 1.0 - smoothstep( 0.8, 1.0, t ) );
+            let side = vec2<f32>( -along.y, along.x ) * c.y * size;
+            let v = vec4<f32>( mix( a.xyz, b.xyz, c.x ) + vec3<f32>( side, 0.0 ), 1.0 );
+            let clip = frame.view_to_clip * v;
+            var out : VsOut;
+            // GL clip z in [-1, 1] -> WebGPU z in [0, 1]; without this the depth does not match the scene
+            out.pos = vec4<f32>( clip.xy, ( clip.z + clip.w ) * 0.5, clip.w );
+            out.uv = c;
+            out.t = clamp( speed / 85.0, 0.0, 1.0 );
+            return out;
+        }
+
+        // pointed at the tail, full width at the head
+        fn inside( uv : vec2<f32> ) -> bool {
+            return abs( uv.y ) <= uv.x;
+        }
+
+        // display color (sRGB) -> value for the target: as it is when ldr_output is true,
+        // otherwise linearized with pow( c, 2.2 ) and scaled by display_to_scene to cancel the tone map exposure
+        fn display_to_target( c : vec3<f32> ) -> vec3<f32> {
+            return select( pow( c, vec3<f32>( 2.2 ) ) * frame.params.y, c, frame.ldr_output.x > 0.5 );
+        }
+
+        @fragment fn fs_scene( in : VsOut ) -> @location(0) vec4<f32> {
+            if ( !inside( in.uv ) ) { discard; }
+            // slow: deep blue, fast: bright yellow; brighter toward the head
+            let color = mix( mix( vec3<f32>( 0.05, 0.2, 0.9 ), vec3<f32>( 0.1, 0.9, 0.9 ), smoothstep( 0.0, 0.5, in.t ) ),
+                             vec3<f32>( 1.0, 0.95, 0.3 ), smoothstep( 0.5, 1.0, in.t ) );
+            let a = 0.8 * in.uv.x * ( 1.0 - abs( in.uv.y ) );
+            // premultiplied for additive blending. The blending adds in the target's space (linear when ldr_output is false),
+            // so the display color is converted before it is multiplied by the alpha
+            return vec4<f32>( display_to_target( color ) * a, a );
+        }
+
+        // pick target: write the layer's rid color as it is (no blending, no display_to_target)
+        @fragment fn fs_rid( in : VsOut ) -> @location(0) vec4<f32> {
+            if ( !inside( in.uv ) ) { discard; }
+            return frame.color;
+        }`;
+
+
+    class FlowFieldLayer {
+
+        constructor( origin ) {
+            // ピックにこのレイヤーを含め、ヒット時のカテゴリを GPU_LAYER にする。
+            this.pickable = true;
+            this.pipelines = new Map();
+            this.draw_uniforms = new Map();
+            this.mlocs_to_gocs = mapray.GeoMath.createMatrix();
+            origin.getMlocsToGocsMatrix( this.mlocs_to_gocs );
+            this.local_to_view = mapray.GeoMath.createMatrix();
+            this.draw_data = new Float32Array( 16 + 16 + 4 + 4 + 4 );
+            this.sim_data = new ArrayBuffer( 32 );
+            this.step = 0;
+            this.last_time = null;
+            this.flip = 0;
+        }
+
+        // デバイスの準備ができてから、GPU リソースを確保する。
+        onAttach( { device } ) {
+            this.device = device;
+
+            // 初回の描画で粒子が一斉に現れないよう、位置と経過時間を分散させる。
+            const init = new Float32Array( COUNT * 4 );
+            for ( let i = 0; i < COUNT; ++i ) {
+                const life = 12 + Math.random() * 12;
+                init.set( [ ( Math.random() * 2 - 1 ) * HALF_SIZE, ( Math.random() * 2 - 1 ) * HALF_SIZE, Math.random() * life, life ], i * 4 );
+            }
+            // 読み取り側と書き込み側のバッファをフレームごとに入れ替える。
+            this.states = [ 0, 1 ].map( () => device.createBuffer( {
+                size: init.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST } ) );
+            device.queue.writeBuffer( this.states[0], 0, init );
+            this.alive = device.createBuffer( { size: init.byteLength, usage: GPUBufferUsage.STORAGE } );
+
+            // drawIndirect の引数の順序は [ vertexCount, instanceCount, firstVertex, firstInstance ]。
+            this.args = device.createBuffer( {
+                size: 16, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST } );
+            device.queue.writeBuffer( this.args, 0, new Uint32Array( [ 6, 0, 0, 0 ] ) );
+
+            this.sim_uniform = device.createBuffer( { size: this.sim_data.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST } );
+            this.sim_pipeline = device.createComputePipeline( {
+                layout: "auto",
+                compute: { module: device.createShaderModule( { code: SIM_WGSL } ), entryPoint: "main" },
+            } );
+            this.sim_groups = [ 0, 1 ].map( i => device.createBindGroup( {
+                layout: this.sim_pipeline.getBindGroupLayout( 0 ),
+                entries: [
+                    { binding: 0, resource: { buffer: this.sim_uniform } },
+                    { binding: 1, resource: { buffer: this.states[i] } },
+                    { binding: 2, resource: { buffer: this.states[1 - i] } },
+                    { binding: 3, resource: { buffer: this.alive } },
+                    { binding: 4, resource: { buffer: this.args } },
+                ],
+            } ) );
+            this.draw_module = device.createShaderModule( { code: DRAW_WGSL } );
+            this.t0 = performance.now();
+        }
+
+        // 計算パスはシーンのレンダーパスが始まる前に実行する。
+        onCompute( frame, context ) {
+            // ピック時はシミュレーションを進めず、
+            // 直前のシーンで描いた粒子を `alive` と `args` から描画する。
+            if ( frame.render_target === mapray.GpuLayer.RenderTarget.RID ) return;
+
+            // 同じフレームで複数回呼ばれても進みすぎないよう、前回の呼び出しからの経過時間を使う。
+            const now = performance.now();
+            const dt = this.last_time === null ? 0 : Math.min( ( now - this.last_time ) / 1000, 0.1 );
+            this.last_time = now;
+
+            const view = new DataView( this.sim_data );
+            view.setFloat32( 0, dt, true );
+            view.setFloat32( 4, ( now - this.t0 ) / 1000, true );
+            view.setUint32( 8, COUNT, true );
+            view.setUint32( 12, ++this.step, true );
+            view.setFloat32( 16, HALF_SIZE, true );
+            view.setFloat32( 20, 1 - Math.exp( -0.3 * dt ), true );   // inactive particles are respawned at 0.3 per second
+            this.device.queue.writeBuffer( this.sim_uniform, 0, this.sim_data );
+
+            // clearBuffer はパスの外で呼び、フレームのコマンドエンコーダに記録する。
+            context.encoder.clearBuffer( this.args, 4, 4 );
+
+            const pass = context.beginComputePass( "flow field" );
+            pass.setPipeline( this.sim_pipeline );
+            pass.setBindGroup( 0, this.sim_groups[ this.flip ] );
+            pass.dispatchWorkgroups( Math.ceil( COUNT / 64 ) );
+            pass.end();
+            this.flip = 1 - this.flip;
+        }
+
+        // シーンまたはピックのレンダーパス内で呼ばれる。
+        onDraw( frame, pass ) {
+            const rid = frame.render_target === mapray.GpuLayer.RenderTarget.RID;
+            const entry = this.pipelineFor( frame );
+
+            // ピックはクリック位置の周囲だけを投影するため、呼び出しごとに渡される行列を使う。
+            // GOCS 座標を含む変換は f64 で合成してから f32 に変換する。
+            mapray.GeoMath.mul_AA( frame.gocs_to_view, this.mlocs_to_gocs, this.local_to_view );
+            const data = this.draw_data;
+            data.set( this.local_to_view, 0 );
+            data.set( frame.view_to_clip, 16 );
+            if ( rid ) data.set( frame.rid, 32 );    // rid color: written as it is, one bit off hits another object
+            data[36] = PARTICLE_SIZE * ( rid ? PICK_SCALE : 1 );
+            data[37] = frame.display_to_scene;
+            data[38] = this.last_time === null ? 0 : ( this.last_time - this.t0 ) / 1000;
+            data[39] = STREAK_SECONDS;
+            data[40] = frame.ldr_output ? 1 : 0;
+            this.device.queue.writeBuffer( entry.uniform, 0, data );
+
+            pass.setPipeline( entry.pipeline );
+            pass.setBindGroup( 0, entry.bind_group );
+            pass.drawIndirect( this.args, 0 );
+        }
+
+        // レイヤーの取り外し時に、レイヤーが確保した GPU リソースを解放する。
+        onDetach() {
+            for ( const buffer of [ ...this.states, this.alive, this.args, this.sim_uniform ] ) buffer.destroy();
+            for ( const entry of this.pipelines.values() ) entry.uniform.destroy();
+            this.pipelines.clear();
+        }
+
+        // シーンとピックではフォーマットとブレンド方法が異なるため、描画先ごとにパイプラインを用意する。
+        // 同じフレームでシーンとピックが互いの値を上書きしないよう、uniform バッファを分ける。
+        // シーンは加算合成で深度を書かず、ピックは最も手前の粒子を判定するため不透明で描画する。
+        pipelineFor( frame ) {
+            const target = frame.target;
+            const rid = frame.render_target === mapray.GpuLayer.RenderTarget.RID;
+            const key = frame.render_target + ":" + target.key;
+            let entry = this.pipelines.get( key );
+            if ( entry ) return entry;
+
+            const additive = {
+                color: { srcFactor: "one", dstFactor: "one", operation: "add" },
+                alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" },
+            };
+            const pipeline = this.device.createRenderPipeline( {
+                layout: "auto",
+                vertex: { module: this.draw_module, entryPoint: "vs" },
+                fragment: {
+                    module: this.draw_module, entryPoint: rid ? "fs_rid" : "fs_scene",
+                    targets: target.color_formats.map( format => ( rid ? { format } : { format, blend: additive } ) ),
+                },
+                primitive: { topology: "triangle-list", cullMode: "none" },
+                // 地形に隠れる粒子を除くため、シーンの深度に対してテストする。
+                depthStencil: target.depth_stencil_format === null ? undefined : {
+                    format: target.depth_stencil_format, depthWriteEnabled: rid, depthCompare: "less-equal",
+                },
+                multisample: { count: target.sample_count },
+            } );
+            const uniform = this.device.createBuffer( {
+                size: this.draw_data.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST } );
+            const bind_group = this.device.createBindGroup( {
+                layout: pipeline.getBindGroupLayout( 0 ),
+                entries: [
+                    { binding: 0, resource: { buffer: uniform } },
+                    { binding: 1, resource: { buffer: this.alive } },
+                ],
+            } );
+            entry = { pipeline, bind_group, uniform };
+            this.pipelines.set( key, entry );
+            return entry;
+        }
+    }
+
+
+    if ( !navigator.gpu ) {
+        showError( "WebGPU is not available in this browser. This sample needs a WebGPU-enabled browser." );
+    }
+    else {
+        const cloudApi = new mapray.cloud.CloudApiV2( {
+            tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+            token: "<your access token here>"
+        } );
+
+        // backend オプションは StandardUIViewer から mapray.Viewer に渡される。
+        const uiviewer = new maprayui.StandardUIViewer( "mapray-container", {
+            dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() ),
+            backend: "webgpu"
+        } );
+        const viewer = uiviewer.viewer;
+
+        const layer = new FlowFieldLayer( ORIGIN );
+        viewer.addGpuLayer( layer );
+
+        viewer.init_promise.then( () => {
+            // カメラを動かすドラッグと区別するため、押した位置と離した位置が近いときだけピックする。
+            const canvas = viewer.canvas_element;
+            let press = null;
+            canvas.addEventListener( "mousedown", e => { press = e.button === 0 ? [ e.clientX, e.clientY ] : null; } );
+            canvas.addEventListener( "mouseup", e => {
+                if ( press === null || Math.hypot( e.clientX - press[0], e.clientY - press[1] ) > 4 ) return;
+                press = null;
+                // pick() の座標はキャンバスの左上を原点とする CSS ピクセルで指定する。
+                const rect = canvas.getBoundingClientRect();
+                const result = viewer.pick( [ e.clientX - rect.left, e.clientY - rect.top ] );
+                if ( result && result.category === mapray.Viewer.Category.GPU_LAYER && result.gpu_layer === layer ) {
+                    const geo = new mapray.GeoPoint().setFromGocs( result.position );
+                    message.textContent = "Picked a particle of the GPU layer: " + result.distance.toFixed( 0 ) + " m from the camera, " +
+                        "lon " + geo.longitude.toFixed( 5 ) + " lat " + geo.latitude.toFixed( 5 ) + " alt " + geo.altitude.toFixed( 1 ) + " m " +
+                        "(the layer is returned, not which particle)";
+                }
+                else {
+                    message.textContent = "Picked: " + ( result ? result.category : "nothing" );
+                }
+            } );
+        } ).catch( error => showError( "Failed to start WebGPU: " + error.message ) );
+
+        uiviewer.setCameraPosition( {
+            longitude: 139.7671,
+            latitude: 35.6667,
+            height: 1300
+        } );
+
+        uiviewer.setLookAtPosition( {
+            longitude: 139.7671,
+            latitude: 35.6812,
+            height: 60
+        } );
+    }
+</script>

@@ -1,8 +1,11 @@
+import GpuBuffer from "./gpu/GpuBuffer";
 import GLEnv from "./GLEnv";
 
 
 /**
  * メッシュ用のバッファ
+ *
+ * @internal
  */
 class MeshBuffer {
 
@@ -19,27 +22,30 @@ class MeshBuffer {
     {
         this._glenv = glenv;
 
-        // VBO を生成
-        const     gl = glenv.context;
-        const target = MeshBuffer._getBindingPoint( gl, options?.target );
-        const    vbo = gl.createBuffer();
+        const usage = ( options?.target === MeshBuffer.Target.INDEX )
+            ? GpuBuffer.Usage.INDEX
+            : GpuBuffer.Usage.VERTEX;
+        const view = ( src instanceof ArrayBuffer ) ? new Uint8Array( src ) : src;
 
-        if ( vbo === null ) {
-            throw new Error( "Failed to create buffer" );
-        }
-
-        gl.bindBuffer( target, vbo );
-        gl.bufferData( target, src, gl.STATIC_DRAW );
-        gl.bindBuffer( target, null );
-
-        this._handle = vbo;
+        // 分割数が 0 などで空のメッシュも作れるように、空のデータにも最小の確保をする (GpuBuffer は 0 バイトを拒む)
+        this._buffer = glenv.device.createBuffer(
+            GpuBuffer.alignedByteSize( Math.max( view.byteLength, 1 ) ), usage );
+        this._buffer.write( view );
+        this._byte_size = view.byteLength;
     }
 
 
+    /** バッファ */
+    get buffer(): GpuBuffer { return this._buffer; }
+
+
     /**
-     * バッファのハンドル
+     * 生成時に渡したデータのバイト数
+     *
+     * GPU 上の確保は {@link buffer} の `byte_size` (4 の倍数へ切り上げた値) である。
+     * {@link dispose} 後は 0 を返す。
      */
-    get handle(): WebGLBuffer { return this._handle; }
+    get byte_size(): number { return this._byte_size; }
 
 
     /**
@@ -47,40 +53,31 @@ class MeshBuffer {
      */
     dispose(): void
     {
-        const gl = this._glenv.context;
-        gl.deleteBuffer( this._handle );
-
-        // this へのアクセスは最後なので問題なし
-        // @ts-ignore
-        this._handle = null;
-    }
-
-
-    private static _getBindingPoint( gl:     WebGL2RenderingContext,
-                                     target: MeshBuffer.Target = MeshBuffer.Target.ATTRIBUTE ): GLenum
-    {
-        switch ( target ) {
-        case MeshBuffer.Target.ATTRIBUTE: return gl.ARRAY_BUFFER;
-        case MeshBuffer.Target.INDEX:     return gl.ELEMENT_ARRAY_BUFFER;
-        }
+        this._buffer.destroy();
+        this._byte_size = 0;
     }
 
 
     private readonly _glenv:  GLEnv;
-    private readonly _handle: WebGLBuffer;
+    private readonly _buffer: GpuBuffer;
+
+    /** 渡したデータのバイト数 */
+    private _byte_size: number;
 
 }
 
 
 /**
- * [[MeshBuffer.constructor]] に与えるオプションの型
+ * {@link MeshBuffer.constructor} に与えるオプションの型
+ *
+ * @internal
  */
 export interface Option {
 
     /**
      * バッファの使用目的
      *
-     * @defaultValue [[Target.ATTRIBUTE]]
+     * @defaultValue {@link Target.ATTRIBUTE}
      */
     target?: MeshBuffer.Target;
 
@@ -91,6 +88,8 @@ namespace MeshBuffer {
 
 /**
  * バッファの使用目的の型
+ *
+ * @internal
  */
 export const enum Target {
 

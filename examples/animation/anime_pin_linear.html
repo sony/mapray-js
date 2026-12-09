@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Multiple animations</title>
+    <meta property="og:description" content="Multiple animations on the same entity" />
+    <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+    <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+    <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+    <style>
+        body {margin: 0; padding: 0;}
+        html, body, div#mapray-container { height: 100%; }
+    </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+</body>
+</html>
+
+<script>
+    class AnimationView extends maprayui.StandardUIViewer {
+        constructor(container, options) {
+        super(container, options);
+
+            this.updater = new mapray.animation.Updater();
+            this.is_animation_start = false;
+            this.total_time = 0;
+
+            this.createCurve();
+            this.AddEntity();
+        }
+
+        onUpdateFrame(delta_time) {
+            super.onUpdateFrame(delta_time);
+
+            if (this.is_animation_start) {
+                // 経過時間の更新
+                this.total_time += delta_time;
+
+                // Updaterに時間を投げる
+                this.updater.update(mapray.animation.Time.fromNumber(this.total_time));
+
+                if (this.total_time > 10.0) {
+                    this.total_time = 0.0;
+                }
+            }
+        }
+
+        // キーフレームデータの作成
+        createCurve() {
+            var keyframes1 = [];
+            var keyframes2 = [];
+
+            this.curve1 = new mapray.animation.KFLinearCurve(mapray.animation.Type.find("number"));
+            this.curve2 = new mapray.animation.KFLinearCurve(mapray.animation.Type.find("vector3"));
+
+            // キーフレームデータの作成
+            keyframes1.push(mapray.animation.Time.fromNumber(0));
+            keyframes1.push(5.0);
+            keyframes1.push(mapray.animation.Time.fromNumber(10));
+            keyframes1.push(40.0);
+            this.curve1.setKeyFrames(keyframes1);
+
+            keyframes2.push(mapray.animation.Time.fromNumber(0));
+            keyframes2.push(mapray.GeoMath.createVector3([0, 1.0, 0]));
+            keyframes2.push(mapray.animation.Time.fromNumber(1));
+            keyframes2.push(mapray.GeoMath.createVector3([0, 0, 1.0]));
+            keyframes2.push(mapray.animation.Time.fromNumber(2));
+            keyframes2.push(mapray.GeoMath.createVector3([1.0, 0, 0]));
+
+            for (let t = 0; t <= 5; ++t) {
+                keyframes2.push(mapray.animation.Time.fromNumber(2.5 + t));
+                keyframes2.push(mapray.GeoMath.createVector3([1.0, 1.0, 1.0]));
+                keyframes2.push(mapray.animation.Time.fromNumber(3 + t));
+                keyframes2.push(mapray.GeoMath.createVector3([1.0, 0, 0]));
+            }
+
+            this.curve2.setKeyFrames(keyframes2);
+
+            // 経過時間の初期化
+            this.total_time = 0;
+        }
+
+        // Entityの設定
+        AddEntity() {
+            // 文字のエンティティを作成
+            var font_entity = new mapray.TextEntity(this.viewer.scene);
+
+            // 新宿駅付近
+            var font_point = new mapray.GeoPoint(139.699985, 35.690777, 100);
+
+            font_entity.setColor([0, 0, 0]);
+            font_entity.setFontSize(50);
+            font_entity.setText("Shinjuku");
+            font_entity.setPosition(font_point);
+
+            // エンティティをシーンに追加
+            this.viewer.scene.addEntity(font_entity);
+
+
+            // ピンのエンティティを作成
+            var pin_entity = new mapray.PinEntity(this.viewer.scene);
+
+            // 新宿駅付近
+            var pin_point = new mapray.GeoPoint(139.699985, 35.690777, 100)
+
+            // ピンを追加
+            pin_entity.setSize([40, 40]);
+            pin_entity.setBGColor([1, 0, 0]);
+            pin_entity.setPosition(pin_point);
+
+            // エンティティをシーンに追加
+            this.viewer.scene.addEntity(pin_entity);
+
+            this.pin_entity = pin_entity;
+
+            // UpdaterにBindingBlockを紐づける
+            this.pin_entity.animation.bind("size", this.updater, this.curve1);
+            this.pin_entity.animation.bind("bg_color", this.updater, this.curve2);
+
+            // Animation開始
+            this.is_animation_start = true;
+        }
+    }
+
+    const cloudApi = new mapray.cloud.CloudApiV2({
+        tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+        token: "<your access token here>"
+    });
+
+    // The StandardUIView in the ui package includes mouse-based camera manipulation.
+    var uiviewer = new AnimationView( "mapray-container", { 
+        dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() )
+    } );
+
+    var lookat_position = new mapray.GeoPoint(139.69685, 35.689777, 100.0);
+    var mlocs_to_gocs = lookat_position.getMlocsToGocsMatrix( mapray.GeoMath.createMatrix() );
+    var cam_pos = mapray.GeoMath.createVector3([0, -2000, 500]);
+    var cam_pos_gocs = mapray.GeoMath.transformPosition_A(mlocs_to_gocs, cam_pos, mapray.GeoMath.createVector3() );
+    var cam_pos_iscs = new mapray.GeoPoint().setFromGocs(cam_pos_gocs);
+
+    uiviewer.setCameraPosition({
+        longitude: cam_pos_iscs.longitude,
+        latitude: cam_pos_iscs.latitude,
+        height: cam_pos_iscs.altitude
+    });
+
+    uiviewer.setLookAtPosition({
+        longitude: lookat_position.longitude,
+        latitude:  lookat_position.latitude,
+        height: lookat_position.height
+    });
+
+</script>

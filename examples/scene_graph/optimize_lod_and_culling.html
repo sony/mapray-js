@@ -1,0 +1,497 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Thousands of glTF cars on a road grid</title>
+  <meta property="og:description" content="Up to 10,000 glTF cars drawn as GPU instances on a city grid: a detailed concept car near the camera, three simplified versions farther away and a point beyond, with the LOD levels and culling switched on and off" />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body { margin: 0; padding: 0; font-family: sans-serif; }
+    html, body { height: 100%; }
+    div#mapray-container { height: calc(100% - 190px); }
+    div#panel {
+        display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px;
+        background-color: #E0E0E0; border-top: solid 1px #000000; padding: 8px;
+        font-size: 13px;
+    }
+    div#panel label { display: inline-flex; align-items: center; gap: 4px; }
+    pre#code {
+        flex-basis: 100%; margin: 0; padding: 6px 8px; background-color: #202020; color: #E0F0C0;
+        font-size: 12px; line-height: 1.4; border-radius: 3px; overflow-x: auto;
+    }
+    div#status { flex-basis: 100%; font-family: monospace; font-size: 12px; }
+    div#credit { flex-basis: 100%; font-size: 11px; color: #404040; }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+
+<div id="panel">
+  <label>Cars <input id="count" type="range" min="100" max="10000" step="100" value="2000"> <span id="count_value">2000</span></label>
+  <label><input id="night" type="checkbox"> Night</label>
+  <label><input id="shadow" type="checkbox"> Shadow</label>
+  <label><input id="lod" type="checkbox" checked> LOD levels</label>
+  <label><input id="tint" type="checkbox"> Tint the simplified levels</label>
+  <label>LOD factor <input id="lod_factor" type="range" min="0.25" max="8" step="0.25" value="1"> <span id="lod_factor_value">1</span></label>
+  <label><input id="culling" type="checkbox" checked> Culling</label>
+  <pre id="code">// pick a control to see the call it makes</pre>
+  <div id="status">loading the model...</div>
+  <div id="credit">
+    Model: Car Concept (213,347 triangles) by Eric Chadwick, &copy; 2024 Darmstadt Graphics Group GmbH,
+    <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a>, Khronos and 3D Commerce logos &copy; Khronos Group, from
+    <a href="https://github.com/KhronosGroup/glTF-Sample-Assets">Khronos glTF Sample Assets</a>.
+    Fetched from GitHub at run time (about 12 MB).
+    Simplified levels (3,916, 1,101 and 243 triangles) and the box drawn as a point (12 triangles), made from the same model with
+    <code>examples/data/car-concept-lod/make-lod.mjs</code> using meshoptimizer.
+  </div>
+</div>
+
+<script>
+const ACCESS_TOKEN = "<your access token here>";
+
+const KHRONOS_BASE = "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/8f492390ddc7a2ae221a1369ef560589cf8c70fb/Models";
+
+// 近くで描く詳細なモデル (メートル単位、+Y 上・+Z 前)
+const MODEL = {
+    url:    `${KHRONOS_BASE}/CarConcept/glTF/CarConcept.gltf`,
+    ground: 0,         // 車輪の底 (モデル座標系)。この分だけ持ち上げて接地させる
+    front:  2.417,     // 車首と車尾の端 (モデル座標系の Z)
+    back:   -1.940,
+    height: 1.149,
+};
+
+// 簡略版のレベル。詳細なモデルと同じモデル座標系で作ってあるので、そのまま重なる。
+// geometric_error (m) は make-lod.mjs が出す簡略化の誤差。誤差が許容誤差 (lod_factor 画素) 以下に見える距離から切り替わる
+const LOD_MODELS = [
+    { url: "../data/car-concept-lod/car_concept_lod1.glb", geometric_error: 0.07, tint: [ 1.0, 0.45, 0.0, 1 ] },
+    { url: "../data/car-concept-lod/car_concept_lod2.glb", geometric_error: 0.18, tint: [ 0.9, 0.9, 0.0, 1 ] },
+    { url: "../data/car-concept-lod/car_concept_lod3.glb", geometric_error: 0.30, tint: [ 0.0, 0.8, 0.3, 1 ] },
+];
+
+// 最も遠いレベルでは、lod1 と同じ面積に見える箱 (2.36 × 0.90 × 3.53 m) を点として描く。
+// 幾何誤差 1 m なので、車の全長が約 4.4 画素 (4.36 m / 1 m × lod_factor) より小さく見える所から切り替わる
+const POINT_MODEL = { url: "../data/car-concept-lod/car_concept_point.glb", geometric_error: 1, tint: [ 0.2, 0.5, 1.0, 1 ] };
+const POINT_PIXELS = 2;     // 点の幅の下限 (Pixels)
+const POINT_WIDTH = 2.36;   // 箱の幅 (m)
+const POINT_MAX_SCALE = 8;  // 箱を広げる上限の倍率。カリングの余白を有限にするため
+const POINT_EXTENT = 2.50;  // 箱の頂点のモデル原点からの最大距離 (m)
+
+const LIFT = -MODEL.ground;
+
+const MAX_CARS = 10000;
+const SPACING = 120;   // 道路の間隔 (m)
+const HALF_ROADS = 8;  // 中心から片側の道路の本数
+const LANE = 4;        // 車線の中心線からの右へのずれ (m)
+const TURN_RADIUS = 8; // 交差点の右左折の半径 (m)
+const TURN_PROB = 0.35;
+const HALF_PI = Math.PI / 2;
+
+
+// 0 = 北, 1 = 東, 2 = 南, 3 = 西
+const DIR_FX = [ 0, 1, 0, -1 ];
+const DIR_FY = [ 1, 0, -1, 0 ];
+const DIR_RX = [ 1, 0, -1, 0 ];
+const DIR_RY = [ 0, -1, 0, 1 ];
+// 曲がった先の進行軸で座標が増える向きかどうか (交差点番号の上限判定に使う)
+const DIR_SIGN = [ 1, 1, -1, -1 ];
+
+const GRID_CENTER = new mapray.GeoPoint( 139.7690, 35.6800, 0 );
+
+const car_x = new Float32Array( MAX_CARS );
+const car_y = new Float32Array( MAX_CARS );
+const car_heading = new Float32Array( MAX_CARS );
+const car_speed = new Float32Array( MAX_CARS );
+const car_dir = new Int8Array( MAX_CARS );
+const car_action = new Int8Array( MAX_CARS );      // 次の交差点でどうするか (0 直進 / +1 右 / -1 左)
+const car_event = new Float32Array( MAX_CARS );    // その動作を始めるまでの残り距離 (m)
+const car_turn = new Float32Array( MAX_CARS );     // 旋回の残り角 (符号付きラジアン、0 は直進中)
+
+const car_transforms = new Float32Array( MAX_CARS * 16 );
+
+let car_group = null;
+// 詳細なモデルの後ろに足すレベル
+let lod_levels = [];
+// 簡略版のレベルの材質 (塗り分けの切り替えで色を変える)、その元の色と塗り分けの色
+let lod_materials = [];
+let car_count = 0;
+let car_view = null;
+
+
+/** 車が乗っている道路の番号 */
+function roadIndex( i )
+{
+    const dir = car_dir[i];
+    return ( dir === 0 || dir === 2 )
+        ? Math.round( ( car_x[i] - LANE * DIR_RX[dir] ) / SPACING )
+        : Math.round( ( car_y[i] - LANE * DIR_RY[dir] ) / SPACING );
+}
+
+
+/** 次の交差点での動作と、それを始めるまでの距離を決める */
+function planNext( i )
+{
+    const dir = car_dir[i];
+    const u = DIR_FX[dir] * car_x[i] + DIR_FY[dir] * car_y[i];
+    const cross = Math.floor( u / SPACING ) + 1;
+    const road = roadIndex( i );
+
+    // 直進も右左折も、その先の道路が格子の外に出るものは選べない
+    const can_straight = cross + 1 <= HALF_ROADS;
+    const can_right = DIR_SIGN[( dir + 1 ) % 4] * road <= HALF_ROADS - 1;
+    const can_left  = DIR_SIGN[( dir + 3 ) % 4] * road <= HALF_ROADS - 1;
+
+    let action = 0;
+    if ( !can_straight || Math.random() < TURN_PROB ) {
+        if ( can_right && can_left ) action = Math.random() < 0.5 ? 1 : -1;
+        else if ( can_right ) action = 1;
+        else if ( can_left ) action = -1;
+    }
+    car_action[i] = action;
+    // 右折は交差点の手前 LANE + 半径、左折は対向車線の分だけ奥から弧を始める
+    car_event[i] = ( action === 0 ? cross * SPACING
+                                  : cross * SPACING - action * LANE - TURN_RADIUS ) - u;
+}
+
+
+function resetCars()
+{
+    for ( let i = 0; i < MAX_CARS; ++i ) {
+        const dir = Math.floor( Math.random() * 4 );
+        const road = Math.floor( Math.random() * ( 2 * HALF_ROADS + 1 ) ) - HALF_ROADS;
+        // 最外周の交差点より内側から始める (そこを越えると曲がる先の道路が無い)
+        const along = ( Math.random() * 2 - 1 ) * SPACING * ( HALF_ROADS - 1 );
+        car_dir[i] = dir;
+        car_heading[i] = dir * HALF_PI;
+        car_speed[i] = 8 + Math.random() * 8;
+        car_turn[i] = 0;
+        if ( dir === 0 || dir === 2 ) {
+            car_x[i] = road * SPACING + LANE * DIR_RX[dir];
+            car_y[i] = along;
+        }
+        else {
+            car_x[i] = along;
+            car_y[i] = road * SPACING + LANE * DIR_RY[dir];
+        }
+        planNext( i );
+        // 弧の始点を過ぎた所に置いた車は最初の交差点を直進させる。負の距離から弧を始めると横へ跳ぶ
+        if ( car_event[i] < 0 ) {
+            car_event[i] += car_action[i] * LANE + TURN_RADIUS;
+            car_action[i] = 0;
+        }
+    }
+}
+
+
+function updateCars( delta_time )
+{
+    for ( let i = 0; i < car_count; ++i ) {
+        const d = car_speed[i] * delta_time;
+
+        if ( car_turn[i] !== 0 ) {
+            const rate = Math.sign( car_turn[i] ) * d / TURN_RADIUS;
+            const step = Math.abs( rate ) >= Math.abs( car_turn[i] ) ? car_turn[i] : rate;
+            // 弧の中点の向きで進めて、折れ線が弧から内側へずれるのを抑える
+            car_heading[i] += step / 2;
+            car_x[i] += Math.sin( car_heading[i] ) * d;
+            car_y[i] += Math.cos( car_heading[i] ) * d;
+            car_heading[i] += step / 2;
+            car_turn[i] -= step;
+
+            if ( car_turn[i] === 0 ) {
+                const dir = ( car_dir[i] + ( step > 0 ? 1 : 3 ) ) % 4;
+                car_dir[i] = dir;
+                car_heading[i] = dir * HALF_PI;
+                // 弧の積分誤差を残さないよう、曲がった先の車線へ丸め戻す
+                if ( dir === 0 || dir === 2 ) {
+                    car_x[i] = Math.round( ( car_x[i] - LANE * DIR_RX[dir] ) / SPACING ) * SPACING + LANE * DIR_RX[dir];
+                }
+                else {
+                    car_y[i] = Math.round( ( car_y[i] - LANE * DIR_RY[dir] ) / SPACING ) * SPACING + LANE * DIR_RY[dir];
+                }
+                planNext( i );
+            }
+        }
+        else {
+            const dir = car_dir[i];
+            car_x[i] += DIR_FX[dir] * d;
+            car_y[i] += DIR_FY[dir] * d;
+            car_event[i] -= d;
+            if ( car_event[i] <= 0 ) {
+                if ( car_action[i] === 0 ) planNext( i );
+                else car_turn[i] = car_action[i] * HALF_PI;
+            }
+        }
+    }
+}
+
+
+function writeTransforms()
+{
+    for ( let i = 0; i < car_count; ++i ) {
+        const h = car_heading[i];
+        const c = Math.cos( h );
+        const s = Math.sin( h );
+        const o = i * 16;
+        // glTF の座標系 (+Y 上・+Z 前) を回して、ノードの座標系で車首を heading に向ける
+        car_transforms[o]     = -c;  car_transforms[o + 1] = s;
+        car_transforms[o + 6] = 1;
+        car_transforms[o + 8] = s;   car_transforms[o + 9] = c;
+        car_transforms[o + 12] = car_x[i];
+        car_transforms[o + 13] = car_y[i];
+    }
+    car_group.setInstanceTransforms( 0, car_view );
+}
+
+
+/** 描画するインスタンス数を決め直す。書き込む範囲だけを渡すビューも作り直す */
+function setCarCount( n )
+{
+    car_count = n;
+    car_view = car_transforms.subarray( 0, n * 16 );
+    car_group.setCount( n );
+}
+
+
+// URL に ?backend=webgpu を付けると、同じフックの WGSL 版を使って描画する。
+const BACKEND = new URLSearchParams( location.search ).get( "backend" ) === "webgpu" ? mapray.Viewer.Backend.WEBGPU : mapray.Viewer.Backend.WEBGL2;
+
+const cloudApi = new mapray.cloud.CloudApiV2({
+    tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+    token: ACCESS_TOKEN,
+});
+
+const ui = {
+    count:       document.getElementById( "count" ),
+    count_value: document.getElementById( "count_value" ),
+    night:       document.getElementById( "night" ),
+    shadow:      document.getElementById( "shadow" ),
+    lod:         document.getElementById( "lod" ),
+    tint:        document.getElementById( "tint" ),
+    lod_factor:  document.getElementById( "lod_factor" ),
+    lod_factor_value: document.getElementById( "lod_factor_value" ),
+    culling:     document.getElementById( "culling" ),
+    code:        document.getElementById( "code" ),
+    status:      document.getElementById( "status" ),
+};
+
+
+class TrafficViewer extends maprayui.StandardUIViewer {
+
+    constructor( container )
+    {
+        // Atmosphere が無いと太陽と PBR のライティングが効かない
+        super( container, {
+            dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() ),
+            backend: BACKEND,
+            atmosphere: new mapray.Atmosphere(),
+        } );
+        this.frames = 0;
+        this.fps_time = 0;
+        this.fps = 0;
+    }
+
+    onUpdateFrame( delta_time )
+    {
+        super.onUpdateFrame( delta_time );
+
+        this.frames += 1;
+        this.fps_time += delta_time;
+        if ( this.fps_time >= 0.5 ) {
+            this.fps = this.frames / this.fps_time;
+            this.frames = 0;
+            this.fps_time = 0;
+        }
+
+        if ( car_group === null ) return;
+        updateCars( Math.min( delta_time, 0.1 ) );
+        writeTransforms();
+        ui.status.textContent = `cars ${car_count}  fps ${this.fps.toFixed( 1 )}  ` + levelDistances();
+    }
+}
+
+const viewer = new TrafficViewer( "mapray-container" );
+viewer.viewer.render_effects.setHDRMode( mapray.RenderEffects.HDRMode.ON );
+
+const scene = viewer.viewer.scene;
+
+const anchor = new mapray.GeospatialAnchor();
+anchor.setPosition( GRID_CENTER );
+anchor.setAltitudeMode( mapray.AltitudeMode.CLAMP );
+scene.addNode( anchor );
+
+viewer.setCameraPosition( { longitude: GRID_CENTER.longitude, latitude: GRID_CENTER.latitude - 0.0050, height: 300 } );
+viewer.setLookAtPosition( { longitude: GRID_CENTER.longitude, latitude: GRID_CENTER.latitude, height: 0 } );
+
+
+/** 仰角・方位 (北基準時計回り、度) からグリッド中心での GOCS 方向ベクトル */
+function sunDirection( elevation_deg, azimuth_deg )
+{
+    const DEG = Math.PI / 180;
+    const phi = GRID_CENTER.latitude * DEG;
+    const lambda = GRID_CENTER.longitude * DEG;
+    const up    = [ Math.cos( phi ) * Math.cos( lambda ), Math.cos( phi ) * Math.sin( lambda ), Math.sin( phi ) ];
+    const east  = [ -Math.sin( lambda ), Math.cos( lambda ), 0 ];
+    const north = [ -Math.sin( phi ) * Math.cos( lambda ), -Math.sin( phi ) * Math.sin( lambda ), Math.cos( phi ) ];
+    const el = elevation_deg * DEG;
+    const az = azimuth_deg * DEG;
+    const dir = mapray.GeoMath.createVector3();
+    for ( let i = 0; i < 3; ++i ) {
+        dir[i] = Math.cos( el ) * Math.sin( az ) * east[i]
+               + Math.cos( el ) * Math.cos( az ) * north[i]
+               + Math.sin( el ) * up[i];
+    }
+    return mapray.GeoMath.normalize3( dir, dir );
+}
+
+
+function applyNight()
+{
+    const night = ui.night.checked;
+    viewer.viewer.sun.setSunDirection( night ? sunDirection( -12, 330 ) : sunDirection( 40, 140 ) );
+}
+
+
+
+
+function showCode( text )
+{
+    ui.code.textContent = text;
+}
+
+
+/** 簡略版と点のレベルを付け外しする。外すと距離に関係なく全部の車を詳細なモデルで描く */
+function applyLod()
+{
+    if ( car_group === null ) return;
+    if ( ui.lod.checked && car_group.levels.length === 1 ) {
+        for ( const level of lod_levels ) car_group.addLevel( level );
+    }
+    else if ( !ui.lod.checked && car_group.levels.length > 1 ) {
+        for ( let i = car_group.levels.length - 1; i >= 1; --i ) car_group.removeLevel( i );
+    }
+    showCode( ui.lod.checked
+        ? "for ( const level of lod_levels ) car_group.addLevel( level );  // geometric_error "
+          + lod_levels.map( level => level.geometric_error ).join( ", " ) + " m: lod1, lod2, lod3, point"
+        : "for ( let i = car_group.levels.length - 1; i >= 1; --i ) car_group.removeLevel( i );  // every car is drawn with the detailed model" );
+}
+
+
+function applyTint()
+{
+    for ( const { material, color, tint } of lod_materials ) material.setBaseColor( ui.tint.checked ? tint : color );
+    showCode( "for ( const part of level.parts ) part.material.setBaseColor( "
+              + ( ui.tint.checked ? "level_color" : "original_color" ) + " );" );
+}
+
+
+/**
+ * 各レベルに切り替わる距離 (m)。レベル i は δ_i · K / D ≤ lod_factor で選ばれるので D = δ_i · K / lod_factor。
+ * D はカメラから車の外接球の表面までの距離、K は焦点距離 (描画バッファの対角の画素数 / (2 tan(対角の画角 / 2)))
+ */
+function levelDistances()
+{
+    const canvas = viewer.viewer.canvas_element;
+    const K = Math.hypot( canvas.width, canvas.height ) / ( 2 * Math.tan( viewer.viewer.camera.fov * Math.PI / 360 ) );
+    const levels = car_group.levels;
+    if ( levels.length === 1 ) return "LOD off";
+    const names = [ ...LOD_MODELS.map( ( model, i ) => `lod${i + 1}` ), "point" ];
+    return "level from (m): " + levels.slice( 1 ).map( ( level, i ) =>
+        `${names[i]} ${Math.round( level.geometric_error * K / scene.lod_factor )}` ).join( "  " );
+}
+
+
+function applyLodFactor()
+{
+    const factor = Number( ui.lod_factor.value );
+    ui.lod_factor_value.textContent = String( factor );
+    scene.setLodFactor( factor );
+    showCode( "viewer.scene.setLodFactor( " + factor + " );  // larger: coarser levels from nearer" );
+}
+
+
+function applyCulling()
+{
+    scene.setCulling( ui.culling.checked );
+    showCode( "viewer.scene.setCulling( " + ui.culling.checked + " );  // false: draw instances outside the view too" );
+}
+
+
+async function loadTraffic()
+{
+    const asset = new mapray.ModelAsset( scene, MODEL.url );
+    const lods = LOD_MODELS.map( model => new mapray.ModelAsset( scene, model.url ) );
+    const point = new mapray.ModelAsset( scene, POINT_MODEL.url );
+    await Promise.all( [ asset.load(), point.load(), ...lods.map( lod => lod.load() ) ] );
+
+    lod_levels = LOD_MODELS.map( ( model, i ) => ( { geometric_error: model.geometric_error, parts: lods[i].createParts() } ) );
+    // screen_error は車の外接球の半径 (shape_radius m) が画面で何画素に見えるか。箱をモデル原点から広げて、幅を POINT_PIXELS 画素以上に保つ
+    const point_hook = new mapray.MaterialHook( {
+        vertex_glsl: `
+            void materialVertexMesh( inout VertexInputs v ) {
+                float pixels_per_meter = v.screen_error / shape_radius;
+                v.position *= clamp( point_pixels / ( pixels_per_meter * point_width ), 1.0, point_max_scale );
+            }`,
+        vertex_wgsl: `
+            fn materialVertexMesh( v : ptr<function, VertexInputs> ) {
+                let pixels_per_meter = (*v).screen_error / u_hook.shape_radius;
+                (*v).position *= clamp( u_hook.point_pixels / ( pixels_per_meter * u_hook.point_width ), 1.0, u_hook.point_max_scale );
+            }`,
+    } );
+    point_hook.setFloat( "point_pixels", POINT_PIXELS );
+    point_hook.setFloat( "point_width", POINT_WIDTH );
+    point_hook.setFloat( "point_max_scale", POINT_MAX_SCALE );
+    lod_levels.push( { geometric_error: POINT_MODEL.geometric_error,
+                       parts: point.createParts( { material_hook: point_hook, cast_shadows: false } ),
+                       bounds_margin: ( POINT_MAX_SCALE - 1 ) * POINT_EXTENT } );
+
+    car_group = asset.createInstancedNode( MAX_CARS, { levels: lod_levels } );
+    point_hook.setFloat( "shape_radius", car_group.shape_sphere.radius );
+    anchor.addChild( car_group );
+
+    const tints = [ ...LOD_MODELS, POINT_MODEL ].map( model => model.tint );
+    lod_materials = lod_levels.flatMap( ( level, i ) => [ ...new Set( level.parts.map( part => part.material ) ) ]
+        .map( material => ( { material, color: [ ...material.base_color ], tint: tints[i] } ) ) );
+
+    const colors = new Float32Array( MAX_CARS * 4 );
+    for ( let i = 0; i < MAX_CARS; ++i ) {
+        const t = Math.random();
+        colors[i * 4] = 0.35 + 0.65 * t;
+        colors[i * 4 + 1] = 0.35 + 0.5 * Math.random();
+        colors[i * 4 + 2] = 0.35 + 0.65 * ( 1 - t );
+        colors[i * 4 + 3] = 1;
+    }
+    car_group.setInstanceColors( 0, colors );
+
+    for ( let i = 0; i < MAX_CARS; ++i ) {
+        car_transforms[i * 16 + 14] = LIFT;
+        car_transforms[i * 16 + 15] = 1;
+    }
+
+    resetCars();
+    setCarCount( Number( ui.count.value ) );
+    applyNight();
+}
+
+// WebGPU のデバイスが使えるようになってから、シーンのリソースを作る。
+viewer.viewer.init_promise.then( () => {
+    viewer.viewer.light_shadow?.setEnabled( ui.shadow.checked );
+    return loadTraffic();
+} ).catch( error => { ui.status.textContent = "load failed: " + error.message; } );
+
+ui.count.addEventListener( "input", () => {
+    ui.count_value.textContent = ui.count.value;
+    if ( car_group !== null ) setCarCount( Number( ui.count.value ) );
+} );
+ui.night.addEventListener( "change", applyNight );
+ui.tint.addEventListener( "change", applyTint );
+ui.shadow.addEventListener( "change", () => { viewer.viewer.light_shadow?.setEnabled( ui.shadow.checked ); } );
+ui.lod.addEventListener( "change", applyLod );
+ui.lod_factor.addEventListener( "input", applyLodFactor );
+ui.culling.addEventListener( "change", applyCulling );
+</script>
+</body>
+</html>

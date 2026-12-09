@@ -1,0 +1,726 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Stylized materials on 3D Tiles</title>
+  <meta property="og:description" content="MaterialHooks on untextured PLATEAU 3D Tiles: a sci-fi city, cel shading with colored blocks and hard cast shadows, comic ink, and falling terminal glyphs." />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body { margin: 0; padding: 0; font-family: sans-serif; }
+    html, body { height: 100%; }
+    div#mapray-container { height: calc(100% - 250px); }
+    div#panel {
+        display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px;
+        background-color: #E0E0E0; border-top: solid 1px #000000; padding: 8px;
+        font-size: 13px; height: 234px; box-sizing: border-box; overflow-y: auto;
+    }
+    div#panel label { display: inline-flex; align-items: center; gap: 4px; }
+    div.controls { display: contents; }
+    div.controls[hidden] { display: none; }
+    pre#code {
+        flex-basis: 100%; margin: 0; padding: 6px 8px; background-color: #202020; color: #E0F0C0;
+        font-size: 12px; line-height: 1.4; border-radius: 3px; overflow-x: auto;
+    }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+
+<div id="panel">
+  <p id="status" role="alert" hidden></p>
+  <label><input id="enabled" type="checkbox" checked> Hook</label>
+  <label>Style
+    <select id="style">
+      <option value="scifi" selected>Sci-fi</option>
+      <option value="cel">Cel</option>
+      <option value="comic">Comic line</option>
+      <option value="terminal">Terminal</option>
+    </select>
+  </label>
+  <div id="controls_scifi" class="controls">
+    <label><input id="night" type="checkbox" checked> Night</label>
+    <label>Glow <input id="color" type="color" value="#20d0ff"></label>
+    <label>Floor lines every <input id="spacing" type="range" min="2" max="12" step="1" value="4"> <span id="spacing_value">4</span> m</label>
+    <label>Pulse <input id="speed" type="range" min="0" max="600" step="20" value="240"> <span id="speed_value">240</span> m/s</label>
+  </div>
+  <div id="controls_cel" class="controls" hidden>
+    <label><input id="cel_color" type="checkbox" checked> Color blocks</label>
+    <label>Shadow <input id="cel_shadow" type="color" value="#6c82e5"></label>
+    <label>Sky <input id="cel_sky" type="color" value="#0683ea"></label>
+    <label>Split <input id="cel_split" type="range" min="0.2" max="0.8" step="0.02" value="0.46"> <span id="cel_split_value">0.46</span></label>
+    <label>Sun <input id="cel_sun" type="range" min="0" max="1" step="0.01" value="0.47"> <span id="cel_sun_value">0.47</span></label>
+    <label><input id="cel_cast" type="checkbox" checked> Cast shadow</label>
+  </div>
+  <div id="controls_terminal" class="controls" hidden>
+    <label>Speed <input id="term_speed" type="range" min="0" max="3" step="0.1" value="1"> <span id="term_speed_value">1.0</span></label>
+    <label>Width <input id="term_width" type="range" min="0.6" max="4" step="0.1" value="1.2"> <span id="term_width_value">1.2</span> m</label>
+    <label>Opacity <input id="term_opacity" type="range" min="0.15" max="1" step="0.05" value="0.45"> <span id="term_opacity_value">0.45</span></label>
+  </div>
+  <div id="controls_comic" class="controls" hidden>
+    <label>Ink <input id="ink" type="range" min="0.4" max="2.5" step="0.05" value="1.15"> <span id="ink_value">1.15</span></label>
+    <label>Dots <input id="halftone" type="range" min="0" max="1" step="0.05" value="0.85"> <span id="halftone_value">0.85</span></label>
+    <label>Tone split <input id="split" type="range" min="-0.2" max="0.6" step="0.02" value="0.18"> <span id="split_value">0.18</span></label>
+  </div>
+  <span>Map data: <a href="https://maps.gsi.go.jp/development/ichiran.html">Geospatial Information Authority of Japan</a></span>
+  <pre id="code"></pre>
+</div>
+
+<script>
+const ACCESS_TOKEN = "<your access token here>";
+
+// Ellipsoidal height to elevation (geoid undulation around Tokyo).
+const GEOID_OFFSET = -37;
+
+// パルスの中心 (東京タワー)
+const CENTER = new mapray.GeoPoint( 139.7454, 35.6586, 0 );
+// パルスが広がって消えるまでの半径 (m)
+const PULSE_RANGE = 2500;
+
+const DEG = Math.PI / 180;
+const PHI = CENTER.latitude * DEG;
+const LAMBDA = CENTER.longitude * DEG;
+const UP    = [ Math.cos( PHI ) * Math.cos( LAMBDA ), Math.cos( PHI ) * Math.sin( LAMBDA ), Math.sin( PHI ) ];
+const EAST  = [ -Math.sin( LAMBDA ), Math.cos( LAMBDA ), 0 ];
+const NORTH = [ -Math.sin( PHI ) * Math.cos( LAMBDA ), -Math.sin( PHI ) * Math.sin( LAMBDA ), Math.cos( PHI ) ];
+const CENTER_GOCS = CENTER.getAsGocs( mapray.GeoMath.createVector3() );
+
+// materialVertexWorld で中心からの相対位置 (GOCS、m) を作り、custom0 で fragment へ渡す。
+// 3D Tiles の頂点はタイルごとに 0〜1 へ正規化されているので、メートルで扱える GOCS の差し込み口を使う。
+// 高さも m.altitude (fragment で GOCS の長さを float で求めるので 0.5 m ほど揺れ、細い線が点々に崩れる) ではなくこの差から取る。
+// vertical_offset で建物の足元は楕円体高 0 付近へ下がっているので、中心の高さ 0 からの上向きの成分がそのまま建物の高さになる
+const VERTEX = `
+void materialVertexWorld( inout VertexInputs v ) {
+    v.custom0.xyz = v.position - center;
+}`;
+
+// Same offset as the sci-fi vertex, shared by the stylized hooks.
+const WORLD_OFFSET = `
+void materialVertexWorld( inout VertexInputs v ) {
+    v.custom0.xyz = v.position - center;
+}`;
+
+// gridLine は整数の格子線までの近さ (線の上で 1)。fwidth で線の太さを画面のおよそ 1.5 ピクセルに保ち、
+// 遠くで線の間隔が 3 ピクセルを切ったら消す (面が線で埋まって白く飛ぶため)
+const FRAGMENT = `
+float gridLine( float x ) {
+    float w = fwidth( x );
+    float d = abs( fract( x + 0.5 ) - 0.5 );
+    return ( 1.0 - smoothstep( 0.0, w * 1.5, d ) ) * ( 1.0 - smoothstep( 0.15, 0.35, w ) );
+}
+
+void material( inout MaterialInputs m ) {
+    vec3 rel = m.custom0.xyz;
+    float height = dot( rel, axis_up );
+    float east = dot( rel, axis_east );
+    float north = dot( rel, axis_north );
+    float radius = length( vec2( east, north ) );
+
+    float roof = smoothstep( 0.75, 0.9, dot( m.normal, axis_up ) );
+
+    float floors = gridLine( height / line_spacing ) * ( 1.0 - roof );
+    float grid = max( gridLine( east / 20.0 ), gridLine( north / 20.0 ) ) * roof;
+
+    float front = mod( time * pulse_speed, pulse_range );
+    float fade = 1.0 - front / pulse_range;
+    float ring = exp( -abs( radius - front ) / 6.0 ) * fade;
+    float wake = ( radius < front ? exp( ( radius - front ) / 200.0 ) : 0.0 ) * fade;
+
+    float upper = smoothstep( 0.0, 250.0, height ) * ( 1.0 - roof );
+
+    m.baseColor.rgb = vec3( 0.02, 0.03, 0.05 );
+    m.metallic = 0.7;
+    m.roughness = 0.35;
+    m.emissive = glow_color * ( floors * ( 0.3 + 1.2 * wake ) + grid * 0.2 + upper * 0.08 + ring * 1.5 );
+}`;
+
+const VERTEX_WGSL = `
+fn materialVertexWorld( v : ptr<function, VertexInputs> ) {
+    (*v).custom0 = vec4<f32>( (*v).position - u_hook.center, (*v).custom0.w );
+}`;
+
+const FRAGMENT_WGSL = `
+fn gridLine( x : f32 ) -> f32 {
+    let w = fwidth( x );
+    let d = abs( fract( x + 0.5 ) - 0.5 );
+    return ( 1.0 - smoothstep( 0.0, w * 1.5, d ) ) * ( 1.0 - smoothstep( 0.15, 0.35, w ) );
+}
+
+fn material( m : ptr<function, MaterialInputs> ) {
+    let rel = (*m).custom0.xyz;
+    let height = dot( rel, u_hook.axis_up );
+    let east = dot( rel, u_hook.axis_east );
+    let north = dot( rel, u_hook.axis_north );
+    let radius = length( vec2<f32>( east, north ) );
+
+    let roof = smoothstep( 0.75, 0.9, dot( (*m).normal, u_hook.axis_up ) );
+
+    let floors = gridLine( height / u_hook.line_spacing ) * ( 1.0 - roof );
+    let grid = max( gridLine( east / 20.0 ), gridLine( north / 20.0 ) ) * roof;
+
+    let front = u_hook.time * u_hook.pulse_speed % u_hook.pulse_range;
+    let fade = 1.0 - front / u_hook.pulse_range;
+    let ring = exp( -abs( radius - front ) / 6.0 ) * fade;
+    let wake = select( 0.0, exp( ( radius - front ) / 200.0 ), radius < front ) * fade;
+
+    let upper = smoothstep( 0.0, 250.0, height ) * ( 1.0 - roof );
+
+    (*m).baseColor = vec4<f32>( vec3<f32>( 0.02, 0.03, 0.05 ), (*m).baseColor.a );
+    (*m).metallic = 0.7;
+    (*m).roughness = 0.35;
+    (*m).emissive = u_hook.glow_color * ( floors * ( 0.3 + 1.2 * wake ) + grid * 0.2 + upper * 0.08 + ring * 1.5 );
+}`;
+
+// Two flat tones per block: lit and shade. Each 60 m cell gets a palette color, and roofs go darker.
+// With Cast shadow on, materialFinal reads the engine's lit and shadowed values back and snaps to one of them.
+const CEL = `
+vec3 cel_hi;
+vec3 cel_lo;
+vec3 cel_shade;
+
+vec3 celDisplay( vec3 col, float k )
+{
+    if ( u_ldr_output ) return pow( col, vec3( 1.0 / 2.2 ) ) * k;
+    return mapray_display_to_scene( pow( col, vec3( 1.0 / 2.2 ) ) * k, col * k, u_display_to_scene );
+}
+
+vec3 celPalette( float east, float north )
+{
+    float id = floor( east / 60.0 ) + floor( north / 60.0 ) * 13.0;
+    float h = fract( sin( id * 43.7 ) * 12543.2 );
+    vec3 c = h < 0.2 ? vec3( 0.97, 0.92, 0.80 )
+           : h < 0.4 ? vec3( 0.95, 0.62, 0.52 )
+           : h < 0.6 ? vec3( 0.56, 0.78, 0.94 )
+           : h < 0.8 ? vec3( 0.66, 0.86, 0.72 )
+           :           vec3( 0.98, 0.84, 0.42 );
+    return pow( c, vec3( 2.2 ) );
+}
+
+void material( inout MaterialInputs m ) {
+    vec3 N = normalize( m.normal );
+    vec3 rel = m.custom0.xyz;
+    float east = dot( rel, axis_east );
+    float north = dot( rel, axis_north );
+    float ndl = dot( N, normalize( key_dir ) );
+    float w = max( fwidth( ndl ), 0.004 );
+    float lit = smoothstep( cel_split - w, cel_split + w, ndl );
+    float hl = smoothstep( 0.86 - w, 0.86 + w, ndl );
+    float roof = smoothstep( 0.75, 0.9, dot( N, axis_up ) );
+
+    vec3 pal = celPalette( east, north );
+    pal = mix( pal, mix( pal, vec3( 0.08 ), 0.6 ), roof );
+    vec3 albedo = max( m.baseColor.rgb * mix( vec3( 1.0 ), pal, cel_color ), vec3( 0.2 ) );
+    vec3 shade = albedo * shadow_tint;
+    vec3 col = mix( shade, albedo, lit );
+    vec3 top = mix( col, vec3( 0.95 ), hl * cel_spec );
+
+    m.metallic = 0.0;
+    m.roughness = 1.0;
+    m.occlusion = 1.0;
+    if ( cel_cast > 0.5 ) {
+        // The engine lights the baseColor with a constant normal, so lit = top and shadow = 0.5 * top.
+        cel_hi = celDisplay( top, 1.0 );
+        cel_lo = celDisplay( top, 0.5 );
+        cel_shade = celDisplay( shade, 1.0 );
+        m.baseColor.rgb = top;
+        m.emissive = vec3( 0.0 );
+        m.normal = flat_normal;
+    }
+    else {
+        m.baseColor.rgb = vec3( 0.0 );
+        m.emissive = mix( col * 0.6, vec3( 0.95 ), hl * cel_spec );
+    }
+}
+
+void materialFinal( inout FinalInputs f ) {
+    if ( cel_cast < 0.5 ) return;
+    bool is_lit = dot( f.color - 0.5 * ( cel_hi + cel_lo ), vec3( 1.0 ) ) > 0.0;
+    f.color = is_lit ? cel_hi : cel_shade;
+}
+`;
+
+// Glyphs are a 5x5 hash, not a font. Each column has its own falling head.
+const TERMINAL = `
+float termRand( vec2 s ) {
+    return fract( sin( dot( s, vec2( 12.9898, 78.233 ) ) ) * 43758.5453 );
+}
+
+float termChar( vec2 outer, vec2 inner ) {
+    vec2 margin = vec2( 0.22, 0.05 );
+    vec2 borders = step( margin, inner ) * step( margin, vec2( 1.0 ) - inner );
+    return step( 0.5, termRand( outer * 23.0 + floor( inner * 5.0 ) ) ) * borders.x * borders.y;
+}
+
+void material( inout MaterialInputs m ) {
+    vec3 N = normalize( m.normal );
+    vec3 rel = m.custom0.xyz;
+    float height = dot( rel, axis_up );
+    float roof = smoothstep( 0.75, 0.9, dot( N, axis_up ) );
+    vec3 wall = N - axis_up * dot( N, axis_up );
+    float along = dot( rel, normalize( cross( axis_up, wall ) + axis_east * 1e-4 ) );
+
+    float col_w = max( term_width, 0.2 );
+    vec2 st = vec2( along / col_w, height / ( col_w * 0.72 ) );
+    float col_i = floor( st.x );
+    float col_r = termRand( vec2( col_i, 0.0 ) );
+    float speed = mix( 5.0, 16.0, col_r ) * term_speed;
+    float head = -time * speed;
+    float span = mix( 14.0, 32.0, termRand( vec2( col_i, 2.0 ) ) );
+    float u = mod( floor( st.y ) - floor( head ), span );
+    float trail = 1.0 - smoothstep( span * 0.12, span * 0.82, u );
+    float lead = 1.0 - smoothstep( 0.0, 1.6, u );
+    vec2 cell = vec2( col_i, floor( st.y - head ) );
+    vec2 fpos = fract( st );
+    float glyph = termChar( cell, fpos );
+    float show = max( step( 0.28, termRand( cell ) ), step( u, 1.0 ) ) * step( 0.08, col_r );
+
+    vec3 tail = vec3( 0.10, 0.48, 0.20 );
+    vec3 tip = vec3( 0.82, 1.0, 0.90 );
+    vec3 col = mix( tail, tip, lead ) * glyph * trail * show;
+    float glow = max( 1.0 - dot( fpos - 0.5, fpos - 0.5 ) * 4.0, 0.0 );
+    col += vec3( 0.02, 0.16, 0.06 ) * glow * trail * show;
+
+    m.baseColor.rgb = vec3( 0.0 );
+    m.metallic = 0.0;
+    m.roughness = 1.0;
+    m.occlusion = 1.0;
+    m.emissive = roof > 0.5 ? vec3( 0.0 ) : col;
+}`;
+
+// Texture supplies brightness only. The ink color is a flat per block, then halftone and lines.
+const COMIC = `
+float gridLine( float x ) {
+    float w = fwidth( x );
+    float d = abs( fract( x + 0.5 ) - 0.5 );
+    return ( 1.0 - smoothstep( 0.0, w * 1.5, d ) ) * ( 1.0 - smoothstep( 0.15, 0.35, w ) );
+}
+
+vec3 popColor( float east, float north ) {
+    float id = floor( east / 70.0 ) + floor( north / 70.0 ) * 13.0;
+    float h = fract( sin( id * 43.7 ) * 12543.2 );
+    if ( h < 0.25 ) return vec3( 0.1, 0.85, 1.0 );
+    if ( h < 0.5 ) return vec3( 1.0, 0.12, 0.45 );
+    if ( h < 0.75 ) return vec3( 1.0, 0.85, 0.1 );
+    return vec3( 0.45, 1.0, 0.2 );
+}
+
+void material( inout MaterialInputs m ) {
+    vec3 N = normalize( m.normal );
+    vec3 L = normalize( key_dir );
+    vec3 rel = m.custom0.xyz;
+    float height = dot( rel, axis_up );
+    float east = dot( rel, axis_east );
+    float north = dot( rel, axis_north );
+    float ndl = dot( N, L );
+    float roof = smoothstep( 0.75, 0.9, dot( N, axis_up ) );
+    float w = max( fwidth( ndl ) * 1.6, 0.003 );
+    float lit = smoothstep( ink_threshold - w, ink_threshold + w, ndl );
+
+    float luma = dot( m.baseColor.rgb, vec3( 0.299, 0.587, 0.114 ) );
+    vec3 pop = popColor( east, north );
+    vec3 spot = mix( pop * 0.16, pop, step( 0.42, luma ) );
+    vec3 col = mix( spot * 0.3, spot, lit );
+    vec2 cell = fract( gl_FragCoord.xy / 5.5 ) - 0.5;
+    float dot_mask = smoothstep( 0.34, 0.2, length( cell ) );
+    col = mix( col, spot, ( 1.0 - lit ) * dot_mask * halftone );
+
+    float windows = smoothstep( 0.06, 0.2, length( fwidth( luma ) ) ) * ( 1.0 - roof );
+    float crease = smoothstep( 0.04, 0.28, length( fwidth( N ) ) * ink_width );
+    float term = 1.0 - smoothstep( 0.0, w * 1.4, abs( ndl - ink_threshold ) );
+    float rules = gridLine( height / 12.0 ) * ( 1.0 - roof );
+    float ink = clamp( max( windows, max( crease, max( term * 0.9, rules ) ) ), 0.0, 1.0 );
+    col = mix( col, vec3( 0.0 ), ink );
+
+    m.baseColor.rgb = vec3( 0.015, 0.015, 0.02 );
+    m.metallic = 0.0;
+    m.roughness = 1.0;
+    m.occlusion = 1.0;
+    m.emissive = col * 0.45;
+}`;
+
+// URL に ?backend=webgpu を付けると、同じフックの WGSL 版を使って描画する。
+const BACKEND = new URLSearchParams( location.search ).get( "backend" ) === "webgpu" ? mapray.Viewer.Backend.WEBGPU : mapray.Viewer.Backend.WEBGL2;
+
+const cloudApi = new mapray.cloud.CloudApiV2({
+    tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+    token: ACCESS_TOKEN,
+});
+
+const ui = {
+    enabled:       document.getElementById( "enabled" ),
+    style:         document.getElementById( "style" ),
+    night:         document.getElementById( "night" ),
+    color:         document.getElementById( "color" ),
+    spacing:       document.getElementById( "spacing" ),
+    spacing_value: document.getElementById( "spacing_value" ),
+    speed:         document.getElementById( "speed" ),
+    speed_value:   document.getElementById( "speed_value" ),
+    cel_color:     document.getElementById( "cel_color" ),
+    cel_shadow:    document.getElementById( "cel_shadow" ),
+    cel_sky:       document.getElementById( "cel_sky" ),
+    cel_split:     document.getElementById( "cel_split" ),
+    cel_split_value: document.getElementById( "cel_split_value" ),
+    cel_sun:       document.getElementById( "cel_sun" ),
+    cel_sun_value: document.getElementById( "cel_sun_value" ),
+    cel_cast:      document.getElementById( "cel_cast" ),
+    term_speed:    document.getElementById( "term_speed" ),
+    term_speed_value: document.getElementById( "term_speed_value" ),
+    term_width:    document.getElementById( "term_width" ),
+    term_width_value: document.getElementById( "term_width_value" ),
+    term_opacity:  document.getElementById( "term_opacity" ),
+    term_opacity_value: document.getElementById( "term_opacity_value" ),
+    ink:           document.getElementById( "ink" ),
+    ink_value:     document.getElementById( "ink_value" ),
+    halftone:      document.getElementById( "halftone" ),
+    halftone_value: document.getElementById( "halftone_value" ),
+    split:         document.getElementById( "split" ),
+    split_value:   document.getElementById( "split_value" ),
+    code:          document.getElementById( "code" ),
+    controls: {
+        scifi:      document.getElementById( "controls_scifi" ),
+        cel:        document.getElementById( "controls_cel" ),
+        comic:      document.getElementById( "controls_comic" ),
+        terminal:   document.getElementById( "controls_terminal" ),
+    },
+};
+
+if ( BACKEND === mapray.Viewer.Backend.WEBGPU ) {
+    for ( const option of ui.style.options ) {
+        option.disabled = option.value !== "scifi";
+    }
+    ui.style.value = "scifi";
+}
+
+
+function bindCenter( hook )
+{
+    hook.setVector3( "center", CENTER_GOCS );
+}
+
+function bindAxes( hook )
+{
+    hook.setVector3( "axis_up", UP );
+    hook.setVector3( "axis_east", EAST );
+    hook.setVector3( "axis_north", NORTH );
+}
+
+const hookSciFi = new mapray.MaterialHook( { vertex_glsl: VERTEX, fragment_glsl: FRAGMENT,
+                                              vertex_wgsl: VERTEX_WGSL, fragment_wgsl: FRAGMENT_WGSL } );
+bindCenter( hookSciFi );
+bindAxes( hookSciFi );
+hookSciFi.setFloat( "pulse_range", PULSE_RANGE );
+hookSciFi.setFloat( "time", 0 );
+
+const hookCel = new mapray.MaterialHook( { vertex_glsl: WORLD_OFFSET, fragment_glsl: CEL } );
+bindCenter( hookCel );
+bindAxes( hookCel );
+hookCel.setVector3( "key_dir", [ 0, 0, 1 ] );
+hookCel.setVector3( "shadow_tint", [ 0.15, 0.2232, 0.7835 ] );
+hookCel.setFloat( "cel_split", 0.46 );
+hookCel.setFloat( "cel_spec", 0 );
+hookCel.setFloat( "cel_cast", 1 );
+hookCel.setFloat( "cel_color", 1 );
+hookCel.setVector3( "flat_normal", [ 0, 0, 1 ] );
+
+const hookTerminal = new mapray.MaterialHook( { vertex_glsl: WORLD_OFFSET, fragment_glsl: TERMINAL } );
+bindCenter( hookTerminal );
+bindAxes( hookTerminal );
+hookTerminal.setFloat( "time", 0 );
+hookTerminal.setFloat( "term_speed", 1 );
+hookTerminal.setFloat( "term_width", 1.2 );
+
+const hookComic = new mapray.MaterialHook( { vertex_glsl: WORLD_OFFSET, fragment_glsl: COMIC } );
+bindCenter( hookComic );
+bindAxes( hookComic );
+hookComic.setVector3( "key_dir", [ 0, 0, 1 ] );
+hookComic.setFloat( "ink_width", 1.15 );
+hookComic.setFloat( "halftone", 0.85 );
+hookComic.setFloat( "ink_threshold", 0.18 );
+
+const STYLES = {
+    scifi:  { hook: hookSciFi, vertex: VERTEX, fragment: FRAGMENT },
+    cel:    { hook: hookCel, vertex: WORLD_OFFSET, fragment: CEL },
+    comic:  { hook: hookComic, vertex: WORLD_OFFSET, fragment: COMIC },
+    terminal: { hook: hookTerminal, vertex: WORLD_OFFSET, fragment: TERMINAL },
+};
+
+
+class CityViewer extends maprayui.StandardUIViewer {
+
+    constructor( container )
+    {
+        super( container, {
+            dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() ),
+            backend: BACKEND,
+            atmosphere: new mapray.Atmosphere(),
+        } );
+        this.time = 0;
+    }
+
+    onUpdateFrame( delta_time )
+    {
+        super.onUpdateFrame( delta_time );
+        this.time += delta_time;
+        // フックは時刻を知らないので、毎フレーム uniform で渡す
+        hookSciFi.setFloat( "time", this.time );
+        hookTerminal.setFloat( "time", this.time );
+        const view = this.viewer.camera.view_to_gocs;
+        hookCel.setVector3( "flat_normal", [ view[8], view[9], view[10] ] );
+    }
+}
+
+const viewer = new CityViewer( "mapray-container" );
+const defaultBackground = Array.from( viewer.viewer.getBackgroundColor() );
+const defaultImageProvider = viewer.viewer.image_provider;
+
+const provider = new mapray.StandardTiles3DProvider( {
+    url: "https://assets.cms.plateau.reearth.io/assets/3e/bb7d3c-04dc-48d0-a44e-998c8162f93e/13103_minato-ku_pref_2023_citygml_1_op_bldg_3dtiles_13103_minato-ku_lod3_no_texture/tileset.json",
+}, {
+    attributions: [ "出典：「3D都市モデル（Project PLATEAU）港区（2023年度）」（国土交通省）" ],
+} );
+let tiles = null;
+viewer.setCameraPosition( { longitude: 139.751, latitude: 35.651, height: 600 } );
+viewer.setLookAtPosition( { longitude: 139.7454, latitude: 35.6586, height: 150 } );
+
+
+/** 方位 azimuth (度、北から東回り)・仰角 elevation (度) の太陽 */
+function sunDirection( azimuth, elevation )
+{
+    const dir = mapray.GeoMath.createVector3();
+    for ( let i = 0; i < 3; ++i ) {
+        dir[i] = Math.cos( elevation * DEG ) * Math.sin( azimuth * DEG ) * EAST[i]
+               + Math.cos( elevation * DEG ) * Math.cos( azimuth * DEG ) * NORTH[i]
+               + Math.sin( elevation * DEG ) * UP[i];
+    }
+    return mapray.GeoMath.normalize3( dir, dir );
+}
+
+
+/** color 入力を gl.clearColor に渡す 0..1 の値へ */
+function byteColorOf( hex )
+{
+    return [ 1, 3, 5 ].map( i => parseInt( hex.slice( i, i + 2 ), 16 ) / 255 );
+}
+
+
+/** color 入力の sRGB を線形の値へ (IEC 61966-2-1 の式) */
+function linearColorOf( hex )
+{
+    return [ 1, 3, 5 ].map( i => {
+        const c = parseInt( hex.slice( i, i + 2 ), 16 ) / 255;
+        return c <= 0.04045 ? c / 12.92 : Math.pow( ( c + 0.055 ) / 1.055, 2.4 );
+    } );
+}
+
+
+function showCode( text )
+{
+    ui.code.textContent = text;
+}
+
+
+function activeStyle()
+{
+    return STYLES[ui.style.value];
+}
+
+
+function applySciFi()
+{
+    hookSciFi.setVector3( "glow_color", linearColorOf( ui.color.value ) );
+    hookSciFi.setFloat( "line_spacing", Number( ui.spacing.value ) );
+    hookSciFi.setFloat( "pulse_speed", Number( ui.speed.value ) );
+    ui.spacing_value.textContent = ui.spacing.value;
+    ui.speed_value.textContent = ui.speed.value;
+    showCode( "hook.setVector3( \"glow_color\", [ r, g, b ] );  // linear\n"
+            + "hook.setFloat( \"line_spacing\", " + ui.spacing.value + " );\n"
+            + "hook.setFloat( \"pulse_speed\", " + ui.speed.value + " );" );
+}
+
+
+function applyCel()
+{
+    hookCel.setVector3( "shadow_tint", linearColorOf( ui.cel_shadow.value ) );
+    hookCel.setFloat( "cel_split", Number( ui.cel_split.value ) );
+    hookCel.setFloat( "cel_spec", 0 );
+    hookCel.setFloat( "cel_cast", ui.cel_cast.checked ? 1 : 0 );
+    hookCel.setFloat( "cel_color", ui.cel_color.checked ? 1 : 0 );
+    ui.cel_split_value.textContent = Number( ui.cel_split.value ).toFixed( 2 );
+    showCode( "hook.setFloat( \"cel_cast\", " + ( ui.cel_cast.checked ? 1 : 0 ) + " );\n"
+            + "viewer.light_shadow.setEnabled( " + ui.cel_cast.checked + " );" );
+}
+
+
+function applyTerminal()
+{
+    hookTerminal.setFloat( "term_speed", Number( ui.term_speed.value ) );
+    hookTerminal.setFloat( "term_width", Number( ui.term_width.value ) );
+    ui.term_speed_value.textContent = Number( ui.term_speed.value ).toFixed( 1 );
+    ui.term_width_value.textContent = Number( ui.term_width.value ).toFixed( 1 );
+    ui.term_opacity_value.textContent = Number( ui.term_opacity.value ).toFixed( 2 );
+    showCode( "hook.setFloat( \"term_speed\", " + ui.term_speed.value + " );\n"
+            + "hook.setFloat( \"term_width\", " + ui.term_width.value + " );" );
+    if ( ui.style.value === "terminal" ) applyTerminalOpacity();
+}
+
+
+// glTF stays OPAQUE. A style color alpha below 1 sends the tile through the translucent pass.
+function applyTerminalOpacity()
+{
+    const alpha = Number( ui.term_opacity.value );
+    ui.term_opacity_value.textContent = alpha.toFixed( 2 );
+    tiles.setStyle( alpha >= 0.999 ? null : { color: "color('#ffffff', " + alpha + ")" } );
+}
+
+
+function applyComic()
+{
+    hookComic.setFloat( "ink_width", Number( ui.ink.value ) );
+    hookComic.setFloat( "halftone", Number( ui.halftone.value ) );
+    hookComic.setFloat( "ink_threshold", Number( ui.split.value ) );
+    ui.ink_value.textContent = Number( ui.ink.value ).toFixed( 2 );
+    ui.halftone_value.textContent = Number( ui.halftone.value ).toFixed( 2 );
+    ui.split_value.textContent = Number( ui.split.value ).toFixed( 2 );
+    showCode( "hook.setFloat( \"ink_width\", " + ui.ink.value + " );\n"
+            + "hook.setFloat( \"halftone\", " + ui.halftone.value + " );\n"
+            + "hook.setFloat( \"ink_threshold\", " + ui.split.value + " );" );
+}
+
+
+function applyEnabled()
+{
+    const style = activeStyle();
+    tiles.setMaterialHook( ui.enabled.checked ? style.hook : null );
+    showCode( "const hook = new mapray.MaterialHook( {\n"
+            + "    vertex_glsl: `" + style.vertex.trim() + "`,\n"
+            + "    fragment_glsl: `" + style.fragment.trim() + "`,\n"
+            + "} );\n"
+            + "tiles3d_scene.setMaterialHook( " + ( ui.enabled.checked ? "hook" : "null" ) + " );" );
+}
+
+
+function applyKeyLight()
+{
+    hookComic.setVector3( "key_dir", sunDirection( 200, 45 ) );
+}
+
+
+// One parameter along a fixed arc. The middle is azimuth 200, elevation 45.
+function applyCelSun()
+{
+    const t = Number( ui.cel_sun.value );
+    const dir = sunDirection( 110 + t * 180, 18 + 27 * Math.sin( t * Math.PI ) );
+    hookCel.setVector3( "key_dir", dir );
+    ui.cel_sun_value.textContent = t.toFixed( 2 );
+    if ( ui.style.value === "cel" ) viewer.viewer.sun.setSunDirection( dir );
+    showCode( "viewer.sun.setSunDirection( orbit( " + t.toFixed( 2 ) + " ) );" );
+}
+
+
+// Cel uses the GSI standard map only. Other styles keep the default provider.
+function applyMap()
+{
+    const provider = ui.style.value === "cel" ? new mapray.StandardImageProvider( {
+        url: "https://cyberjapandata.gsi.go.jp/xyz/std/",
+        format: ".png",
+        min_level: 2,
+        max_level: 18,
+    } ) : defaultImageProvider;
+    viewer.viewer.setImageProvider( provider, true );
+}
+
+
+function applySky()
+{
+    const cel = ui.style.value === "cel";
+    const color = cel ? byteColorOf( ui.cel_sky.value ) : defaultBackground;
+    viewer.viewer.setBackgroundColor( color );
+    if ( cel ) {
+        showCode( "viewer.setBackgroundColor( [ " + color.map( v => v.toFixed( 3 ) ).join( ", " ) + " ] );" );
+    }
+}
+
+
+function applyNight()
+{
+    const dir = ui.night.checked ? sunDirection( 300, -20 ) : sunDirection( 200, 45 );
+    viewer.viewer.sun.setSunDirection( dir );
+    showCode( "viewer.sun.setSunDirection( " + ( ui.night.checked ? "below_the_horizon" : "afternoon_sun" ) + " );" );
+}
+
+
+function applyStyle()
+{
+    const name = ui.style.value;
+    for ( const key of Object.keys( ui.controls ) ) {
+        ui.controls[key].hidden = key !== name;
+    }
+    // Cel keeps the terrain and paints the clear color. Comic and terminal stay as they were.
+    const scene = {
+        scifi:    { sky: true,  ground: true,  terrain: true,  night: true },
+        cel:      { sky: false, ground: false, terrain: true,  night: !ui.cel_cast.checked },
+        comic:    { sky: false, ground: false, terrain: false, night: true },
+        terminal: { sky: false, ground: false, terrain: false, night: true },
+    }[name];
+    const atmo = viewer.viewer.atmosphere;
+    atmo.setSkyVisibility( scene.sky );
+    atmo.setGroundVisibility( scene.ground );
+    viewer.viewer.setVisibility( mapray.Viewer.Category.GROUND, scene.terrain );
+    applyMap();
+    applySky();
+    viewer.viewer.light_shadow?.setEnabled( name === "cel" && ui.cel_cast.checked );
+    ui.night.checked = scene.night;
+    applyNight();
+    if ( name === "cel" ) applyCelSun();
+    if ( name === "terminal" ) applyTerminalOpacity();
+    else tiles.setStyle( null );
+    applyEnabled();
+}
+
+
+// WebGPU のデバイスが使えるようになってから、シーンのリソースを作る。
+viewer.viewer.init_promise.then( () => {
+    tiles = viewer.viewer.b3d_collection.createTiles3DScene( provider, {
+        show_attributions: true,
+        vertical_offset: GEOID_OFFSET,
+    } );
+    ui.enabled.addEventListener( "change", applyEnabled );
+    ui.style.addEventListener( "change", applyStyle );
+    ui.night.addEventListener( "change", applyNight );
+    ui.color.addEventListener( "input", applySciFi );
+    ui.spacing.addEventListener( "input", applySciFi );
+    ui.speed.addEventListener( "input", applySciFi );
+    ui.cel_shadow.addEventListener( "input", applyCel );
+    ui.cel_sky.addEventListener( "input", applySky );
+    ui.cel_split.addEventListener( "input", applyCel );
+    ui.cel_sun.addEventListener( "input", applyCelSun );
+    ui.cel_cast.addEventListener( "change", () => { applyCel(); applyStyle(); } );
+    ui.cel_color.addEventListener( "change", applyCel );
+    ui.term_speed.addEventListener( "input", applyTerminal );
+    ui.term_width.addEventListener( "input", applyTerminal );
+    ui.term_opacity.addEventListener( "input", applyTerminalOpacity );
+    ui.ink.addEventListener( "input", applyComic );
+    ui.halftone.addEventListener( "input", applyComic );
+    ui.split.addEventListener( "input", applyComic );
+
+    applySciFi();
+    applyCel();
+    applyTerminal();
+    applyComic();
+    applyKeyLight();
+    applyCelSun();
+    applyStyle();
+    for ( const key of Object.keys( ui.controls ) ) {
+        ui.controls[key].hidden = key !== ui.style.value;
+    }
+} ).catch( error => {
+    const status = document.getElementById( "status" );
+    status.textContent = `Failed to start the viewer: ${error}`;
+    status.hidden = false;
+} );
+</script>
+</body>
+</html>

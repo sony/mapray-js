@@ -1,4 +1,4 @@
-import { Dataset, Dataset3D, PointCloudDataset, Scene } from "./CloudApiModel";
+import { B3dDataset, Dataset, Dataset3D, DemDataset, PointCloudDataset, Scene, VectileDataset, TilesetDataset } from "./CloudApiModel";
 import SceneLoader from "../SceneLoader";
 import GeoJSON from "../GeoJSON";
 import CloudApi from "./CloudApi";
@@ -35,30 +35,27 @@ class CloudApiV1 extends CloudApi {
      * データセットリストを取得します
      * @param page 取得する要素のページ番号
      * @param limit 1ページに含まれる要素数。最大100まで指定することができます。
-     * @return json[]
      */
-    async getDatasets( page: number = 1, limit: number = 5 ): Promise<Dataset.Json[]>
+    override async getDatasets( page: number = 1, limit: number = 5 ): Promise<Dataset.Json[]>
     {
-        return await this.get( "datasets", [ this._user_id ], { page, limit } ) as Dataset.Json[];
+        return await this.get<Dataset.Json[]>( "datasets", [ this._user_id ], { page, limit } );
     }
 
     /**
      * 登録されているデータセットの数を取得します
-     * @returns json
      */
-    async countDatasets(): Promise<Dataset.Count>
+    override async countDatasets(): Promise<Dataset.Count>
     {
-        return await this.get( "datasets", [ this._user_id, "count" ] ) as Dataset.Count;
+        return await this.get<Dataset.Count>( "datasets", [ this._user_id, "count" ] );
     }
 
     /**
-     * get dataset
+     * データセットを取得します。
      * @param datasetId
-     * @return json
      */
-    async getDataset( datasetId: string ): Promise<Dataset.Json>
+    override async getDataset( datasetId: string ): Promise<Dataset.Json>
     {
-        return await this.get( "datasets", [ this._user_id, datasetId ], undefined ) as Dataset.Json;
+        return await this.get<Dataset.Json>( "datasets", [ this._user_id, datasetId ], undefined );
     }
 
     /**
@@ -66,41 +63,38 @@ class CloudApiV1 extends CloudApi {
      * データセットを作成します。
      * @param name 名前
      * @param description 説明
-     * @return json
      */
-    async createDataset( name: string, description: string ): Promise<Dataset.Json>
+    override async createDataset( name: string, description: string ): Promise<Dataset.Json>
     {
-        return await this.post( "datasets", [ this._user_id ], undefined, { name, description, srid: 4326, geoid: "EGM96_15" } ) as Dataset.Json;
+        return await this.post<Dataset.Json>( "datasets", [ this._user_id ], undefined, { name, description, srid: 4326, geoid: "EGM96_15" } );
     }
 
     /**
      * @internal
      * データセットを削除します。
      */
-    async deleteDataset( datasetId: string/*, option={ wait: true }*/ ): Promise<Dataset.Json>
+    override async deleteDataset( datasetId: string ): Promise<Dataset.Json>
     {
-        return await this.delete( "datasets", [ this._user_id, datasetId ] ) as Dataset.Json;
+        return await this.delete<Dataset.Json>( "datasets", [ this._user_id, datasetId ] );
     }
 
     /**
      * GeoJSONの内容を取得します。
      * @param datasetId データセットID
-     * @return json
      */
-    async getFeatures( datasetId: string ): Promise<GeoJSON.FeatureCollectionJson>
+    override async getFeatures( datasetId: string ): Promise<GeoJSON.FeatureCollectionJson>
     {
-        return await this.get( "datasets", [ this._user_id, datasetId, "features" ] );
+        return await this.get<GeoJSON.FeatureCollectionJson>( "datasets", [ this._user_id, datasetId, "features" ] );
     }
 
     /**
      * @internal
      * GeoJSON要素をアップロード（挿入）します。
      * @param datasetId データセットID
-     * @return json
      */
-    async insertFeature( datasetId: string, feature: CloudApi.FeatureRequestJson ): Promise<GeoJSON.FeatureJson>
+    override async insertFeature( datasetId: string, feature: CloudApi.FeatureRequestJson ): Promise<GeoJSON.FeatureJson>
     {
-        return await this.post( "datasets", [ this._user_id, datasetId, "features" ], undefined, feature ) as GeoJSON.FeatureJson;
+        return await this.post<GeoJSON.FeatureJson>( "datasets", [ this._user_id, datasetId, "features" ], undefined, feature );
     }
 
     /**
@@ -108,54 +102,48 @@ class CloudApiV1 extends CloudApi {
      * GeoJSON要素を更新（上書き）します。
      * @param featureId GeoJSON要素ID
      * @param feature GeoJSON要素
-     * @return json
      */
-    async updateFeature( featureId: string, feature: GeoJSON.FeatureJson ): Promise<GeoJSON.FeatureJson>
+    override async updateFeature( featureId: string, feature: GeoJSON.FeatureJson ): Promise<GeoJSON.FeatureJson>
     {
-        return await this.patch( "datasets", [ this._user_id, "features", featureId ], undefined, feature );
+        return await this.patch<GeoJSON.FeatureJson>( "datasets", [ this._user_id, "features", featureId ], undefined, feature );
     }
 
     /**
      * @internal
-     * GeoJSON要素を作事をします。
-     * @param datasetId データセットID
+     * GeoJSON要素を削除します。
      * @param featureId GeoJSON要素ID
-     * @return json
      */
-    async deleteFeature( featureId: string ): Promise<GeoJSON.FeatureJson>
+    override async deleteFeature( featureId: string ): Promise<GeoJSON.FeatureJson>
     {
-        return await this.delete( "datasets", [ this._user_id, "features", featureId ] );
+        return await this.delete<GeoJSON.FeatureJson>( "datasets", [ this._user_id, "features", featureId ] );
     }
 
     /**
      * 3Dデータセットのリストを取得します。
      * @param page 取得する要素のページ番号
      * @param limit 1ページに含まれる要素数。最大100まで指定することができます。
-     * @return json
      */
-    async get3DDatasets( page: number = 1, limit: number = 5 ): Promise<Dataset3D.Json[]>
+    override async get3DDatasets( page: number = 1, limit: number = 5 ): Promise<Dataset3D.Json[]>
     {
-        return await this.get( "3ddatasets", [ this._user_id ], { page, limit } ) as Dataset3D.Json[];
+        return await this.get<Dataset3D.Json[]>( "3ddatasets", [ this._user_id ], { page, limit } );
     }
 
     /**
      * 登録されている3Dデータセットの数を取得します
-     * @returns json
      */
-    async count3DDatasets(): Promise<Dataset3D.Count>
+    override async count3DDatasets(): Promise<Dataset3D.Count>
     {
-        return await this.get( "3ddatasets", [ this._user_id, "count" ] ) as Dataset3D.Count;
+        return await this.get<Dataset3D.Count>( "3ddatasets", [ this._user_id, "count" ] );
     }
 
     /**
      * @internal
-     * 3D datastを作成します。
+     * 3Dデータセットを作成します。
      * @param name 名前
      * @param description 説明
      * @param option
-     * @return json
      */
-    async create3DDataset( name: string, description: string, option: Dataset3D.Json ): Promise<Dataset3D.Json>
+    override async create3DDataset( name: string, description: string, option: Dataset3D.RequestJson ): Promise<Dataset3D.Json>
     {
         const body = {
             name,
@@ -169,7 +157,7 @@ class CloudApiV1 extends CloudApi {
             dst_file_type: option.dst_file_type,
             extensions: option.extensions
         };
-        return await this.post( "3ddatasets", [ this._user_id ], undefined, body ) as Dataset3D.Json;
+        return await this.post<Dataset3D.Json>( "3ddatasets", [ this._user_id ], undefined, body );
     }
 
     /**
@@ -178,9 +166,8 @@ class CloudApiV1 extends CloudApi {
      * @param datasetId データセットId
      * @param name 名前
      * @param description 説明
-     * @return json
      */
-    async update3DDataset( datasetId: string, name: string, description: string, option: Dataset3D.RequestJson ): Promise<Dataset3D.Json>
+    override async update3DDataset( datasetId: string, name: string, description: string, option: Dataset3D.RequestJson ): Promise<Dataset3D.Json>
     {
         const body = {
             name,
@@ -194,40 +181,37 @@ class CloudApiV1 extends CloudApi {
             dst_file_type: option.dst_file_type,
             extensions: option.extensions
         };
-        return await this.patch( "3ddatasets", [ this._user_id, datasetId ], undefined, body ) as Dataset3D.Json;
+        return await this.patch<Dataset3D.Json>( "3ddatasets", [ this._user_id, datasetId ], undefined, body );
     }
 
     /**
      * @internal
      * 3Dデータセットアップロード用URLを取得します。
      * @param datasetId データセットId
-     * @return json
      */
-    async create3DDatasetUploadUrl( datasetId: string, fileInfo: Dataset3D.UploadFileInfo[] ): Promise<Dataset3D.UploadUrlInfo>
+    override async create3DDatasetUploadUrl( datasetId: string, fileInfo: Dataset3D.UploadFileInfo[] ): Promise<Dataset3D.UploadUrlInfo[]>
     {
-        return await this.post( "3ddatasets", [ this._user_id, "uploads", datasetId ], undefined, fileInfo );
+        return await this.post<Dataset3D.UploadUrlInfo[]>( "3ddatasets", [ this._user_id, "uploads", datasetId ], undefined, fileInfo );
     }
 
     /**
      * @internal
      * 3DデータセットのConvertを開始します。
      * @param datasetId データセットId
-     * @return json
      */
-    async convert3DDataset( datasetId: string ): Promise<Dataset3D.Json>
+    override async convert3DDataset( datasetId: string ): Promise<Dataset3D.Json>
     {
-        return await this.post( "3ddatasets", [ "convert", datasetId ], undefined ) as Dataset3D.Json;
+        return await this.post<Dataset3D.Json>( "3ddatasets", [ "convert", datasetId ], undefined );
     }
 
     /**
      * @internal
      * 3DデータセットのConvertStatusを取得します。
      * @param datasetId データセットId
-     * @return json
      */
-    async retrieve3DDatasetConvertStatus( datasetId: string ): Promise<Dataset3D.Json>
+    override async retrieve3DDatasetConvertStatus( datasetId: string ): Promise<Dataset3D.Json>
     {
-        return await this.get( "3ddatasets", [ "convert/status", datasetId ], undefined ) as Dataset3D.Json;
+        return await this.get<Dataset3D.Json>( "3ddatasets", [ "convert/status", datasetId ], undefined );
     }
 
     /**
@@ -235,22 +219,20 @@ class CloudApiV1 extends CloudApi {
      * 3Dデータセット情報を取得します。
      * データセットが保持するデータにアクセスするには、get3DDatasetScene()を利用します。
      * @param datasetId データセットId
-     * @return json
      */
-    async get3DDataset( datasetId: string ): Promise<Dataset3D.Json>
+    override async get3DDataset( datasetId: string ): Promise<Dataset3D.Json>
     {
-        return await this.get( "3ddatasets", [ this._user_id, datasetId ], undefined ) as Dataset3D.Json;
+        return await this.get<Dataset3D.Json>( "3ddatasets", [ this._user_id, datasetId ], undefined );
     }
 
     /**
      * @internal
      * 3Dデータセットを削除します。
      * @param datasetId データセットId
-     * @return json
      */
-    async delete3DDataset( datasetId: string ): Promise<Dataset3D.Json>
+    override async delete3DDataset( datasetId: string ): Promise<Dataset3D.Json>
     {
-        return await this.delete( "3ddatasets", [ this._user_id, datasetId ] ) as Dataset3D.Json;
+        return await this.delete<Dataset3D.Json>( "3ddatasets", [ this._user_id, datasetId ] );
     }
 
     /**
@@ -258,12 +240,12 @@ class CloudApiV1 extends CloudApi {
      * @param datasetIds
      * @return シーンファイルの実体
      */
-    async get3DDatasetScene( datasetIds: string | string[] ): Promise<SceneLoader.SceneJson>
+    override async get3DDatasetScene( datasetIds: string | string[] ): Promise<SceneLoader.SceneJson>
     {
         const datasetIdsText = Array.isArray(datasetIds) ? datasetIds.join(",") : datasetIds;
-        const response = await this.get( "3ddatasets", [ "scene", this._user_id ], { "3ddatasets_ids": datasetIdsText } ) as SceneLoader.SceneJson;
-        response.entity_list.forEach(( entity: any ) => {
-                const indexStr = entity.index;
+        const response = await this.get<SceneLoader.SceneJson>( "3ddatasets", [ "scene", this._user_id ], { "3ddatasets_ids": datasetIdsText } );
+        ( response.entity_list as ( SceneLoader.EntityJson & { index?: number | string } )[] ).forEach( entity => {
+                const indexStr = String( entity.index );
                 const index = parseInt( indexStr );
                 if ( index.toString() !== indexStr ) {
                     throw new Error("Internal Error: ID couldn't be convert to 'number'");
@@ -277,30 +259,81 @@ class CloudApiV1 extends CloudApi {
      * 点群データセットリストを取得します。
      * @param page 取得する要素のページ番号
      * @param limit 1ページに含まれる要素数。最大100まで指定することができます。
-     * @return json
      */
-    async getPointCloudDatasets( page: number = 1, limit: number = 5 ): Promise<PointCloudDataset.Json[]>
+    override async getPointCloudDatasets( page: number = 1, limit: number = 5 ): Promise<PointCloudDataset.Json[]>
     {
-        return await this.get( "pcdatasets", [ this._user_id ], { page, limit } ) as PointCloudDataset.Json[];
+        return await this.get<PointCloudDataset.Json[]>( "pcdatasets", [ this._user_id ], { page, limit } );
     }
 
     /**
      * 登録されている点群データセットの数を取得します
-     * @returns json
      */
-    async countPointCloudDatasets(): Promise<PointCloudDataset.Count>
+    override async countPointCloudDatasets(): Promise<PointCloudDataset.Count>
     {
-        return await this.get( "pcdatasets", [ this._user_id, "count" ] ) as PointCloudDataset.Count;
+        return await this.get<PointCloudDataset.Count>( "pcdatasets", [ this._user_id, "count" ] );
     }
 
     /**
      * 点群データセットを取得します。
      * @param datasetId データセットId
-     * @return json
      */
-    async getPointCloudDataset( datasetId: string ): Promise<PointCloudDataset.Json>
+    override async getPointCloudDataset( datasetId: string ): Promise<PointCloudDataset.Json>
     {
-        return await this.get( "pcdatasets", [ this._user_id, datasetId ] ) as PointCloudDataset.Json;
+        return await this.get<PointCloudDataset.Json>( "pcdatasets", [ this._user_id, datasetId ] );
+    }
+
+    /**
+     * B3Dデータセットリストを取得します。
+     * @param page 取得する要素のページ番号
+     * @param limit 1ページに含まれる要素数。最大100まで指定することができます。
+     */
+    override async getB3dDatasets( page: number = 1, limit: number = 5 ): Promise<B3dDataset.Json[]>
+    {
+        return await this.get<B3dDataset.Json[]>( "b3ddatasets", [ this._user_id ], { page, limit } );
+    }
+
+    /**
+     * 登録されているB3Dデータセットの数を取得します
+     */
+    override async countB3dDatasets(): Promise<B3dDataset.Count>
+    {
+        return await this.get<B3dDataset.Count>( "b3ddatasets", [ this._user_id, "count" ] );
+    }
+
+    /**
+     * B3Dデータセットを取得します。
+     * @param datasetId データセットId
+     */
+    override async getB3dDataset( datasetId: string ): Promise<B3dDataset.Json>
+    {
+        return await this.get<B3dDataset.Json>( "b3ddatasets", [ this._user_id, datasetId ] );
+    }
+
+    /**
+     * Demデータセットリストを取得します。
+     * @param page 取得する要素のページ番号
+     * @param limit 1ページに含まれる要素数。最大100まで指定することができます。
+     */
+    override async getDemDatasets( page: number = 1, limit: number = 5 ): Promise<DemDataset.Json[]>
+    {
+        throw new Error("getDemDatasets is not supported in CloudApiV1");
+    }
+
+    /**
+     * 登録されているDemデータセットの数を取得します
+     */
+    override async countDemDatasets(): Promise<DemDataset.Count>
+    {
+        return await this.get<DemDataset.Count>( "demdatasets", [ this._user_id, "count" ] );
+    }
+
+    /**
+     * Demデータセットを取得します。
+     * @param datasetId データセットId
+     */
+    override async getDemDataset( datasetId: string ): Promise<DemDataset.Json>
+    {
+        throw new Error("getDemDataset is not supported in CloudApiV1");
     }
 
     /**
@@ -308,9 +341,8 @@ class CloudApiV1 extends CloudApi {
      * シーンリストを取得します。
      * @param page 取得する要素のページ番号
      * @param limit 1ページに含まれる要素数。最大100まで指定することができます。
-     * @return json
      */
-    async getScenes( page: number = 1, limit: number = 5 ): Promise<Scene.Json[]>
+    override async getScenes( page: number = 1, limit: number = 5 ): Promise<Scene.Json[]>
     {
         throw new Error("getScenes is not supported in CloudApiV1");
     }
@@ -319,9 +351,8 @@ class CloudApiV1 extends CloudApi {
      * @hidden CloudApiV1では非対応
      * シーンを取得します。
      * @param sceneId シーンId
-     * @return json
      */
-    async getScene( sceneId: string ): Promise<Scene.Json>
+    override async getScene( sceneId: string ): Promise<Scene.Json>
     {
         throw new Error("getScene is not supported in CloudApiV1");
     }
@@ -330,11 +361,66 @@ class CloudApiV1 extends CloudApi {
      * @hidden CloudApiV1では非対応
      * シーンファイルを取得します。
      * @param sceneId シーンId
-     * @return json
      */
-    async getSceneContent( sceneId: string ): Promise<SceneLoader.SceneJson>
+    override async getSceneContent( sceneId: string ): Promise<SceneLoader.SceneJson>
     {
         throw new Error("getSceneContent is not supported in CloudApiV1");
+    }
+
+    /**
+     * @hidden CloudApiV1では非対応
+     * Vectileデータセットを取得します。
+     * @param datasetId データセットId
+     */
+    override async getVectileDataset( datasetId: string ): Promise<VectileDataset.Json>
+    {
+        throw new Error("getVectile is not supported in CloudApiV1");
+    }
+
+    /**
+     * @hidden CloudApiV1では非対応
+     * Vectileデータセットリストを取得します。
+     * @param page 取得する要素のページ番号
+     * @param limit 1ページに含まれる要素数。最大100まで指定することができます。
+     */
+    override async getVectileDatasets( page: number, limit: number ): Promise<VectileDataset.Json[]>
+    {
+        throw new Error("Internal Error: This API is not supported.");
+    }
+
+    /**
+     * 登録されているVectileデータセットの数を取得します
+     */
+    override async countVectileDatasets(): Promise<VectileDataset.Count>
+    {
+        throw new Error("Internal Error: This API is not supported.");
+    }
+
+    /**
+     * Tilesetデータセットを取得します。
+     * @param datasetId データセットId
+     */
+    override async getTilesetDataset( datasetId: string ): Promise<TilesetDataset.Json>
+    {
+        throw new Error("Internal Error: This API is not supported.");
+    }
+
+    /**
+     * Tilesetデータセットリストを取得します。
+     * @param page 取得する要素のページ番号
+     * @param limit 1ページに含まれる要素数。最大100まで指定することができます。
+     */
+    override async getTilesetDatasets( page: number = 1, limit: number = 5 ): Promise<TilesetDataset.Json[]>
+    {
+        throw new Error("Internal Error: This API is not supported.");
+    }
+
+    /**
+     * 登録されているTilesetデータセットの数を取得します
+     */
+    override async countTilesetDatasets(): Promise<TilesetDataset.Count>
+    {
+        throw new Error("Internal Error: This API is not supported.");
     }
 }
 

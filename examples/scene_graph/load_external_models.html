@@ -1,0 +1,588 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Load an external glTF model into the scene graph</title>
+  <meta property="og:description" content="A glTF model loaded with ModelAsset: a passenger jet landing at Haneda over 3D buildings" />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body { margin: 0; padding: 0; font-family: sans-serif; }
+    html, body { height: 100%; }
+    div#mapray-container { position: relative; height: calc(100% - 104px); }
+    div#panel {
+        display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px;
+        background-color: #E0E0E0; border-top: solid 1px #000000; padding: 8px;
+        font-size: 13px;
+    }
+    div#panel label { display: inline-flex; align-items: center; gap: 4px; }
+    div#status { flex-basis: 100%; font-family: monospace; font-size: 12px; }
+    div#credit { flex-basis: 100%; font-size: 11px; color: #404040; }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+
+<div id="panel">
+  <label>Speed <input id="speed" type="range" min="0" max="10" step="0.5" value="3"> <span id="speed_value">3.0</span>x</label>
+  <label>Camera <select id="camera">
+    <option value="chase" selected>Chase</option>
+    <option value="front">Front</option>
+    <option value="orbit">Orbit</option>
+    <option value="free">Free</option>
+  </select></label>
+  <label><input id="shadow" type="checkbox" checked> Shadow</label>
+  <label>Hour <input id="hour" type="range" min="15" max="19" step="0.1" value="17.5"> <span id="hour_value">17.5</span></label>
+  <div id="status">loading the model...</div>
+  <div id="credit">
+    Passenger jet: <a href="https://opengameart.org/content/jet-airplane">Jet airplane</a>, CC0, livery removed, PBR materials by make-passenger-jet.py.
+    Buildings: Mapray OpenTiles 3D city tiles.
+  </div>
+</div>
+
+<script>
+const ACCESS_TOKEN = "<your access token here>";
+
+const panel = document.getElementById( "panel" );
+// パネルの行数は画面幅で変わるので、実際の高さだけ地図を縮める
+document.getElementById( "mapray-container" ).style.height = `calc(100% - ${panel.offsetHeight}px)`;
+runPassengerJet();
+
+
+/** 旅客機が夕方の東京の 3D 建物 (B3D) の上を旋回し、羽田の 34L へ進入して着陸する */
+function runPassengerJet()
+{
+    // 経路が通る 2 次メッシュだけ読む。都心の旋回が 533935・533936・533945・533946、羽田が 533926。
+    // 最終進入の前の旋回が通る 533916 は東京湾の上で、建物のタイルが無い
+    const B3D_TILES = [ "533945", "533946", "533935", "533936", "533926" ];
+
+    const MODEL = {
+        url:   "../data/passenger-jet/passenger_jet.glb",
+        scale: 1.0,
+        ground: -3.797,   // 脚を下ろしたときの最下端 (前輪の下面) の Y。この分だけ持ち上げて車輪で接地させる
+    };
+
+    // glTF の座標系 (+Y 上・+X 機首) をアンカーのローカル系 (+Z 上・+Y が heading 方向) へ回す
+    const GLTF_TO_ANCHOR = [ 0.5, 0.5, 0.5, 0.5 ];
+
+    // 車輪と車輪の扉。最終進入で見せて脚を下ろし、それまでは隠して脚を上げた姿にする
+    const GEAR_NODE_NAMES = [ "Front Gear", "Rear Gear", "Front Gear Panel", "Rear Rear Panels" ];
+    const GEAR_DOWN_HEIGHT = 300;   // 着陸帯からの高さ (m)。経路上これを下回るのは最終進入だけ
+
+    // RWY 34L は進入端 139.785642, 35.536629 から真方位 330.0 度 (全長 3002 m)。
+    // 接地はそこから 400 m 先に置く
+    const TOUCHDOWN = { longitude: 139.7834, latitude: 35.5397 };
+
+    // 接地点の地形標高 (m)。getElevation は DEM が精しくなるまで数百 m も違う値を返すので、
+    // 毎フレーム引くと機体が飛び跳ねる。最精細まで読んだときの実測値を定数で置く
+    const FIELD_ELEVATION = 3.44;
+
+    // 都心の旋回。通過点を手で置くと曲率がばらついてバンク角が波打つので、円周だけは刻んで作る
+    const ORBIT = {
+        longitude: 139.7650, latitude: 35.6810,   // 皇居から東京駅にかけての上空
+        radius: 3200, entry_bearing: 315, sweep: 450, step: 15,
+        altitude_in: 2050, altitude_out: 1450,
+    };
+
+    // 旋回に入る前と、南へ出てから RWY 34L の最終進入に乗るまでの通過点 (経度, 緯度, 標高 m)。
+    // 標高は着陸帯を 0 とした高さで、実際の位置は接地点の地形標高を足して決める
+    const ROUTE_IN = [
+        [ 139.7000, 35.6700, 2300 ], [ 139.7150, 35.6820, 2200 ], [ 139.7290, 35.6950, 2100 ],
+    ];
+
+    // 半径 2200 m の右旋回 (通過点 7 個目から) で進入方位 330 度に乗り、3 度の降下角で降りる。
+    // 高さは車輪の下面の高さなので、接地後は 0 m で車輪が着陸帯に載る
+    const ROUTE_OUT = [
+        [ 139.8101, 35.6850, 1330 ], [ 139.8380, 35.6500, 1230 ], [ 139.8580, 35.6100, 1130 ],
+        [ 139.8700, 35.5700, 1000 ], [ 139.8730, 35.5350,  880 ], [ 139.8731, 35.5100,  780 ],
+        [ 139.8730, 35.4874,  700 ], [ 139.8715, 35.4806,  670 ], [ 139.8673, 35.4747,  640 ],
+        [ 139.8608, 35.4703,  610 ], [ 139.8529, 35.4679,  580 ], [ 139.8445, 35.4679,  545 ],
+        [ 139.8365, 35.4703,  505 ], [ 139.8315, 35.4734,  465 ], [ 139.8276, 35.4775,  425 ],
+        [ 139.8166, 35.4931,  314 ], [ 139.8000, 35.5164,  157 ], [ 139.7901, 35.5304,   63 ],
+        [ 139.7851, 35.5374,   19 ], [ 139.7834, 35.5397,    0 ], [ 139.7751, 35.5514,    0 ],
+    ];
+
+    const SAMPLE_STEP = 60;      // 通過点を滑らかにつなぎ直す間隔 (メートル)
+    const HEADING_WINDOW = 250;  // 進行方向を測る弦の半長。旋回半径が km 単位なので車より長く取る
+    const MAX_BANK = 30 * Math.PI / 180;
+    const GRAVITY = 9.80665;
+
+    // 機体を追うカメラ。offset は進行方向に対する視点の向き (度、0 で機首側)、
+    // distance は水平距離、rise は機体からの高さ (メートル)
+    const CHASE_VIEWS = {
+        chase: { offset: 180, distance: 180, rise: 55 },
+        front: { offset:   0, distance: 240, rise: 40 },
+    };
+    const ORBIT_VIEW = { distance: 170, rise: 40, period: 25 };
+
+    const DEG = Math.PI / 180;
+    const REF = { longitude: 139.79, latitude: 35.60 };
+    const M_PER_DEG_LAT = mapray.GeoMath.EARTH_RADIUS * DEG;
+    const M_PER_DEG_LON = M_PER_DEG_LAT * Math.cos( REF.latitude * DEG );
+
+    /** 基準点まわりの東西 / 南北のメートルへ。逆変換 toGeo と対になる正距円筒の写像 */
+    function toLocal( lon, lat )
+    {
+        return [ ( lon - REF.longitude ) * M_PER_DEG_LON, ( lat - REF.latitude ) * M_PER_DEG_LAT ];
+    }
+
+    function toGeo( x, y )
+    {
+        return { longitude: REF.longitude + x / M_PER_DEG_LON, latitude: REF.latitude + y / M_PER_DEG_LAT };
+    }
+
+
+    /** 都心の旋回を右回りに刻む。方位 b の点は中心から半径 radius だけ離れた円周上 */
+    function orbitPoints()
+    {
+        const dlat = ORBIT.radius / M_PER_DEG_LAT;
+        const dlon = ORBIT.radius / M_PER_DEG_LON;
+        const out = [];
+        for ( let a = 0; a <= ORBIT.sweep; a += ORBIT.step ) {
+            const b = ( ORBIT.entry_bearing + a ) * DEG;
+            const f = a / ORBIT.sweep;
+            out.push( [ ORBIT.longitude + dlon * Math.sin( b ),
+                        ORBIT.latitude + dlat * Math.cos( b ),
+                        ORBIT.altitude_in + ( ORBIT.altitude_out - ORBIT.altitude_in ) * f ] );
+        }
+        return out;
+    }
+
+    const ROUTE = [ ...ROUTE_IN, ...orbitPoints(), ...ROUTE_OUT ];
+
+    // 通過点を Catmull-Rom で SAMPLE_STEP ごとに打ち直す。折れ線のままでは角で
+    // 曲率が発散してバンク角が跳ねるため、曲率が連続する列にしてから姿勢を作る
+    const control = ROUTE.map( ( [ lon, lat, h ] ) => { const p = toLocal( lon, lat ); return [ p[0], p[1], h ]; } );
+
+    function catmullRom( p0, p1, p2, p3, t, dst )
+    {
+        const t2 = t * t;
+        const t3 = t2 * t;
+        for ( let k = 0; k < 3; ++k ) {
+            dst[k] = 0.5 * ( 2 * p1[k]
+                           + ( -p0[k] + p2[k] ) * t
+                           + ( 2 * p0[k] - 5 * p1[k] + 4 * p2[k] - p3[k] ) * t2
+                           + ( -p0[k] + 3 * p1[k] - 3 * p2[k] + p3[k] ) * t3 );
+        }
+        return dst;
+    }
+
+    const samples = [];   // [ x, y, h ] の列。等間隔ではなく、下の arc_length と対で使う
+    {
+        const scratch = [ 0, 0, 0 ];
+        const at = i => control[Math.min( control.length - 1, Math.max( 0, i ) )];
+        for ( let i = 0; i < control.length - 1; ++i ) {
+            const p0 = at( i - 1 ), p1 = at( i ), p2 = at( i + 1 ), p3 = at( i + 2 );
+            const chord = Math.hypot( p2[0] - p1[0], p2[1] - p1[1] );
+            const div = Math.max( 2, Math.ceil( chord / SAMPLE_STEP ) );
+            for ( let j = 0; j < div; ++j ) {
+                samples.push( catmullRom( p0, p1, p2, p3, j / div, scratch ).slice() );
+            }
+        }
+        samples.push( control[control.length - 1].slice() );
+    }
+
+    const arc_length = [ 0 ];
+    for ( let i = 1; i < samples.length; ++i ) {
+        arc_length.push( arc_length[i - 1]
+            + Math.hypot( samples[i][0] - samples[i - 1][0], samples[i][1] - samples[i - 1][1] ) );
+    }
+    const ROUTE_LENGTH = arc_length[arc_length.length - 1];
+
+    // 接地は最後から 2 番目の通過点。ここより先は地上走行なので姿勢を水平に固定する
+    const TOUCHDOWN_DISTANCE = ( () => {
+        const td = toLocal( TOUCHDOWN.longitude, TOUCHDOWN.latitude );
+        let best = 0;
+        let best_d2 = Infinity;
+        for ( let i = 0; i < samples.length; ++i ) {
+            const d2 = ( samples[i][0] - td[0] ) ** 2 + ( samples[i][1] - td[1] ) ** 2;
+            if ( d2 < best_d2 ) { best_d2 = d2; best = i; }
+        }
+        return arc_length[best];
+    } )();
+
+
+    /** 経路上の距離 s (メートル) の [ x, y, 標高 ] を dst に入れて返す */
+    function pointAt( s, dst )
+    {
+        const t = Math.min( ROUTE_LENGTH, Math.max( 0, s ) );
+        let lo = 0;
+        let hi = arc_length.length - 1;
+        while ( hi - lo > 1 ) {
+            const mid = ( lo + hi ) >> 1;
+            if ( arc_length[mid] <= t ) lo = mid; else hi = mid;
+        }
+        const span = arc_length[hi] - arc_length[lo];
+        const f = span > 0 ? ( t - arc_length[lo] ) / span : 0;
+        for ( let k = 0; k < 3; ++k ) dst[k] = samples[lo][k] + ( samples[hi][k] - samples[lo][k] ) * f;
+        return dst;
+    }
+
+    const point_a = [ 0, 0, 0 ];
+    const point_b = [ 0, 0, 0 ];
+
+    /** 経路上の距離 s での進行方向 (北基準時計回り、ラジアン) */
+    function headingAt( s )
+    {
+        pointAt( s - HEADING_WINDOW, point_a );
+        pointAt( s + HEADING_WINDOW, point_b );
+        return Math.atan2( point_b[0] - point_a[0], point_b[1] - point_a[1] );
+    }
+
+    /** 角度差を [-π, π) に畳む */
+    function wrapAngle( a )
+    {
+        return a - 2 * Math.PI * Math.floor( ( a + Math.PI ) / ( 2 * Math.PI ) );
+    }
+
+    /** 経路上の距離 s での水平曲率 (1/m、正で右旋回) */
+    function curvatureAt( s )
+    {
+        return wrapAngle( headingAt( s + HEADING_WINDOW ) - headingAt( s - HEADING_WINDOW ) )
+               / ( 2 * HEADING_WINDOW );
+    }
+
+    /** 経路上の距離 s での経路角 (ラジアン、正で上昇) */
+    function climbAngleAt( s )
+    {
+        pointAt( s - HEADING_WINDOW, point_a );
+        pointAt( s + HEADING_WINDOW, point_b );
+        return Math.atan2( point_b[2] - point_a[2],
+                           Math.hypot( point_b[0] - point_a[0], point_b[1] - point_a[1] ) );
+    }
+
+
+    // 高度で対地速度を決め、区間ごとに積んで 時刻 -> 経路上の距離 のキーフレームにする
+    const SPEED_BY_ALTITUDE = [ [ 6, 76 ], [ 400, 92 ], [ 700, 110 ], [ 1700, 125 ], [ 2300, 125 ] ];
+    const ROLLOUT_SPEED_END = 12;
+
+    function speedAt( s, altitude )
+    {
+        if ( s >= TOUCHDOWN_DISTANCE ) {
+            const f = Math.min( 1, ( s - TOUCHDOWN_DISTANCE ) / Math.max( 1, ROUTE_LENGTH - TOUCHDOWN_DISTANCE ) );
+            return 76 + ( ROLLOUT_SPEED_END - 76 ) * f;
+        }
+        const table = SPEED_BY_ALTITUDE;
+        if ( altitude <= table[0][0] ) return table[0][1];
+        for ( let i = 1; i < table.length; ++i ) {
+            if ( altitude <= table[i][0] ) {
+                const f = ( altitude - table[i - 1][0] ) / ( table[i][0] - table[i - 1][0] );
+                return table[i - 1][1] + ( table[i][1] - table[i - 1][1] ) * f;
+            }
+        }
+        return table[table.length - 1][1];
+    }
+
+    const keyframes = [];
+    let flight_time = 0;
+    {
+        const scratch = [ 0, 0, 0 ];
+        const KEY_STEP = 500;
+        let prev_s = 0;
+        let prev_v = speedAt( 0, samples[0][2] );
+        keyframes.push( mapray.animation.Time.fromNumber( 0 ), 0 );
+        for ( let s = KEY_STEP; s < ROUTE_LENGTH; s += KEY_STEP ) {
+            const v = speedAt( s, pointAt( s, scratch )[2] );
+            flight_time += ( s - prev_s ) / ( 0.5 * ( prev_v + v ) );
+            keyframes.push( mapray.animation.Time.fromNumber( flight_time ), s );
+            prev_s = s;
+            prev_v = v;
+        }
+        const v_end = speedAt( ROUTE_LENGTH, samples[samples.length - 1][2] );
+        flight_time += ( ROUTE_LENGTH - prev_s ) / ( 0.5 * ( prev_v + v_end ) );
+        keyframes.push( mapray.animation.Time.fromNumber( flight_time ), ROUTE_LENGTH );
+    }
+
+    const distance_curve = new mapray.animation.KFLinearCurve( mapray.animation.Type.find( "number" ), keyframes );
+
+    let path_distance = 0;
+
+    // 経路上の距離はシーングラフのパラメータではないので、それを受け取る BindingBlock を自分で作る
+    const flight_block = new mapray.animation.EasyBindingBlock();
+    flight_block.addEntry( "distance", [ mapray.animation.Type.find( "number" ) ], null, value => { path_distance = value; } );
+
+    const updater = new mapray.animation.Updater();
+    flight_block.bind( "distance", updater, distance_curve );
+
+
+    const cloudApi = new mapray.cloud.CloudApiV2({
+        tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+        token: ACCESS_TOKEN,
+    });
+
+    const ui = {
+        speed:       document.getElementById( "speed" ),
+        speed_value: document.getElementById( "speed_value" ),
+        camera:      document.getElementById( "camera" ),
+        shadow:      document.getElementById( "shadow" ),
+        hour:        document.getElementById( "hour" ),
+        hour_value:  document.getElementById( "hour_value" ),
+        status:      document.getElementById( "status" ),
+    };
+
+    let aircraft = null;
+    const gear_nodes = [];
+    let gear_down = null;
+
+    const plane_point = [ 0, 0, 0 ];
+    const plane_geo = new mapray.GeoPoint();
+    const plane_orientation = new mapray.Orientation();
+    const attitude_quaternion = mapray.GeoMath.createVector4();
+
+
+    const eye_geo = new mapray.GeoPoint();
+    const look_geo = new mapray.GeoPoint();
+    const eye_mlocs = mapray.GeoMath.createMatrix();
+    const look_gocs = mapray.GeoMath.createVector3();
+    const cam_up = mapray.GeoMath.createVector3();
+    const cam_x = mapray.GeoMath.createVector3();
+    const cam_y = mapray.GeoMath.createVector3();
+    const cam_z = mapray.GeoMath.createVector3();
+
+    /** eye_geo から look_geo を見る view_to_gocs をカメラへ直接入れる。
+     *  StandardUIViewer 経由だと適用が 1 フレーム遅れ、機体が跳ねて見える */
+    function placeCamera( camera )
+    {
+        eye_geo.getMlocsToGocsMatrix( eye_mlocs );
+        look_geo.getAsGocs( look_gocs );
+
+        cam_z[0] = eye_mlocs[12] - look_gocs[0];
+        cam_z[1] = eye_mlocs[13] - look_gocs[1];
+        cam_z[2] = eye_mlocs[14] - look_gocs[2];
+        mapray.GeoMath.normalize3( cam_z, cam_z );
+
+        cam_up[0] = eye_mlocs[8];
+        cam_up[1] = eye_mlocs[9];
+        cam_up[2] = eye_mlocs[10];
+        mapray.GeoMath.cross3( cam_up, cam_z, cam_x );
+        mapray.GeoMath.normalize3( cam_x, cam_x );
+        mapray.GeoMath.cross3( cam_z, cam_x, cam_y );
+
+        const m = camera.view_to_gocs;
+        m[0] = cam_x[0]; m[1] = cam_x[1]; m[2]  = cam_x[2];  m[3]  = 0;
+        m[4] = cam_y[0]; m[5] = cam_y[1]; m[6]  = cam_y[2];  m[7]  = 0;
+        m[8] = cam_z[0]; m[9] = cam_z[1]; m[10] = cam_z[2];  m[11] = 0;
+        m[12] = eye_mlocs[12]; m[13] = eye_mlocs[13]; m[14] = eye_mlocs[14]; m[15] = 1;
+    }
+
+
+    function applyGear( down )
+    {
+        if ( down === gear_down ) return;
+        gear_down = down;
+        for ( const node of gear_nodes ) node.setVisible( down );
+    }
+
+
+    class LandingViewer extends maprayui.StandardUIViewer {
+
+        constructor( container )
+        {
+            // Atmosphere が無いと太陽と PBR のライティングが効かない
+            super( container, {
+                dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() ),
+                atmosphere: new mapray.Atmosphere(),
+            } );
+            this.clock = 0;
+            this.orbit_phase = 0;
+            this.bank = 0;
+            this.pitch = 0;
+            this.ground_speed = 0;
+        }
+
+        onUpdateFrame( delta_time )
+        {
+            super.onUpdateFrame( delta_time );
+
+            // 空は大気の LUT ができてから焼かれる。焼き上がる前に選ぶと未読み込みの警告が出るので、焼けてから選ぶ
+            const scene = this.viewer.scene;
+            if ( scene.environment_map === null && scene.hasEnvironmentMap( "sky" ) ) scene.setEnvironmentMap( "sky" );
+            if ( aircraft === null ) return;
+
+            this.clock = ( this.clock + delta_time * Number( ui.speed.value ) ) % flight_time;
+            this.orbit_phase = ( this.orbit_phase + delta_time * 2 * Math.PI / ORBIT_VIEW.period ) % ( 2 * Math.PI );
+            updater.update( mapray.animation.Time.fromNumber( this.clock ) );
+
+            pointAt( path_distance, plane_point );
+            const heading = headingAt( path_distance );
+            const geo = toGeo( plane_point[0], plane_point[1] );
+            const on_ground = path_distance >= TOUCHDOWN_DISTANCE;
+            // 接地後の 2 点の間は Catmull-Rom が 0 m より最大 1.4 m 下へ膨らむので、車輪が沈まないよう 0 に留める
+            if ( on_ground ) plane_point[2] = 0;
+
+            this.ground_speed = speedAt( path_distance, plane_point[2] );
+
+            // 経路の高さは着陸帯基準なので、ABSOLUTE で置くには接地点の地形標高を足す
+            const altitude = plane_point[2] + FIELD_ELEVATION;
+
+            plane_geo.longitude = geo.longitude;
+            plane_geo.latitude  = geo.latitude;
+            plane_geo.altitude  = altitude;
+            anchor.setPosition( plane_geo );
+            plane_orientation.heading = heading / DEG;
+            anchor.setOrientation( plane_orientation );
+
+            // 釣り合い旋回 tan(バンク) = 速度^2 × 曲率 / g。接地後は主脚が付くので水平
+            const curvature = curvatureAt( path_distance );
+            const bank = on_ground ? 0
+                : Math.max( -MAX_BANK, Math.min( MAX_BANK,
+                    Math.atan( this.ground_speed * this.ground_speed * curvature / GRAVITY ) ) );
+
+            // 機首上げは経路角に迎角を足したもの。速度が落ちるほど迎角が増える
+            const slow_ratio = 1 - Math.max( 0, Math.min( 1, ( this.ground_speed - 76 ) / 50 ) );
+            const pitch = on_ground ? 0 : climbAngleAt( path_distance ) + ( 2 + 5.5 * slow_ratio ) * DEG;
+
+            this.bank = bank;
+            this.pitch = pitch;
+
+            // アンカーのローカル系で +X は右翼、+Y は機首、+Z は上。
+            // 親から順に ピッチ (X 軸まわり) → バンク (Y 軸まわり) で機体姿勢になる
+            const sp = Math.sin( pitch / 2 );
+            const cp = Math.cos( pitch / 2 );
+            const sb = Math.sin( bank / 2 );
+            const cb = Math.cos( bank / 2 );
+            attitude_quaternion[0] = sp * cb;
+            attitude_quaternion[1] = cp * sb;
+            attitude_quaternion[2] = sp * sb;
+            attitude_quaternion[3] = cp * cb;
+            attitude.setLocalQuaternion( attitude_quaternion );
+
+            applyGear( plane_point[2] < GEAR_DOWN_HEIGHT );
+
+            const mode = ui.camera.value;
+            if ( mode !== "free" ) {
+                // Chase / Front は進行方向に対する定位置、Orbit は機体まわりを一定周期で回る
+                const view = mode === "orbit" ? ORBIT_VIEW : CHASE_VIEWS[mode];
+                const bearing = mode === "orbit"
+                    ? this.orbit_phase
+                    : heading + view.offset * DEG;
+                const eye = toGeo( plane_point[0] + Math.sin( bearing ) * view.distance,
+                                   plane_point[1] + Math.cos( bearing ) * view.distance );
+
+                eye_geo.longitude = eye.longitude;
+                eye_geo.latitude  = eye.latitude;
+                eye_geo.altitude  = altitude + view.rise;
+                look_geo.longitude = geo.longitude;
+                look_geo.latitude  = geo.latitude;
+                look_geo.altitude  = altitude;
+
+                // near / far と Free へ切り替えたときの初期姿勢はカメラパラメータ側が持つ
+                this.setCameraPosition( { longitude: eye_geo.longitude, latitude: eye_geo.latitude,
+                                          height: eye_geo.altitude } );
+                this.setLookAtPosition( { longitude: look_geo.longitude, latitude: look_geo.latitude,
+                                          height: look_geo.altitude } );
+                placeCamera( this.viewer.camera );
+            }
+
+            ui.status.textContent =
+                  `t ${this.clock.toFixed( 0 )} / ${flight_time.toFixed( 0 )} s`
+                + `  distance ${( path_distance / 1000 ).toFixed( 2 )} / ${( ROUTE_LENGTH / 1000 ).toFixed( 2 )} km`
+                + `  alt ${altitude.toFixed( 0 )} m (${plane_point[2].toFixed( 0 )} over the field)`
+                + `  speed ${this.ground_speed.toFixed( 0 )} m/s`
+                + `  heading ${( ( heading / DEG + 360 ) % 360 ).toFixed( 0 )} deg`
+                + `  pitch ${( pitch / DEG ).toFixed( 1 )} deg`
+                + `  bank ${( bank / DEG ).toFixed( 1 )} deg`
+                + `  gear ${gear_down ? "down" : "up"}`
+                + ( on_ground ? "  on the runway" : "" );
+        }
+    }
+
+    const viewer = new LandingViewer( "mapray-container" );
+    viewer.viewer.render_effects.setHDRMode( mapray.RenderEffects.HDRMode.ON );
+
+    const scene = viewer.viewer.scene;
+
+    // 塗装のクリアコートに夕方の空を映す。空から焼き直すので時刻を変えると反射も追従する
+    scene.enableAtmosphereDrivenEnvironmentMap( "sky", 30 );
+
+    const anchor = new mapray.GeospatialAnchor();
+    anchor.setPosition( new mapray.GeoPoint( ROUTE[0][0], ROUTE[0][1], ROUTE[0][2] ) );
+    anchor.setAltitudeMode( mapray.AltitudeMode.ABSOLUTE );
+    scene.addNode( anchor );
+
+    // アンカーは setLocalXxx を受け付けないので、姿勢と模型寸法の補正は子の Node で作る
+    const attitude = new mapray.Node();
+    anchor.addChild( attitude );
+
+    const body = new mapray.Node();
+    body.setLocalQuaternion( GLTF_TO_ANCHOR );
+    body.setLocalScale( [ MODEL.scale, MODEL.scale, MODEL.scale ] );
+    body.setLocalPosition( [ 0, 0, -MODEL.ground * MODEL.scale ] );
+    attitude.addChild( body );
+
+    viewer.setCameraPosition( { longitude: 139.7860, latitude: 35.5300, height: 900 } );
+    viewer.setLookAtPosition( { longitude: TOUCHDOWN.longitude, latitude: TOUCHDOWN.latitude, height: 0 } );
+
+
+    /** 仰角・方位 (北基準時計回り、度) から都心での GOCS 方向ベクトル */
+    function sunDirection( elevation_deg, azimuth_deg )
+    {
+        const phi = REF.latitude * DEG;
+        const lambda = REF.longitude * DEG;
+        const up    = [ Math.cos( phi ) * Math.cos( lambda ), Math.cos( phi ) * Math.sin( lambda ), Math.sin( phi ) ];
+        const east  = [ -Math.sin( lambda ), Math.cos( lambda ), 0 ];
+        const north = [ -Math.sin( phi ) * Math.cos( lambda ), -Math.sin( phi ) * Math.sin( lambda ), Math.cos( phi ) ];
+        const el = elevation_deg * DEG;
+        const az = azimuth_deg * DEG;
+        const dir = mapray.GeoMath.createVector3();
+        for ( let i = 0; i < 3; ++i ) {
+            dir[i] = Math.cos( el ) * Math.sin( az ) * east[i]
+                   + Math.cos( el ) * Math.cos( az ) * north[i]
+                   + Math.sin( el ) * up[i];
+        }
+        return mapray.GeoMath.normalize3( dir, dir );
+    }
+
+
+    let sun_elevation = 0;
+    let sun_azimuth = 0;
+
+    function applySun()
+    {
+        const hour = Number( ui.hour.value );
+        ui.hour_value.textContent = hour.toFixed( 1 );
+        // 暦の計算はせず、15 時から日没までを直線で結んで夕方の低い日射を作る
+        sun_elevation = Math.max( 1, 30 * ( 19 - hour ) / 4 );
+        sun_azimuth = 245 + ( hour - 15 ) * 11.75;
+        viewer.viewer.sun.setSunDirection( sunDirection( sun_elevation, sun_azimuth ) );
+    }
+
+
+    function loadBuildings()
+    {
+        for ( const tile of B3D_TILES ) {
+            const provider = new mapray.StandardB3dProvider( { url: `https://opentiles.mapray.com/3dcity/${tile}/tile-index.json` } );
+            viewer.viewer.b3d_collection.createScene( provider );
+        }
+    }
+
+
+    async function loadAircraft()
+    {
+        const asset = new mapray.ModelAsset( scene, MODEL.url );
+        await asset.load();
+
+        aircraft = asset.createInstance();
+        body.addChild( aircraft );
+
+        for ( const name of GEAR_NODE_NAMES ) gear_nodes.push( asset.getNode( aircraft, name ) );
+    }
+
+    loadAircraft().catch( error => { ui.status.textContent = "load failed: " + error.message; } );
+
+    viewer.viewer.init_promise.then( () => {
+        loadBuildings();
+        viewer.viewer.light_shadow?.setEnabled( ui.shadow.checked );
+    } );
+
+    ui.speed.addEventListener( "input", () => { ui.speed_value.textContent = Number( ui.speed.value ).toFixed( 1 ); } );
+    ui.shadow.addEventListener( "change", () => { viewer.viewer.light_shadow?.setEnabled( ui.shadow.checked ); } );
+    ui.hour.addEventListener( "input", applySun );
+    applySun();
+}
+</script>
+</body>
+</html>

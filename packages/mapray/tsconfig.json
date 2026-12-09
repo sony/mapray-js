@@ -1,7 +1,7 @@
 {
   "compilerOptions": {
-    "target": "es6",
-    "lib": [ "es6", "dom" ],
+    "target": "es2017",
+    "lib": [ "es2017", "dom" ],
     "module": "esnext",
     "moduleResolution": "node",
     "esModuleInterop": true,
@@ -27,7 +27,6 @@
     "noFallthroughCasesInSwitch": true,
 
     "rootDir": "src",
-    "baseUrl": "src/",
     "outDir": "out",
   },
   "typedocOptions": {
@@ -43,6 +42,7 @@
   ],
   "exclude": [
     "node_modules/**/*",
-    "dist/**/*"
+    "dist/**/*",
+    "src/worker/dist/**/*"
   ]
 }

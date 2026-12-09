@@ -12,13 +12,13 @@ import { FeatureState as ExprFeatureState } from "./expression";
  * ただし `"prop-name"` プロパティが存在しないとき、またはフィーチャーに
  * 対する `FeatureState` インスタンスが存在しないときは `null` が得られる。
  *
- * `FeatureState` インスタンスは [[StyleManager.ensureFeatureState]]
+ * `FeatureState` インスタンスは {@link StyleManager.ensureFeatureState}
  * により生成することができる。
  */
 export class FeatureState {
 
     /**
-     * 起源となる [[StyleManager]] インスタンス
+     * 起源となる {@link StyleManager} インスタンス
      */
     public readonly style_manager: StyleManager;
 

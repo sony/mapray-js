@@ -45,7 +45,7 @@ export const DIST_FACTOR = 1 / 20.0;
 /**
  * テクスチャのサンプル値と符号付き距離の関係を表す係数 2
  *
- * 詳細は [[DIST_FACTOR]] を参照のこと。
+ * 詳細は {@link DIST_FACTOR} を参照のこと。
  *
  * @remarks
  *

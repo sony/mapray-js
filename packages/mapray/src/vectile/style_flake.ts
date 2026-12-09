@@ -6,7 +6,6 @@ import { parseTile } from "./mvt_parser";
 import type { Context as ExprContext } from "./expression";
 import type RenderStage from "../RenderStage";
 import type Primitive from "../Primitive";
-import type DemBinary from "../DemBinary";
 import type DemSampler from "../DemSampler";
 import type { Area } from "../AreaUtil";
 
@@ -17,22 +16,22 @@ import type { Area } from "../AreaUtil";
 export class StyleFlake {
 
     /**
-     * Flake に対する直近の DEM サンプラー
+     * Flake に対する DemSampler
      */
     readonly dem_sampler: DemSampler;
 
 
     /**
      * @param style_manager - 起源となる `StyleManager` インスタンス
-     * @param nearest_dem   - 直近の DEM データ
+     * @param dem_sampler   - DemSampler
      */
     constructor( style_manager: StyleManager,
-                 nearest_dem:   DemBinary )
+                 dem_sampler: DemSampler )
     {
         this._style_manager = style_manager;
         this._source_states = new Map();
         this._layer_flakes  = new Map();
-        this.dem_sampler    = nearest_dem.newLinearSampler();
+        this.dem_sampler    = dem_sampler;
     }
 
 
@@ -87,12 +86,12 @@ export class StyleFlake {
 
 
     /**
-     * `style_layer` に対応する [[LayerFlake]] インスタンスを評価する。
+     * `style_layer` に対応する {@link LayerFlake} インスタンスを評価する。
      *
      * `LayerFlake` インスタンスが存在しない場合は、評価済みのインスタ
      * ンスを生成する。
      *
-     * @returns  評価した [[LayerFlake]] インスタンス
+     * @returns  評価した {@link LayerFlake} インスタンス
      */
     private evaluateLayer( style_layer: StyleLayer,
                            tile_layer:  TileLayer,
@@ -182,6 +181,29 @@ export class StyleFlake {
     private _countTileRequested( delta: number ): void
     {
         return this._style_manager.__countTileRequested( delta );
+    }
+
+
+    /**
+     * LayerFeature 原点から描画位置までの最大オフセット量の取得
+     * @returns [ x 方向のオフセット最大値, y 方向のオフセット最大値 ] default. [0, 0]
+     * @internal
+     */
+    getLayerFeatureOffsetMax(): number[]
+    {
+        const ret = [0, 0];
+
+        for ( const layer_flake of this._layer_flakes.values() ) {
+            const offset_max = layer_flake.getLayerFeatureOffsetMax();
+            if ( ret[0] < offset_max[0] ) {
+                ret[0] = offset_max[0];
+            }
+            if ( ret[1] < offset_max[1] ) {
+                ret[1] = offset_max[1];
+            }
+        }
+
+        return ret;
     }
 
 
@@ -292,7 +314,7 @@ class SourceState {
 
 
     /**
-     * 辞書: mvt レイヤー名 -> [[TileLayer]] インスタンス
+     * 辞書: mvt レイヤー名 -> {@link TileLayer} インスタンス
      */
     private readonly _tile_layers: Map<string, TileLayer>;
 
@@ -300,7 +322,7 @@ class SourceState {
 
 
 /**
- * [[SourceState]] で使用するタイルの状態
+ * {@link SourceState} で使用するタイルの状態
  */
 const enum TileStatus {
 
@@ -331,7 +353,7 @@ const enum TileStatus {
 
 
 /**
- * [[StyleFlake.getPrimitives]] に与えるコンテキスト
+ * {@link StyleFlake.getPrimitives} に与えるコンテキスト
  */
 export interface FlakeContext extends Area, ExprContext {
 

@@ -78,7 +78,29 @@ test('random_clone', () => {
     }
 
     let cloned = map.clone();
+
+    expect(cloned.size).toBe( map.size );
+    let a = map.findFirst();
+    let b = cloned.findFirst();
+    while ( a !== null ) {
+        expect(b).not.toBeNull();
+        expect(b.key).toBe( a.key );
+        expect(b.value).toBe( a.value );
+        a = a.findSuccessor();
+        b = b.findSuccessor();
+    }
+    expect(b).toBeNull();
+
+    // 複製を空にしても元は影響を受けない (節点を共有していない)
+    const original_keys = [];
+    for ( let it = map.findFirst(); it !== null; it = it.findSuccessor() ) original_keys.push( it.key );
+    expect( map.findFirst() ).not.toBe( cloned.findFirst() );
     cloned.remove( cloned.findFirst(), null );
+    assert_empty( cloned );
+    const keys = [];
+    for ( let it = map.findFirst(); it !== null; it = it.findSuccessor() ) keys.push( it.key );
+    expect(keys).toEqual( original_keys );
+    expect(map.size).toBe( original_keys.length );
 });
 
 
@@ -181,8 +203,8 @@ test('random_overall', () => {
         expect(equal).not.toBeNull();
         expect(lower.key).toEqual(key);
         expect(lower.value).toEqual(value2);
-        expect(equal.key).toEqual(key);
-        expect(equal.value).toEqual(value2);
+        expect(equal && equal.key).toEqual(key);
+        expect(equal && equal.value).toEqual(value2);
   
         items.push( lower );
     }

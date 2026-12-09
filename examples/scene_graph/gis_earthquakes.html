@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>A year of earthquakes on the globe</title>
+  <meta property="og:description" content="7,862 earthquakes of magnitude 4.5 or more from the USGS catalog, drawn as one InstancedMeshNode: columns colored by depth and sized by magnitude rise with a ripple as a year is replayed, all animated on the GPU by a material hook" />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body { margin: 0; padding: 0; font-family: sans-serif; }
+    html, body { height: 100%; }
+    div#mapray-container { position: relative; height: calc(100% - 136px); }
+    div#panel {
+        display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px;
+        background-color: #E0E0E0; border-top: solid 1px #000000; padding: 8px;
+        font-size: 13px;
+    }
+    div#panel label { display: inline-flex; align-items: center; gap: 4px; }
+    div#status { flex-basis: 100%; font-family: monospace; font-size: 12px; }
+    div#credit { flex-basis: 100%; font-size: 11px; color: #404040; }
+    span.legend { display: inline-block; width: 120px; height: 10px; border: solid 1px #808080;
+                  background: linear-gradient( to right, #ffe14a, #ff4a1a, #d01a8c, #4a3cff ); }
+    span.height_legend { display: inline-block; width: 100px; height: 16px; background-color: #a0a0a0;
+                         clip-path: polygon( 0 100%, 100% 0, 100% 100% ); }
+    div#tooltip {
+        position: absolute; display: none; pointer-events: none; padding: 4px 8px;
+        background-color: rgba( 0, 0, 0, 0.75 ); color: #FFFFFF; font: 12px/1.4 monospace; border-radius: 3px;
+    }
+    div#overlay {
+        position: absolute; top: 12px; left: 12px; z-index: 1; max-width: 320px;
+        background-color: rgba( 0, 0, 0, 0.6 ); color: #FFFFFF; font-size: 12px; line-height: 1.5;
+        padding: 10px 12px; border-radius: 6px; pointer-events: none;
+    }
+    div#overlay h1 { margin: 0 0 4px; font-size: 14px; font-weight: bold; }
+    div#overlay div#overlay_source { font-size: 11px; color: #D0D0D0; margin-bottom: 6px; }
+    div#overlay div#overlay_status { font-family: monospace; margin-bottom: 6px; }
+    div#overlay ul#overlay_legend { list-style: none; margin: 0; padding: 0; font-size: 11px; }
+    div#overlay ul#overlay_legend li { display: flex; align-items: center; gap: 6px; margin-top: 2px; }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container">
+  <div id="overlay">
+    <h1>A year of earthquakes on the globe</h1>
+    <div id="overlay_source">USGS Earthquake Hazards Program (public domain) — magnitude 4.5+, 2025-11-01 to 2026-10-31</div>
+    <div id="overlay_status">loading…</div>
+    <ul id="overlay_legend">
+      <li>Height M4.5 <span class="height_legend"></span> M7+ = magnitude</li>
+      <li>Depth 0 km <span class="legend"></span> 700 km = column color</li>
+      <li>Glow + ripple = days since the quake (fades out after a few days)</li>
+    </ul>
+  </div>
+</div>
+<div id="tooltip"></div>
+
+<div id="panel">
+  <button id="play">Pause</button>
+  <label>Date <input id="day" type="range" min="0" max="365" step="0.1" value="0"></label>
+  <label>Speed <input id="speed" type="range" min="1" max="60" step="1" value="15"> <span id="speed_value">15</span> days/s</label>
+  <label>Magnitude &ge; <input id="min_mag" type="range" min="4.5" max="7" step="0.1" value="4.5"> <span id="min_mag_value">4.5</span></label>
+  <label>View <select id="view">
+    <option value="japan" selected>Japan</option>
+    <option value="pacific">West Pacific</option>
+    <option value="andes">Andes</option>
+    <option value="world">World</option>
+  </select></label>
+  <div id="status">loading the earthquakes...</div>
+  <div id="credit">
+    Earthquakes: U.S. Geological Survey, Earthquake Hazards Program (public domain), magnitude 4.5 or more,
+    2025-11-01 to 2026-10-31, kept in <code>examples/data/earthquakes/</code> (remade with <code>fetch-usgs.mjs</code> there).
+    Hover a column to see the event.
+  </div>
+</div>
+
+<script>
+const ACCESS_TOKEN = "<your access token here>";
+
+const DATA_URL = "../data/earthquakes/earthquakes.json";
+const DAY_MS = 86400000;
+const DEG = Math.PI / 180;
+
+// 柱の太さと高さ (m)。高さはマグニチュードが 1 増えるごとに約 1.8 倍にして、大きい地震を目立たせる
+const COLUMN_WIDTH = 9000;
+const columnHeight = magnitude => 60000 * Math.pow( 1.8, magnitude - 4.5 );
+
+// 波紋の板の半径は柱の太さの RIPPLE_SCALE 倍まで広がる
+const RIPPLE_SCALE = 30;
+
+const VIEWS = {
+    // 日本海溝沿いの密な集まりを斜めから見下ろし、柱の高さの違いが分かる近さにしてある
+    japan:   { camera: [ 140.0, 28.0, 700000 ], look: [ 143.0, 38.0, 0 ] },
+    pacific: { camera: [ 150.0, -20.0, 3000000 ], look: [ 150.0, 5.0, 0 ] },
+    andes:   { camera: [ -55.0, -38.0, 2500000 ], look: [ -72.0, -20.0, 0 ] },
+    world:   { camera: [ 160.0, -30.0, 16000000 ], look: [ 160.0, 5.0, 0 ] },
+};
+
+const ui = {
+    play:          document.getElementById( "play" ),
+    day:           document.getElementById( "day" ),
+    speed:         document.getElementById( "speed" ),
+    speed_value:   document.getElementById( "speed_value" ),
+    min_mag:       document.getElementById( "min_mag" ),
+    min_mag_value: document.getElementById( "min_mag_value" ),
+    view:          document.getElementById( "view" ),
+    status:        document.getElementById( "status" ),
+    tooltip:       document.getElementById( "tooltip" ),
+    overlay_status: document.getElementById( "overlay_status" ),
+};
+
+let events = [];
+let start_ms = 0;
+let playing = true;
+let quakes = null;
+
+
+// 柱も波紋も、地震ごとの値 (震源の深さ・マグニチュード・発生日) をインスタンス属性で持ち、
+// 再生中の日付 now_day だけを毎フレーム uniform で渡す。表示・成長・発光・波紋はすべて GPU で決まる。
+// quake = ( 深さ 0〜1 (700 km で 1)、マグニチュード、発生日 (データの先頭からの日数)、未使用 )
+const SHARED = `
+float ageOf( vec4 quake ) { return now_day - quake.z; }
+bool hiddenOf( vec4 quake ) { return quake.z > now_day || quake.y < min_magnitude; }
+`;
+
+const SHARED_WGSL = `
+fn ageOf( quake : vec4<f32> ) -> f32 { return u_hook.now_day - quake.z; }
+fn hiddenOf( quake : vec4<f32> ) -> bool { return quake.z > u_hook.now_day || quake.y < u_hook.min_magnitude; }
+`;
+
+const column_hook = new mapray.MaterialHook( {
+    vertex_glsl: SHARED + `
+void materialVertexMesh( inout VertexInputs v ) {
+    vec4 quake = v.instance_quake;
+    if ( hiddenOf( quake ) ) { v.position = vec3( 0.0 ); return; }
+    // 発生から約半日かけて地面から伸びる (柱のメッシュは y = -0.5〜0.5)
+    float grow = smoothstep( 0.0, 0.5, ageOf( quake ) );
+    // 遠くから見ても柱が見えるよう、カメラの高さに合わせて太く、少し高くする (地面の側を基準に伸ばす)
+    v.position.y = ( v.position.y + 0.5 ) * grow * sqrt( width_scale ) - 0.5;
+    v.position.xz *= width_scale;
+    v.custom0.x = ageOf( quake );
+}`,
+    fragment_glsl: `
+vec3 depthColor( float t ) {
+    vec3 a = vec3( 1.0, 0.85, 0.2 ), b = vec3( 1.0, 0.25, 0.08 ), c = vec3( 0.8, 0.08, 0.5 ), d = vec3( 0.25, 0.2, 1.0 );
+    return t < 0.15 ? mix( a, b, t / 0.15 ) : t < 0.45 ? mix( b, c, ( t - 0.15 ) / 0.3 ) : mix( c, d, clamp( ( t - 0.45 ) / 0.55, 0.0, 1.0 ) );
+}
+void material( inout MaterialInputs m ) {
+    vec3 color = depthColor( m.instance_quake.x );
+    float age = m.custom0.x;
+    // 起きた直後は強く光り、古いものほど暗くする
+    float flash = exp( -age / 1.5 );
+    float fade = mix( 0.35, 1.0, exp( -age / 60.0 ) );
+    m.baseColor.rgb = color * 0.3;
+    m.emissive = color * ( fade * 0.6 + flash * 6.0 );
+}`,
+    vertex_wgsl: SHARED_WGSL + `
+fn materialVertexMesh( v : ptr<function, VertexInputs> ) {
+    let quake = (*v).instance_quake;
+    if ( hiddenOf( quake ) ) { (*v).position = vec3<f32>( 0.0 ); return; }
+    let grow = smoothstep( 0.0, 0.5, ageOf( quake ) );
+    (*v).position.y = ( (*v).position.y + 0.5 ) * grow * sqrt( u_hook.width_scale ) - 0.5;
+    (*v).position.x *= u_hook.width_scale;
+    (*v).position.z *= u_hook.width_scale;
+    (*v).custom0.x = ageOf( quake );
+}`,
+    fragment_wgsl: `
+fn depthColor( t : f32 ) -> vec3<f32> {
+    let a = vec3<f32>( 1.0, 0.85, 0.2 );
+    let b = vec3<f32>( 1.0, 0.25, 0.08 );
+    let c = vec3<f32>( 0.8, 0.08, 0.5 );
+    let d = vec3<f32>( 0.25, 0.2, 1.0 );
+    return select( select( mix( c, d, clamp( ( t - 0.45 ) / 0.55, 0.0, 1.0 ) ), mix( b, c, ( t - 0.15 ) / 0.3 ), t < 0.45 ), mix( a, b, t / 0.15 ), t < 0.15 );
+}
+fn material( m : ptr<function, MaterialInputs> ) {
+    let color = depthColor( (*m).instance_quake.x );
+    let age = (*m).custom0.x;
+    let flash = exp( -age / 1.5 );
+    let fade = mix( 0.35, 1.0, exp( -age / 60.0 ) );
+    (*m).baseColor = vec4<f32>( color * 0.3, (*m).baseColor.a );
+    (*m).emissive = color * ( fade * 0.6 + flash * 6.0 );
+}`,
+    instance_attributes: [ { name: "quake", size: 4 } ],
+} );
+
+const ripple_hook = new mapray.MaterialHook( {
+    vertex_glsl: SHARED + `
+void materialVertexMesh( inout VertexInputs v ) {
+    vec4 quake = v.instance_quake;
+    float age = ageOf( quake );
+    // 波紋は発生から 3 日の間だけ。それ以外は板を潰して描かない
+    if ( hiddenOf( quake ) || age > 3.0 ) { v.position = vec3( 0.0 ); return; }
+    float radius = age / 3.0;
+    v.position.xy *= radius * min( width_scale, 2.0 );
+    v.custom0.x = age;
+}`,
+    fragment_glsl: `
+void material( inout MaterialInputs m ) {
+    // 板の中心からの距離 (0〜1)。外周の細い輪だけを残す
+    float d = length( m.texcoord - 0.5 ) * 2.0;
+    if ( d > 1.0 || d < 0.85 ) discard;
+    float strength = 1.0 - m.custom0.x / 3.0;
+    m.baseColor.rgb = vec3( 0.0 );
+    m.emissive = vec3( 1.0, 0.6, 0.3 ) * strength * 4.0;
+}`,
+    vertex_wgsl: SHARED_WGSL + `
+fn materialVertexMesh( v : ptr<function, VertexInputs> ) {
+    let quake = (*v).instance_quake;
+    let age = ageOf( quake );
+    if ( hiddenOf( quake ) || age > 3.0 ) { (*v).position = vec3<f32>( 0.0 ); return; }
+    let radius = age / 3.0;
+    (*v).position.x *= radius * min( u_hook.width_scale, 2.0 );
+    (*v).position.y *= radius * min( u_hook.width_scale, 2.0 );
+    (*v).custom0.x = age;
+}`,
+    fragment_wgsl: `
+fn material( m : ptr<function, MaterialInputs> ) {
+    let d = length( (*m).texcoord - 0.5 ) * 2.0;
+    if ( d > 1.0 || d < 0.85 ) { discard; }
+    let strength = 1.0 - (*m).custom0.x / 3.0;
+    (*m).baseColor = vec4<f32>( vec3<f32>( 0.0 ), (*m).baseColor.a );
+    (*m).emissive = vec3<f32>( 1.0, 0.6, 0.3 ) * strength * 4.0;
+}`,
+    instance_attributes: [ { name: "quake", size: 4 } ],
+} );
+
+for ( const hook of [ column_hook, ripple_hook ] ) {
+    hook.setFloat( "now_day", 0 );
+    hook.setFloat( "min_magnitude", 4.5 );
+    hook.setFloat( "width_scale", 1 );
+}
+
+
+// URL に ?backend=webgpu を付けると、同じフックの WGSL 版を使って描画する。
+const BACKEND = new URLSearchParams( location.search ).get( "backend" ) === "webgpu" ? mapray.Viewer.Backend.WEBGPU : mapray.Viewer.Backend.WEBGL2;
+
+const cloudApi = new mapray.cloud.CloudApiV2({
+    tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+    token: ACCESS_TOKEN,
+});
+
+
+class QuakeViewer extends maprayui.StandardUIViewer {
+
+    constructor( container )
+    {
+        // Atmosphere が無いと太陽と PBR のライティングが効かない
+        super( container, {
+            dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() ),
+            backend: BACKEND,
+            atmosphere: new mapray.Atmosphere(),
+        } );
+        this.day = 0;
+    }
+
+    onUpdateFrame( delta_time )
+    {
+        super.onUpdateFrame( delta_time );
+        if ( quakes === null ) return;
+        if ( playing ) {
+            this.day = ( this.day + delta_time * Number( ui.speed.value ) ) % 366;
+            ui.day.value = String( this.day );
+        }
+        // 再生位置は 1 つの uniform だけ。7,862 本の柱の行列は読み込んだときに 1 回書いたまま変えない
+        column_hook.setFloat( "now_day", this.day );
+        ripple_hook.setFloat( "now_day", this.day );
+        // 地表から 1,000 km までは実寸、それより高いと高さに比例して太くする
+        const height = this.getCameraPosition().height;
+        const width_scale = Math.max( 1, height / 1000000 );
+        column_hook.setFloat( "width_scale", width_scale );
+        ripple_hook.setFloat( "width_scale", width_scale );
+        updateStatus( this.day );
+    }
+
+    onMouseMove( point, event )
+    {
+        super.onMouseMove( point, event );
+        const pick = event.buttons === 0 ? this.viewer.pick( point ) : undefined;
+        const index = pick?.category === mapray.Viewer.Category.NODE && pick.node === quakes ? pick.instance_index : undefined;
+        if ( index === undefined ) {
+            ui.tooltip.style.display = "none";
+            return;
+        }
+        const [ , , depth, magnitude, time, place ] = events[index];
+        ui.tooltip.textContent = `M${magnitude.toFixed( 1 )}  depth ${depth} km\n${place}\n${new Date( time ).toISOString().slice( 0, 16 ).replace( "T", " " )} UTC`;
+        ui.tooltip.style.whiteSpace = "pre";
+        ui.tooltip.style.left = ( point[0] + 14 ) + "px";
+        ui.tooltip.style.top = ( point[1] + 14 ) + "px";
+        ui.tooltip.style.display = "block";
+    }
+}
+
+const viewer = new QuakeViewer( "mapray-container" );
+viewer.viewer.render_effects.setHDRMode( mapray.RenderEffects.HDRMode.ON );
+const scene = viewer.viewer.scene;
+
+
+/** 発生日 (データの先頭からの日数) が day 以下で、マグニチュードの条件を満たす件数 */
+function shownCount( day )
+{
+    const limit = start_ms + day * DAY_MS;
+    const min = Number( ui.min_mag.value );
+    let count = 0;
+    for ( const event of events ) {
+        if ( event[4] > limit ) break;
+        if ( event[3] >= min ) ++count;
+    }
+    return count;
+}
+
+
+function updateStatus( day )
+{
+    const date = new Date( start_ms + day * DAY_MS ).toISOString().slice( 0, 10 );
+    ui.status.textContent = `${date}   shown ${shownCount( day )} / ${events.length} earthquakes   `
+        + `1 InstancedMeshNode, ${events.length} instances x 2 parts`;
+    ui.overlay_status.textContent = `${date}   shown ${shownCount( day )} / ${events.length} earthquakes`;
+}
+
+
+/** 経度・緯度の地表の、東・北・上の単位ベクトル (GOCS) と位置 */
+function localFrame( lon, lat )
+{
+    const phi = lat * DEG, lambda = lon * DEG;
+    const up    = [ Math.cos( phi ) * Math.cos( lambda ), Math.cos( phi ) * Math.sin( lambda ), Math.sin( phi ) ];
+    const east  = [ -Math.sin( lambda ), Math.cos( lambda ), 0 ];
+    const north = [ -Math.sin( phi ) * Math.cos( lambda ), -Math.sin( phi ) * Math.sin( lambda ), Math.cos( phi ) ];
+    const position = new mapray.GeoPoint( lon, lat, 0 ).getAsGocs( mapray.GeoMath.createVector3() );
+    return { up, east, north, position };
+}
+
+
+async function loadQuakes()
+{
+    const data = await ( await fetch( DATA_URL ) ).json();
+    events = data.events;
+    start_ms = Math.floor( events[0][4] / DAY_MS ) * DAY_MS;
+
+    const column = scene.createCylinderMesh( { radius_top: 0.5, radius_bottom: 0.5, height: 1, radial_segments: 12 } );
+    const ripple = scene.createPlaneMesh( { width: 1, height: 1 } );
+    const material = new mapray.PbrMaterial( { base_color: [ 1, 1, 1, 1 ], metallic: 0.0, roughness: 0.6 } );
+    // 波紋の板は XY 平面 (法線 +Z) なので、柱と同じ +Y を上にした座標系へ寝かせ、柱の太さの RIPPLE_SCALE 倍にする
+    const lay = mapray.GeoMath.setIdentity( mapray.GeoMath.createMatrix() );
+    lay[0] = RIPPLE_SCALE;
+    lay[5] = 0;  lay[6] = -RIPPLE_SCALE;
+    lay[9] = RIPPLE_SCALE;  lay[10] = 0;
+
+    // ノードは地球中心に置き、インスタンスの行列に GOCS の位置を直接書く (単精度で 0.5 m ほどの誤差は柱の大きさに比べて無視できる)
+    quakes = new mapray.InstancedMeshNode( events.length, {
+        levels: [ { geometric_error: 0, parts: [
+            { mesh: column, material, material_hook: column_hook },
+            { mesh: ripple, material, material_hook: ripple_hook, transform: lay, cast_shadows: false },
+        ] } ],
+        attributes: [ { name: "quake", size: 4 } ],
+    } );
+
+    const transforms = new Float32Array( events.length * 16 );
+    const attributes = new Float32Array( events.length * 4 );
+    events.forEach( ( [ lon, lat, depth, magnitude, time ], i ) => {
+        const { up, east, north, position } = localFrame( lon, lat );
+        const h = columnHeight( magnitude );
+        const w = COLUMN_WIDTH;
+        const o = i * 16;
+        // メッシュの +X を東、+Y を上、+Z を南へ (右手系を保つ)。原点は柱の中央なので、高さの半分だけ持ち上げる
+        for ( let k = 0; k < 3; ++k ) {
+            transforms[o + k]      = east[k] * w;
+            transforms[o + 4 + k]  = up[k] * h;
+            transforms[o + 8 + k]  = -north[k] * w;
+            transforms[o + 12 + k] = position[k] + up[k] * h / 2;
+        }
+        transforms[o + 15] = 1;
+        attributes[i * 4]     = Math.min( depth / 700, 1 );
+        attributes[i * 4 + 1] = magnitude;
+        attributes[i * 4 + 2] = ( time - start_ms ) / DAY_MS;
+    } );
+    quakes.setInstanceTransforms( 0, transforms );
+    quakes.setInstanceAttributes( "quake", 0, attributes );
+    quakes.setCount( events.length );
+    scene.addNode( quakes );
+}
+
+
+function applyView()
+{
+    const view = VIEWS[ui.view.value];
+    viewer.setCameraPosition( { longitude: view.camera[0], latitude: view.camera[1], height: view.camera[2] } );
+    viewer.setLookAtPosition( { longitude: view.look[0], latitude: view.look[1], height: view.look[2] } );
+    ui.tooltip.style.display = "none";
+    // 見ている場所を夕方にする。地表を暗めにして、柱の発光を目立たせる
+    const { up, east, north } = localFrame( view.look[0], view.look[1] );
+    const dir = mapray.GeoMath.createVector3();
+    for ( let i = 0; i < 3; ++i ) {
+        dir[i] = Math.cos( 15 * DEG ) * Math.sin( 250 * DEG ) * east[i] + Math.cos( 15 * DEG ) * Math.cos( 250 * DEG ) * north[i] + Math.sin( 15 * DEG ) * up[i];
+    }
+    viewer.viewer.sun.setSunDirection( mapray.GeoMath.normalize3( dir, dir ) );
+}
+
+
+ui.play.addEventListener( "click", () => {
+    playing = !playing;
+    ui.play.textContent = playing ? "Pause" : "Play";
+} );
+ui.day.addEventListener( "input", () => {
+    viewer.day = Number( ui.day.value );
+} );
+ui.speed.addEventListener( "input", () => { ui.speed_value.textContent = ui.speed.value; } );
+ui.min_mag.addEventListener( "input", () => {
+    ui.min_mag_value.textContent = Number( ui.min_mag.value ).toFixed( 1 );
+    column_hook.setFloat( "min_magnitude", Number( ui.min_mag.value ) );
+    ripple_hook.setFloat( "min_magnitude", Number( ui.min_mag.value ) );
+} );
+ui.view.addEventListener( "change", applyView );
+
+applyView();
+// WebGPU のデバイスが使えるようになってから、シーンのリソースを作る。
+viewer.viewer.init_promise.then( loadQuakes ).catch( error => { ui.status.textContent = "load failed: " + error.message; } );
+</script>
+</body>
+</html>

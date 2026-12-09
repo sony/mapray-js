@@ -1,15 +1,18 @@
-import Material from "./Material";
+import Material, { registerBuiltinMaterial } from "./Material";
 import GLEnv from "./GLEnv";
 import Resource, { URLResource } from "./Resource";
-import { IconLoaderItem, ImageIconLoader } from "./IconLoader";
 import Texture from "./Texture";
 import Dom from "./util/Dom";
 import GeoMath, { Matrix } from "./GeoMath";
-import vs_code from "./shader/milkyway.vert";
-import fs_code from "./shader/milkyway.frag";
 
 import Viewer from "./Viewer";
 import RenderStage from "./RenderStage";
+import * as AtmosphereLighting from "./AtmosphereLighting";
+import MilkyWayPipeline from "./MilkyWayPipeline";
+import type UniformBufferFormat from "./gpu/UniformBufferFormat";
+import type RenderPass from "./gpu/RenderPass";
+import type RenderPipeline from "./gpu/RenderPipeline";
+import type RenderState from "./gpu/RenderState";
 
 /**
  * 天の川表現マテリアル
@@ -23,7 +26,6 @@ class MilkyWayMaterial extends Material {
 
     private _image!: Texture;
     private _image_src!: (string | URLResource);
-    private _icon!: IconLoaderItem;
 
     private _matrix: Matrix;
 
@@ -33,7 +35,7 @@ class MilkyWayMaterial extends Material {
      */
     constructor( viewer: Viewer, image_src: (string | URLResource) )
     {
-        super( viewer.glenv, vs_code, fs_code );
+        super( viewer.glenv );
 
         this._width = 512;
         this._height = 512;
@@ -46,33 +48,39 @@ class MilkyWayMaterial extends Material {
     }
 
 
+    // from Material
+    override get draw_uniforms(): UniformBufferFormat { return MilkyWayPipeline.DRAW_UNIFORMS; }
+
+
+    // from Material
+    protected override describePipeline( pass:         RenderPass,
+                                         render_state: RenderState ): RenderPipeline.Option
+    {
+        return MilkyWayPipeline.option( pass, render_state );
+    }
+
+
     /**
      * パラメータを設定
      *
      * @param  render_stage     呼び出し側オブジェクト
      * @param  view_to_clip     view_to_clip
-     * @param  longitude        longitude
+     * @param  longitude_matrix 基準経度の回転行列
      * @param  intensity        表示輝度
      *
      * @return 描画の有無
      */
-    setParameter( render_stage: RenderStage, view_to_clip: Matrix, longitude: number, intensity: number )
+    setParameter( render_stage: RenderStage, view_to_clip: Matrix, longitude_matrix: Matrix, intensity: number )
     {
-        const theta = longitude * GeoMath.DEGREE;
-        const sin = Math.sin ( theta );
-        const cos = Math.cos ( theta );
-        const longitude_mat = GeoMath.setIdentity( this._matrix );
-        longitude_mat[ 0 ] =  cos;
-        longitude_mat[ 1 ] =  sin;
-        longitude_mat[ 4 ] = -sin;
-        longitude_mat[ 5 ] =  cos;
-        const view_to_longitude_mat = GeoMath.mul_GA( view_to_clip, longitude_mat, this._matrix );
-        this.setMatrix ( "u_longitude_matrix", view_to_longitude_mat );
-        this.setFloat  ( "u_intensity", intensity );
+        const view_to_longitude_mat = GeoMath.mul_GA( view_to_clip, longitude_matrix, this._matrix );
+        this.sendUniforms( MilkyWayPipeline.DRAW_UNIFORMS, {
+            u_longitude_matrix: view_to_longitude_mat,
+            // 表示輝度で決めた演出値 (シーン単位への変換は AtmosphereLighting.ldrOutputValues の u_inv_ldr_exposure 参照)。
+            u_intensity:        intensity / render_stage.ldr_exposure,
+        } );
 
         // texture
-        this.setInteger( "u_image", MilkyWayMaterial.ListOfTextureUnit.TEXUNIT_IMAGE );
-        this.bindTexture2D( MilkyWayMaterial.ListOfTextureUnit.TEXUNIT_IMAGE, this._image.handle );
+        this.bindGpuTexture( UNIT_IMAGE, this._image.handle );
     }
 
 
@@ -94,30 +102,20 @@ class MilkyWayMaterial extends Material {
             // new URLResource( image_src, { transform: this._props.transform })
         );
 
-        const iconLoader = new ImageIconLoader();
-        this._icon = iconLoader.load( resource );
-        this._icon.onEnd((item: { _icon: CanvasImageSource; }) => {
-                this._context.drawImage( item._icon, 0, 0, this._width, this._height );
+        (async () => {
+                const image = await resource.loadAsImage();
+                this._context.drawImage( image, 0, 0, this._width, this._height );
                 this._image = new Texture( this.glenv, this._context.canvas, { } );
-        });
+        })();
     }
 }
 
 
-
-namespace MilkyWayMaterial {
-
-
-
-export enum ListOfTextureUnit {
-    TEXUNIT_IMAGE,       // 画像のテクスチャユニット
-    // TEXUNIT_IMAGE_MASK = 1;  // 画像マスクのテクスチャユニット
-};
-
-
-
-} // namespace MilkyWayMaterial
+const UNIT_IMAGE = MilkyWayPipeline.TEXTURE_UNITS.require( "u_image" );
 
 
 
 export default MilkyWayMaterial;
+
+
+registerBuiltinMaterial( MilkyWayMaterial );

@@ -2,7 +2,7 @@
  * @summary glTF オブジェクトの共通データ
  *
  * @classdesc
- * <p>多くの glTF オブジェクトに共通に存在する、次のプロパティの値を取得する。<p>
+ * <p>多くの glTF オブジェクトに共通に存在する、次のプロパティの値を取得する。</p>
  * <pre>
  *   - name
  *   - extensions
@@ -25,6 +25,15 @@ class CommonData {
         this._name       = json.name || null;
         this._extensions = ctx.extractUsedExtensions( json.extensions || {} );
         this._extras     = json.extras || {};
+    }
+
+
+    /**
+     * 拡張機能リスト取得
+     */
+    get extensions()
+    {
+        return this._extensions;
     }
 
 

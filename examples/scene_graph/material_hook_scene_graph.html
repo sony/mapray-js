@@ -1,0 +1,401 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Where a material hook runs</title>
+  <meta property="og:description" content="Pick a MaterialHook from a list and see which point of the vertex or fragment shader it is inserted into, with the GLSL and WGSL it adds" />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body { margin: 0; padding: 0; font-family: sans-serif; }
+    html, body { height: 100%; }
+    div#mapray-container { height: calc(100% - 330px); }
+    div#panel {
+        display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px;
+        background-color: #E0E0E0; border-top: solid 1px #000000; padding: 8px;
+        font-size: 13px; height: 314px; box-sizing: border-box; overflow-y: auto;
+    }
+    div#panel label { display: inline-flex; align-items: center; gap: 4px; }
+    div#about { flex: 1; min-width: 300px; }
+    div.stage { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 4px; font-size: 12px; }
+    div.stage > b { width: 120px; }
+    div.stage > span { padding: 2px 6px; border: solid 1px #A0A0A0; border-radius: 3px; background-color: #F4F4F4; color: #606060; }
+    div.stage > span.hook { border-style: dashed; font-family: monospace; }
+    div.stage > span.on { background-color: #FFD24A; border: solid 2px #C04000; color: #000000; font-weight: bold; }
+    div.stage > i { color: #808080; font-style: normal; }
+    pre#code {
+        flex-basis: 100%; margin: 0; padding: 6px 8px; background-color: #202020; color: #E0F0C0;
+        font-size: 12px; line-height: 1.4; border-radius: 3px; overflow-x: auto;
+    }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+
+<div id="panel">
+  <p id="status" role="alert" hidden></p>
+  <label>Hook <select id="hook"></select></label>
+  <div id="about"></div>
+  <div class="stage" id="vertex_stage"></div>
+  <div class="stage" id="fragment_stage"></div>
+  <pre id="code"></pre>
+</div>
+
+<script>
+const ACCESS_TOKEN = "<your access token here>";
+
+const SITE = new mapray.GeoPoint( 139.7570, 35.6802, 0 );
+
+const DEG = Math.PI / 180;
+const M_PER_DEG_LAT = mapray.GeoMath.EARTH_RADIUS * DEG;
+const M_PER_DEG_LON = M_PER_DEG_LAT * Math.cos( SITE.latitude * DEG );
+
+// 地表の東・北・上の単位ベクトル (GOCS)
+const PHI = SITE.latitude * DEG;
+const LAMBDA = SITE.longitude * DEG;
+const UP    = [ Math.cos( PHI ) * Math.cos( LAMBDA ), Math.cos( PHI ) * Math.sin( LAMBDA ), Math.sin( PHI ) ];
+const EAST  = [ -Math.sin( LAMBDA ), Math.cos( LAMBDA ), 0 ];
+const NORTH = [ -Math.sin( PHI ) * Math.cos( LAMBDA ), -Math.sin( PHI ) * Math.sin( LAMBDA ), Math.cos( PHI ) ];
+
+// MaterialInputs.altitude は length(GOCS) - 地球半径 の近似なので、基準も同じ式で求める
+const SITE_ALTITUDE = ( () => {
+    const gocs = SITE.getAsGocs( mapray.GeoMath.createVector3() );
+    return Math.hypot( gocs[0], gocs[1], gocs[2] ) - mapray.GeoMath.EARTH_RADIUS;
+} )();
+
+// 選べるフック。points はシェーダの中で呼ばれる差し込み口 (下の図で光る箇所)
+const HOOKS = [
+    {
+        label: "(none)",
+        points: [],
+        about: "No hook. The standard PBR material draws the sphere and the torus.",
+    },
+    {
+        label: "fragment: material() / checker base color",
+        points: [ "material" ],
+        about: "material() runs before lighting. The base color is replaced with a checker from the texture coordinates, "
+             + "and the sun, shadows and atmosphere still shade it.",
+        fragment_glsl: `
+void material( inout MaterialInputs m ) {
+    vec2 cell = floor( m.texcoord * vec2( 16.0, 8.0 ) );
+    float checker = mod( cell.x + cell.y, 2.0 );
+    m.baseColor.rgb = mix( vec3( 0.9 ), vec3( 0.9, 0.15, 0.05 ), checker );
+}`,
+        fragment_wgsl: `
+fn material( m : ptr<function, MaterialInputs> ) {
+    let cell = floor( (*m).texcoord * vec2<f32>( 16.0, 8.0 ) );
+    let checker = 2.0 * fract( ( cell.x + cell.y ) * 0.5 );
+    (*m).baseColor = vec4<f32>( mix( vec3<f32>( 0.9 ), vec3<f32>( 0.9, 0.15, 0.05 ), checker ), (*m).baseColor.a );
+}`,
+    },
+    {
+        label: "fragment: material() / rising glow band",
+        points: [ "material" ],
+        about: "material() can also add emissive light. A band climbs the objects by altitude (m) above the ground, "
+             + "moved each frame by the time uniform that the page sets.",
+        fragment_glsl: `
+void material( inout MaterialInputs m ) {
+    float h = m.altitude - ground_altitude;
+    float band = 1.0 - smoothstep( 0.1, 0.4, abs( h - mod( time * 1.5, 6.0 ) ) );
+    m.emissive += vec3( 0.0, 0.6, 1.0 ) * band * 2.0;
+}`,
+        fragment_wgsl: `
+fn material( m : ptr<function, MaterialInputs> ) {
+    let h = (*m).altitude - u_hook.ground_altitude;
+    let band = 1.0 - smoothstep( 0.1, 0.4, abs( h - ( u_hook.time * 1.5 ) % 6.0 ) );
+    (*m).emissive += vec3<f32>( 0.0, 0.6, 1.0 ) * band * 2.0;
+}`,
+    },
+    {
+        label: "fragment: materialFinal() / monochrome monitor",
+        points: [ "materialFinal" ],
+        about: "materialFinal() runs after lighting, shadows and atmosphere. The finished color turns green monochrome and every "
+             + "other line is discarded. The shadow keeps its full shape: the shadow pass does not run fragment hooks.",
+        fragment_glsl: `
+void materialFinal( inout FinalInputs f ) {
+    if ( mod( f.frag_coord.y, 6.0 ) < 3.0 ) discard;
+    float luminance = dot( f.color, vec3( 0.2126, 0.7152, 0.0722 ) );
+    f.color = luminance * vec3( 0.3, 1.0, 0.4 );
+}`,
+        fragment_wgsl: `
+fn materialFinal( f : ptr<function, FinalInputs> ) {
+    if ( (*f).frag_coord.y % 6.0 < 3.0 ) { discard; }
+    let luminance = dot( (*f).color, vec3<f32>( 0.2126, 0.7152, 0.0722 ) );
+    (*f).color = luminance * vec3<f32>( 0.3, 1.0, 0.4 );
+}`,
+    },
+    {
+        label: "vertex: materialVertex() / breathing",
+        points: [ "materialVertex" ],
+        about: "materialVertex() moves vertices in the node's local space (m). Each object swells along its normals, "
+             + "with a phase from its own local height. The shadow follows the new shape.",
+        vertex_glsl: `
+void materialVertex( inout VertexInputs v ) {
+    v.position += v.normal * 0.25 * sin( time * 3.0 + v.position.z * 3.0 );
+}`,
+        vertex_wgsl: `
+fn materialVertex( v : ptr<function, VertexInputs> ) {
+    (*v).position += (*v).normal * 0.25 * sin( u_hook.time * 3.0 + (*v).position.z * 3.0 );
+}`,
+        margin: 0.25,
+    },
+    {
+        label: "vertex: materialVertexWorld() / one wave across both",
+        points: [ "materialVertexWorld" ],
+        about: "materialVertexWorld() moves vertices in GOCS (m), the same space for every node. "
+             + "One wave travels east through both objects with a continuous phase. GOCS is held in float, so the wave steps by about 0.5 m.",
+        vertex_glsl: `
+void materialVertexWorld( inout VertexInputs v ) {
+    float east = dot( v.position - wave_origin, wave_east );
+    v.position += wave_up * 0.6 * sin( east * 1.2 - time * 4.0 );
+}`,
+        vertex_wgsl: `
+fn materialVertexWorld( v : ptr<function, VertexInputs> ) {
+    let east = dot( (*v).position - u_hook.wave_origin, u_hook.wave_east );
+    (*v).position += u_hook.wave_up * 0.6 * sin( east * 1.2 - u_hook.time * 4.0 );
+}`,
+        margin: 0.6,
+    },
+    {
+        label: "vertex + fragment: pass custom0",
+        points: [ "materialVertex", "material" ],
+        about: "The vertex hook writes how far it pushed each vertex into custom0. The value is interpolated and the "
+             + "fragment hook reads it as m.custom0 to color the surface: blue is pulled in, red is pushed out.",
+        vertex_glsl: `
+void materialVertex( inout VertexInputs v ) {
+    float push = sin( time * 2.0 + v.position.x * 4.0 ) * sin( v.position.y * 4.0 );
+    v.position += v.normal * 0.2 * push;
+    v.custom0.x = push;
+}`,
+        fragment_glsl: `
+void material( inout MaterialInputs m ) {
+    float t = m.custom0.x * 0.5 + 0.5;
+    m.baseColor.rgb = mix( vec3( 0.05, 0.2, 1.0 ), vec3( 1.0, 0.1, 0.05 ), t );
+}`,
+        vertex_wgsl: `
+fn materialVertex( v : ptr<function, VertexInputs> ) {
+    let push = sin( u_hook.time * 2.0 + (*v).position.x * 4.0 ) * sin( (*v).position.y * 4.0 );
+    (*v).position += (*v).normal * 0.2 * push;
+    (*v).custom0.x = push;
+}`,
+        fragment_wgsl: `
+fn material( m : ptr<function, MaterialInputs> ) {
+    let t = (*m).custom0.x * 0.5 + 0.5;
+    (*m).baseColor = vec4<f32>( mix( vec3<f32>( 0.05, 0.2, 1.0 ), vec3<f32>( 1.0, 0.1, 0.05 ), t ), (*m).baseColor.a );
+}`,
+        margin: 0.2,
+    },
+];
+
+// 図に描く処理の並び。name を持つ箱がフックの差し込み口
+const VERTEX_STAGE = [
+    { text: "morph / skin" },
+    { name: "materialVertexMesh", text: "materialVertexMesh()" },
+    { text: "part / instance matrix" },
+    { name: "materialVertex", text: "materialVertex()" },
+    { text: "node world transform" },
+    { name: "materialVertexWorld", text: "materialVertexWorld()" },
+    { text: "projection" },
+];
+const FRAGMENT_STAGE = [
+    { text: "texture sampling" },
+    { name: "material", text: "material()" },
+    { text: "lighting / shadow / atmosphere" },
+    { name: "materialFinal", text: "materialFinal()" },
+    { text: "color buffer" },
+];
+
+// URL に ?backend=webgpu を付けると、同じフックの WGSL 版を使って描画する。
+const BACKEND = new URLSearchParams( location.search ).get( "backend" ) === "webgpu" ? mapray.Viewer.Backend.WEBGPU : mapray.Viewer.Backend.WEBGL2;
+
+const cloudApi = new mapray.cloud.CloudApiV2({
+    tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+    token: ACCESS_TOKEN,
+});
+
+const ui = {
+    hook:           document.getElementById( "hook" ),
+    about:          document.getElementById( "about" ),
+    vertex_stage:   document.getElementById( "vertex_stage" ),
+    fragment_stage: document.getElementById( "fragment_stage" ),
+    code:           document.getElementById( "code" ),
+};
+
+
+class HookViewer extends maprayui.StandardUIViewer {
+
+    constructor( container )
+    {
+        // Atmosphere が無いと太陽と PBR のライティングが効かない
+        super( container, {
+            dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() ),
+            backend: BACKEND,
+            atmosphere: new mapray.Atmosphere(),
+        } );
+        this.time = 0;
+    }
+
+    onUpdateFrame( delta_time )
+    {
+        super.onUpdateFrame( delta_time );
+        this.time += delta_time;
+        // フックは時刻を知らないので、動かすフックには毎フレーム uniform で渡す
+        for ( const entry of HOOKS ) entry.hook?.setFloat( "time", this.time );
+    }
+}
+
+const viewer = new HookViewer( "mapray-container" );
+// 粗い DEM は実際より数百 m 高い標高を返すことがあり、既定の下限 (地表 +2 m) がカメラをそこへ押し上げてしまう
+viewer.setCameraAltitudeRange( -1000 );
+const scene = viewer.viewer.scene;
+
+const anchor = new mapray.GeospatialAnchor();
+anchor.setPosition( SITE );
+anchor.setAltitudeMode( mapray.AltitudeMode.CLAMP );
+scene.addNode( anchor );
+
+const hooked_nodes = [];
+
+
+for ( const entry of HOOKS ) {
+    if ( !entry.fragment_glsl && !entry.vertex_glsl ) continue;
+    entry.hook = new mapray.MaterialHook( { fragment_glsl: entry.fragment_glsl, vertex_glsl: entry.vertex_glsl,
+                                            fragment_wgsl: entry.fragment_wgsl, vertex_wgsl: entry.vertex_wgsl } );
+    entry.hook.setFloat( "time", 0 );
+}
+HOOKS[2].hook.setFloat( "ground_altitude", SITE_ALTITUDE );
+// materialVertexWorld の position は GOCS を float で持つので、基準点を引いてから使う
+HOOKS[5].hook.setVector3( "wave_origin", SITE.getAsGocs( mapray.GeoMath.createVector3() ) );
+HOOKS[5].hook.setVector3( "wave_east", EAST );
+HOOKS[5].hook.setVector3( "wave_up", UP );
+
+
+function drawStage( element, title, stage, points )
+{
+    element.textContent = "";
+    const head = document.createElement( "b" );
+    head.textContent = title;
+    element.appendChild( head );
+    stage.forEach( ( item, index ) => {
+        if ( index > 0 ) {
+            const arrow = document.createElement( "i" );
+            arrow.textContent = "→";
+            element.appendChild( arrow );
+        }
+        const box = document.createElement( "span" );
+        box.textContent = item.text;
+        if ( item.name ) box.className = points.includes( item.name ) ? "hook on" : "hook";
+        element.appendChild( box );
+    } );
+}
+
+
+function codeOf( entry )
+{
+    if ( !entry.hook ) {
+        return "for ( const node of [ sphere, torus ] ) node.setMaterialHook( null );";
+    }
+    const lines = [ "const hook = new mapray.MaterialHook( {" ];
+    if ( entry.vertex_glsl ) lines.push( "    vertex_glsl: `" + entry.vertex_glsl.trim() + "`," );
+    if ( entry.fragment_glsl ) lines.push( "    fragment_glsl: `" + entry.fragment_glsl.trim() + "`," );
+    if ( entry.vertex_wgsl ) lines.push( "    vertex_wgsl: `" + entry.vertex_wgsl.trim() + "`," );
+    if ( entry.fragment_wgsl ) lines.push( "    fragment_wgsl: `" + entry.fragment_wgsl.trim() + "`," );
+    lines.push( "} );" );
+    lines.push( "hook.setFloat( \"time\", seconds );  // every frame" );
+    lines.push( "for ( const node of [ sphere, torus ] ) {" );
+    lines.push( "    node.setMaterialHook( hook );" );
+    if ( entry.margin ) lines.push( "    node.setBoundsMargin( " + entry.margin + " );  // keep culling right for the moved vertices" );
+    lines.push( "}" );
+    return lines.join( "\n" );
+}
+
+
+function applyHook()
+{
+    const entry = HOOKS[Number( ui.hook.value )];
+    for ( const node of hooked_nodes ) {
+        node.setMaterialHook( entry.hook ?? null );
+        node.setBoundsMargin( entry.margin ?? 0 );
+    }
+    ui.about.textContent = entry.about;
+    drawStage( ui.vertex_stage, "Vertex shader", VERTEX_STAGE, entry.points );
+    drawStage( ui.fragment_stage, "Fragment shader", FRAGMENT_STAGE, entry.points );
+    ui.code.textContent = codeOf( entry );
+}
+
+
+function localToGeo( east, north )
+{
+    return { longitude: SITE.longitude + east / M_PER_DEG_LON, latitude: SITE.latitude + north / M_PER_DEG_LAT };
+}
+
+
+// getElevation は DEM が精しくなるまで数百 m も違う値を返すので、毎フレーム引くとカメラが飛び跳ねる。
+// 最精細まで読んだときの実測値を定数で置く
+const SITE_ELEVATION = 4.82;
+
+function placeCamera()
+{
+    HOOKS[2].hook.setFloat( "ground_altitude", SITE_ALTITUDE + SITE_ELEVATION );
+    const eye = localToGeo( 0, -17 );
+    viewer.setCameraPosition( { longitude: eye.longitude, latitude: eye.latitude, height: SITE_ELEVATION + 6 } );
+    viewer.setLookAtPosition( { longitude: SITE.longitude, latitude: SITE.latitude, height: SITE_ELEVATION + 2 } );
+}
+
+
+viewer.viewer.sun.setSunDirection( ( () => {
+    // 仰角 40 度・方位 200 度 (南南西) の太陽。影が手前の右へ伸びる
+    const dir = mapray.GeoMath.createVector3();
+    for ( let i = 0; i < 3; ++i ) {
+        dir[i] = Math.cos( 40 * DEG ) * Math.sin( 200 * DEG ) * EAST[i]
+               + Math.cos( 40 * DEG ) * Math.cos( 200 * DEG ) * NORTH[i]
+               + Math.sin( 40 * DEG ) * UP[i];
+    }
+    return mapray.GeoMath.normalize3( dir, dir );
+} )() );
+
+HOOKS.forEach( ( entry, index ) => {
+    const option = document.createElement( "option" );
+    option.value = String( index );
+    option.textContent = entry.label;
+    ui.hook.appendChild( option );
+} );
+ui.hook.value = "1";
+ui.hook.addEventListener( "change", applyHook );
+placeCamera();
+
+// WebGPU のデバイスが使えるようになってから、シーンのリソースを作る。
+viewer.viewer.init_promise.then( () => {
+    viewer.viewer.light_shadow?.setEnabled( true );
+    const ground = new mapray.MeshNode( scene.createPlaneMesh( { width: 24, height: 14 } ),
+                                        new mapray.PbrMaterial( { base_color: [ 0.5, 0.5, 0.5, 1.0 ], roughness: 0.9 } ) );
+    // 地表の起伏に埋もれないように少し浮かせる
+    ground.setLocalPosition( [ 0, 0, 0.3 ] );
+    anchor.addChild( ground );
+
+    const sphere = new mapray.MeshNode( scene.createSphereMesh( { radius: 2, width_segments: 96, height_segments: 48 } ),
+                                        new mapray.PbrMaterial( { base_color: [ 0.85, 0.85, 0.85, 1.0 ], roughness: 0.4 } ) );
+    sphere.setLocalPosition( [ -4, 0, 2.6 ] );
+    // 極を上へ向ける (東の軸まわりに 90 度)
+    sphere.setLocalQuaternion( [ Math.SQRT1_2, 0, 0, Math.SQRT1_2 ] );
+    anchor.addChild( sphere );
+
+    const torus = new mapray.MeshNode( scene.createTorusMesh( { radius: 1.8, tube: 0.7, radial_segments: 48, tubular_segments: 128 } ),
+                                       new mapray.PbrMaterial( { base_color: [ 0.85, 0.85, 0.85, 1.0 ], metallic: 0.6, roughness: 0.3 } ) );
+    torus.setLocalPosition( [ 4, 0, 2.8 ] );
+    // 立てて正面へ向ける (東の軸まわりに 90 度)
+    torus.setLocalQuaternion( [ Math.SQRT1_2, 0, 0, Math.SQRT1_2 ] );
+    anchor.addChild( torus );
+    hooked_nodes.push( sphere, torus );
+    applyHook();
+} ).catch( error => {
+    const status = document.getElementById( "status" );
+    status.textContent = `Failed to start the viewer: ${error}`;
+    status.hidden = false;
+} );
+</script>
+</body>
+</html>

@@ -99,29 +99,49 @@ test('diamond_square_vertex', () =>
  * ほぼ同じ三角形同士
  */
 test('similar_triangles', () => {
-    expect.assertions(0);
-    for ( let i = 0; i < 100; ++i ) {
-        let original_points = create_random_triangle_points();
+    // 摂動は Number.EPSILON なので、交差は元の三角形とほぼ同じ面積になるはず。
+    // 例外や null を握りつぶすと、交差が常に失敗するようになっても気づけない。
+    const TRIALS = 100;
+    const random = seeded_random( 20260926 );
+    let succeeded = 0;
+
+    for ( let i = 0; i < TRIALS; ++i ) {
+        let original_points = create_random_triangle_points( random );
         let  similar_points = [];
 
         for ( let coord of original_points ) {
 
-            let offset = (2*Math.random() - 1) * Number.EPSILON;
+            let offset = (2*random() - 1) * Number.EPSILON;
 
             similar_points.push( coord + offset );
         }
 
-        let ocp = check_validity( new ConvexPolygon( original_points ) );
+        let ocp = new ConvexPolygon( original_points );
         let scp = new ConvexPolygon( similar_points );  // 稀に妥当にならない可能性はある
+        expect(ocp.isValid()).toBe( true );
 
-        try {
-            let icp = ocp.getIntersection( scp );  // 誤差により妥当にならない可能性はある
-        }
-        catch (e) {
-            expect(e).not.toBeUndefined();
-        }
+        // 交差の形は誤差で退化しうる (isValid が落ちることがある) が、面積は
+        // 元の三角形と一致していなければならない。
+        const icp = ocp.getIntersection( scp );
+        expect(icp).not.toBeNull();
+        expect(polygon_area( icp )).toBeCloseTo( polygon_area( ocp ), 9 );
+        ++succeeded;
     }
+
+    expect(succeeded).toBe( TRIALS );
 });
+
+
+/** 反時計回り凸多角形の面積 */
+const polygon_area = cp => {
+    const v = cp.vertices;
+    let area = 0;
+    for ( let i = 0, n = cp.num_vertices; i < n; ++i ) {
+        const j = ( i + 1 ) % n;
+        area += v[2*i] * v[2*j+1] - v[2*j] * v[2*i+1];
+    }
+    return 0.5 * area;
+};
 
 
 /**
@@ -145,12 +165,21 @@ const create_random_triangle = () => {
 };
 
 
-const create_random_triangle_points = () => {
+/** 種から決まる [0, 1) の列 (mulberry32)。失敗した入力をそのまま再現できる。 */
+const seeded_random = seed => () => {
+    seed = ( seed + 0x6D2B79F5 ) | 0;
+    let r = Math.imul( seed ^ ( seed >>> 15 ), 1 | seed );
+    r = ( r + Math.imul( r ^ ( r >>> 7 ), 61 | r ) ) ^ r;
+    return ( ( r ^ ( r >>> 14 ) ) >>> 0 ) / 4294967296;
+};
+
+
+const create_random_triangle_points = ( random = Math.random ) => {
     // 任意周り 3 点
     let points = [];
     for ( let i = 0; i < 3; ++i ) {
-        let x = 2 * Math.random() - 1;
-        let y = 2 * Math.random() - 1;
+        let x = 2 * random() - 1;
+        let y = 2 * random() - 1;
         points.push( [x, y] );
     }
 

@@ -3,8 +3,12 @@ import type Viewer from "./Viewer";
 import type RenderStage from "./RenderStage";
 import type RenderFlake from "./RenderFlake";
 import type FlakeMesh from "./FlakeMesh";
-import wireframe_vs_code from "./shader/wireframe.vert";
-import wireframe_fs_code from "./shader/wireframe.frag";
+import WireframePipeline from "./WireframePipeline";
+import { registerBuiltinMaterial } from "./Material";
+import type UniformBufferFormat from "./gpu/UniformBufferFormat";
+import type RenderPass from "./gpu/RenderPass";
+import type RenderPipeline from "./gpu/RenderPipeline";
+import type RenderState from "./gpu/RenderState";
 
 
 /**
@@ -22,7 +26,7 @@ class WireframeMaterial extends FlakeMaterial {
      */
     constructor( viewer: Viewer )
     {
-        super( viewer, wireframe_vs_code, wireframe_fs_code );
+        super( viewer );
     }
 
 
@@ -33,14 +37,29 @@ class WireframeMaterial extends FlakeMaterial {
     }
 
 
+    // from Material
+    override get draw_uniforms(): UniformBufferFormat { return WireframePipeline.DRAW_UNIFORMS; }
+
+
+    // from Material
+    protected override describePipeline( pass:         RenderPass,
+                                         render_state: RenderState ): RenderPipeline.Option
+    {
+        return WireframePipeline.option( pass, render_state );
+    }
+
+
     // from FlakeMaterial
     override setFlakeParameter( stage:  RenderStage,
-                                _rflake: RenderFlake,
+                                rflake: RenderFlake,
                                 mesh:   FlakeMesh,
                                 _index: number ): boolean
     {
-        this.setCommonParameter( stage, mesh );
-        this.setBoolean( "u_inner_grid_visibility", WireframeMaterial.inner_grid_visibility );
+        this.sendUniforms( WireframePipeline.DRAW_UNIFORMS, {
+            u_obj_to_clip: this.flakeToClip( stage, mesh ),
+            u_color: rflake.flake.binary_manager.shouldPreventSplit() ? [0.5, 0.2, 0.1] : [0.3, 0.3, 0.3],
+            u_inner_grid_visibility: WireframeMaterial.inner_grid_visibility ? 1 : 0,
+        } );
         return true;
     }
 
@@ -48,3 +67,6 @@ class WireframeMaterial extends FlakeMaterial {
 
 
 export default WireframeMaterial;
+
+
+registerBuiltinMaterial( WireframeMaterial );

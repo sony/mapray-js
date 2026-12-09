@@ -4,13 +4,16 @@
 
 precision mediump float;
 
-varying vec2 v_texcoord;     // シンボル画像上での位置
+out vec4 o_color;
+
+in vec2 v_texcoord;     // シンボル画像上での位置
 
 uniform sampler2D u_image;   // シンボル画像 (x: 最小距離 - DIST_LOWER)
 uniform vec2  u_img_psize;   // テクスチャ空間での画面画素の寸法
 
 uniform vec4  u_color;       // シンボル本体の RGBA 色 (α前乗算)
 uniform float u_opacity;     // シンボル全体の不透明度
+uniform float u_display_to_scene;
 
 uniform vec4  u_halo_color;   // シンボル縁取りの RGBA 色 (α前乗算)
 uniform float u_halo_width;   // シンボル縁取りの太さ - DIST_LOWER
@@ -34,6 +37,8 @@ const float DIST_LOWER = _DIST_LOWER_;
  * 現在の実装は等間隔に分割するが、別の分割方法でも実装可能である。
  */
 const ivec2 DIVS_Zeta = ivec2( 2, 2 );
+
+const int STRIDE = DIVS_Zeta[0] + 1;
 
 
 /** 引数の値を交換 */
@@ -96,11 +101,11 @@ coverage( float dist_a, float dist_b, float dist_c, float w )
 
 
 /** sdistance 用のインデックス */
-int
-index( int k0, int k1 )
-{
-    return k0 + k1 * (DIVS_Zeta[0] + 1);
-}
+// int
+// index( int k0, int k1 )
+// {
+//     return k0 + k1 * (DIVS_Zeta[0] + 1);
+// }
 
 
 void main()
@@ -109,45 +114,45 @@ void main()
     vec2 tc_base = v_texcoord - 0.5 * u_img_psize;
 
      // 距離のサンプリング
-    float sdistance[(DIVS_Zeta[0] + 1) * (DIVS_Zeta[1] + 1)];
+    float sdistance[STRIDE * (DIVS_Zeta[1] + 1)];
 
 //     for ( int k1 = 0; k1 < DIVS_Zeta[1] + 1; ++k1 ) {
 //         for ( int k0 = 0; k0 < DIVS_Zeta[0] + 1; ++k0 ) {
 //             // 標本点のテクスチャ座標 (特殊単位)
 //             vec2 tc = tc_base + vec2( k0, k1 ) / vec2( DIVS_Zeta ) * u_img_psize;
-//             sdistance[index( k0, k1 )] = texture2D( u_image, tc ).x;
+//             sdistance[index( k0, k1 )] = texture( u_image, tc ).x;
 //         }
 //     }
     {
         vec2 tc = tc_base + vec2( 0.0, 0.0 ) * u_img_psize;
-        sdistance[index( 0, 0 )] = texture2D( u_image, tc ).x;
+        sdistance[0] = texture( u_image, tc ).x;
 
         tc = tc_base + vec2( 0.0, 0.5 ) * u_img_psize;
-        sdistance[index( 0, 1 )] = texture2D( u_image, tc ).x;
+        sdistance[STRIDE] = texture( u_image, tc ).x;
 
         tc = tc_base + vec2( 0.0, 1.0 ) * u_img_psize;
-        sdistance[index( 0, 2 )] = texture2D( u_image, tc ).x;
+        sdistance[STRIDE*2] = texture( u_image, tc ).x;
 
         tc = tc_base + vec2( 0.5, 0.0 ) * u_img_psize;
-        sdistance[index( 1, 0 )] = texture2D( u_image, tc ).x;
+        sdistance[1] = texture( u_image, tc ).x;
 
         tc = tc_base + vec2( 0.5, 0.5 ) * u_img_psize;
-        sdistance[index( 1, 1 )] = texture2D( u_image, tc ).x;
+        sdistance[1+STRIDE] = texture( u_image, tc ).x;
 
         tc = tc_base + vec2( 0.5, 1.0 ) * u_img_psize;
-        sdistance[index( 1, 2 )] = texture2D( u_image, tc ).x;
+        sdistance[1+STRIDE*2] = texture( u_image, tc ).x;
 
         tc = tc_base + vec2( 1.0, 0.0 ) * u_img_psize;
-        sdistance[index( 2, 0 )] = texture2D( u_image, tc ).x;
+        sdistance[2] = texture( u_image, tc ).x;
 
         tc = tc_base + vec2( 1.0, 0.5 ) * u_img_psize;
-        sdistance[index( 2, 1 )] = texture2D( u_image, tc ).x;
+        sdistance[2+STRIDE] = texture( u_image, tc ).x;
 
         tc = tc_base + vec2( 1.0, 1.0 ) * u_img_psize;
-        sdistance[index( 2, 2 )] = texture2D( u_image, tc ).x;
+        sdistance[2+STRIDE*2] = texture( u_image, tc ).x;
     }
 
-   // ζ_b: シンボル本体の被覆率
+    // ζ_b: シンボル本体の被覆率
     float zeta_b = 0.0;
 
     // ζ_u: シンボル本体と縁取りの合併の被覆率
@@ -157,28 +162,67 @@ void main()
     const float body_edge_dist = (0.0 - DIST_LOWER) * DIST_FACTOR;
 
     // 被覆率 ζ_b, ζ_u を計算
-    for ( int k1 = 0; k1 < DIVS_Zeta[1]; ++k1 ) {
-        for ( int k0 = 0; k0 < DIVS_Zeta[0]; ++k0 ) {
-            // 四角形の角のサンプリング値
-            float d00 = sdistance[index( k0 + 0, k1 + 0 )];
-            float d10 = sdistance[index( k0 + 1, k1 + 0 )];
-            float d01 = sdistance[index( k0 + 0, k1 + 1 )];
-            float d11 = sdistance[index( k0 + 1, k1 + 1 )];
+    // for ( int k1 = 0; k1 < DIVS_Zeta[1]; ++k1 ) {
+    //     for ( int k0 = 0; k0 < DIVS_Zeta[0]; ++k0 ) {
+    //         // 四角形の角のサンプリング値
+    //         float d00 = sdistance[index( k0 + 0, k1 + 0 )];
+    //         float d10 = sdistance[index( k0 + 1, k1 + 0 )];
+    //         float d01 = sdistance[index( k0 + 0, k1 + 1 )];
+    //         float d11 = sdistance[index( k0 + 1, k1 + 1 )];
 
-            // 下三角形
-            zeta_b += coverage( d00, d10, d01, body_edge_dist );
-            zeta_u += coverage( d00, d10, d01,   u_halo_width );
+    //         // 下三角形
+    //         zeta_b += coverage( d00, d10, d01, body_edge_dist );
+    //         zeta_u += coverage( d00, d10, d01,   u_halo_width );
 
-            // 上三角形
-            zeta_b += coverage( d01, d10, d11, body_edge_dist );
-            zeta_u += coverage( d01, d10, d11,   u_halo_width );
-        }
+    //         // 上三角形
+    //         zeta_b += coverage( d01, d10, d11, body_edge_dist );
+    //         zeta_u += coverage( d01, d10, d11,   u_halo_width );
+    //     }
+    // }
+    // extract loop
+    {
+        float d00 = sdistance[0];
+        float d10 = sdistance[1];
+        float d01 = sdistance[STRIDE];
+        float d11 = sdistance[1+STRIDE];
+        zeta_b += coverage( d00, d10, d01, body_edge_dist );
+        zeta_u += coverage( d00, d10, d01,   u_halo_width );
+        zeta_b += coverage( d01, d10, d11, body_edge_dist );
+        zeta_u += coverage( d01, d10, d11,   u_halo_width );
+
+        d00 = sdistance[1];
+        d10 = sdistance[2];
+        d01 = sdistance[1+STRIDE];
+        d11 = sdistance[2+STRIDE];
+        zeta_b += coverage( d00, d10, d01, body_edge_dist );
+        zeta_u += coverage( d00, d10, d01,   u_halo_width );
+        zeta_b += coverage( d01, d10, d11, body_edge_dist );
+        zeta_u += coverage( d01, d10, d11,   u_halo_width );
+
+        d00 = sdistance[3];
+        d10 = sdistance[4];
+        d01 = sdistance[3+STRIDE];
+        d11 = sdistance[4+STRIDE];
+        zeta_b += coverage( d00, d10, d01, body_edge_dist );
+        zeta_u += coverage( d00, d10, d01,   u_halo_width );
+        zeta_b += coverage( d01, d10, d11, body_edge_dist );
+        zeta_u += coverage( d01, d10, d11,   u_halo_width );
+
+        d00 = sdistance[4];
+        d10 = sdistance[5];
+        d01 = sdistance[4+STRIDE];
+        d11 = sdistance[5+STRIDE];
+        zeta_b += coverage( d00, d10, d01, body_edge_dist );
+        zeta_u += coverage( d00, d10, d01,   u_halo_width );
+        zeta_b += coverage( d01, d10, d11, body_edge_dist );
+        zeta_u += coverage( d01, d10, d11,   u_halo_width );
     }
 
     // ζ_h: シンボル縁取りの被覆率
     float zeta_h = zeta_u - zeta_b;
 
     // 混合は C = Cs + (1 - As) Cd を前提
-    gl_FragColor = vec4( zeta_b * u_color.rgb + zeta_h * u_halo_color.rgb,
+    o_color = vec4( zeta_b * u_color.rgb + zeta_h * u_halo_color.rgb,
                          zeta_b * u_color.a   + zeta_h * u_halo_color.a ) * u_opacity;
+    o_color.rgb *= u_display_to_scene;
 }

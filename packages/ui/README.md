@@ -16,4 +16,4 @@ yarn add @mapray/ui
 
 ## Documentation
 
-[The documentation](https://mapray.com/documents/overview/index.html)
+[The documentation](https://mapray.com/documents/introduction/index.html)

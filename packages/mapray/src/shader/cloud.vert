@@ -9,11 +9,11 @@ uniform float u_margin;
 
 uniform float u_cloud_frame;
 
-attribute vec3 a_position;
-attribute vec2 a_cloud;     // 雲量パラメータ 2ch
+in vec3 a_position;
+in vec2 a_cloud;          // 雲量パラメータ 2ch
 
-varying float v_light;
-varying float v_level;
+out float v_light;
+out float v_level;
 
 const float planet_factor = 637813.7;
 
@@ -33,7 +33,7 @@ main()
     // 影面
     vec3 cloud_vert_normal = normalize( atmosphere_position );
     float cloud_light = dot( u_sun_direction, cloud_vert_normal );
-    cloud_light = sigmoid( 5.0, cloud_light );
+    cloud_light = sigmoid( MAPRAY_TERMINATOR_SIGMOID_GAIN, cloud_light );
 
     // from と to を合成
     float cloud_level1 = a_cloud.x / value_rate * ( 1.0 - u_cloud_frame );

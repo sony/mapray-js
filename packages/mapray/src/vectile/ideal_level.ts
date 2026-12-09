@@ -1,7 +1,7 @@
 /**
  * あるタイル領域の理想のレベルを計算するためのモジュールである。
  *
- * これは [[TraverseContext]] の一部と見なせるが、ある程度規模が大きい
+ * これは {@link TraverseContext} の一部と見なせるが、ある程度規模が大きい
  * ので別のファイルで実装する。
  *
  * @module
@@ -26,7 +26,7 @@ export class IdealLevelCalculator {
      *
      * @remarks
      *
-     * `clip_planes` は [[TraverseContext]] のプロパティと共有する。
+     * `clip_planes` は {@link TraverseContext} のプロパティと共有する。
      */
     constructor( style_manager: StyleManager,
                  stage:         RenderStage,
@@ -47,7 +47,7 @@ export class IdealLevelCalculator {
 
 
     /**
-     * see [[_view_pos_Q]], [[_view_dir_wU]]
+     * see {@link _view_pos_Q}, {@link _view_dir_wU}
      */
     private static _createViewVectors( stage: RenderStage ) /* auto */
     {
@@ -224,16 +224,12 @@ export class IdealLevelCalculator {
 
     /**
      * 位置ベクトル Q
-     *
-     * @see doc/ImageLevelCalculation.txt
      */
     private readonly _view_pos_Q: Vector3;
 
 
     /**
      * ベクトル w * U
-     *
-     * @see doc/ImageLevelCalculation.txt
      */
     private readonly _view_dir_wU: Vector3;
 
@@ -272,7 +268,7 @@ export class IdealLevelCalculator {
     /**
      * この値と領域のレベルの和が理想のレベルより低いとき分割
      *
-     * @see [[_is_division_insufficient]]
+     * @see {@link _is_division_insufficient}
      */
     private static readonly _ETA = 1.5;
 
@@ -280,7 +276,7 @@ export class IdealLevelCalculator {
 
 
 /**
- * [[IdealLevelCalculator.calculate]] の戻り値の型
+ * {@link IdealLevelCalculator.calculate} の戻り値の型
  */
 export interface IdealLevelInfo {
 
@@ -305,7 +301,7 @@ export interface IdealLevelInfo {
 
 
 /**
- * [[IdealLevelCalculator._calc_recur]] のコンテキスト
+ * {@link IdealLevelCalculator._calc_recur} のコンテキスト
  *
  * `lod_min` > `lod_max` のときは `lod_min` と `lod_max` は決定してい
  * ない。
@@ -328,7 +324,7 @@ interface Context {
 /**
  * 境界箱 (AABB) の型
  *
- * @see [[GeoArea._getBoundingBox]]
+ * @see {@link GeoArea._getBoundingBox}
  */
 interface BoundingBox {
 
