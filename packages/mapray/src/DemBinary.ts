@@ -1,9 +1,11 @@
 import { Area } from "./AreaUtil";
 import GeoMath from "./GeoMath";
-import DemSampler from "./DemSampler";
+import DemSampler, { DemSamplerProvider, Quad, PixelInfo, NanState } from "./DemSampler";
 import DemSamplerLinear from "./DemSamplerLinear";
 import DemSamplerNearest from "./DemSamplerNearest";
+import DemSamplerPixelInfo from "./DemSamplerPixelInfo";
 import AvgHeightMaps from "./AvgHeightMaps";
+import DemUtil from "./DemUtil";
 
 
 /**
@@ -11,7 +13,7 @@ import AvgHeightMaps from "./AvgHeightMaps";
  *
  * @see DemSampler
  */
-class DemBinary implements Area {
+class DemBinary implements Area, DemSamplerProvider {
 
     // from Area
     readonly z: number;
@@ -44,6 +46,36 @@ class DemBinary implements Area {
 
 
     /**
+     * 平均標高
+     *
+     * このタイルに対応する地表の領域の平均標高
+     *
+     * this の持つ全てのサンプルデータから平均値を算出している。
+     *
+     */
+    readonly base_height: number;
+
+
+    /**
+     * NaN 含有状態
+     *
+     * このタイルに対応する地表の領域のデータにおける NaN の含有状態
+     *
+     * this の持つ全てのサンプルデータから NaN の含有状態を算出
+     *
+     */
+    readonly nan_state: NanState;
+
+
+    /**
+     * Sampler Cache
+     */
+    private readonly _nearest_sampler_cache: DemSamplerNearest[] = [];
+    private readonly _linear_sampler_cache: DemSamplerLinear[] = [];
+    private readonly _pixel_info_sampler_cache: DemSamplerPixelInfo<PixelInfo>[] = [];
+
+
+    /**
      * @param z      ズームレベル
      * @param x      X タイル座標
      * @param y      Y タイル座標
@@ -54,31 +86,121 @@ class DemBinary implements Area {
                  x:     number,
                  y:     number,
                  ρ:    number,
-                 array: ArrayBuffer )
+                 array: ArrayBuffer,
+                 contains_nan: boolean,
+                 version: { major: number, minor: number } )
     {
         this.z = z;
         this.x = x;
         this.y = y;
 
         this._ρ= ρ;
+        this._version = version;
 
         // ヘッダー情報を取得
-        var header = new DataView( array );
+        const header = new DataView( array );
         this._qlevels = [
             header.getUint8( DemBinary.OFFSET_QLEVEL_00 ),              // 四分存在レベル (左上)
             header.getUint8( DemBinary.OFFSET_QLEVEL_10 ),              // 四分存在レベル (右上)
             header.getUint8( DemBinary.OFFSET_QLEVEL_01 ),              // 四分存在レベル (左下)
             header.getUint8( DemBinary.OFFSET_QLEVEL_11 )               // 四分存在レベル (右下)
         ];
-        this.height_min = header.getFloat32( DemBinary.OFFSET_HMIN, true );  // 最小標高
-        this.height_max = header.getFloat32( DemBinary.OFFSET_HMAX, true );  // 最大標高
-        this._ω = this._createωArray( header );                       // 複雑度
-
-        // 標高配列への参照を取得
-        this._body = new DataView( array, DemBinary.HEADER_BYTES );
-
         // 標高配列の 1 行の標高数
         this._size = (1 << ρ) + 1;
+
+        if ( this._version.major === 1 ) {
+            this._ω = this._createωArray( header, DemBinary.OFFSET_ω_V1 );               // 複雑度
+            this.base_height = 0.0;
+            this.height_min = header.getFloat32( DemBinary.OFFSET_DESC_HMIN_V1, true );  // 最小標高
+            this.height_max = header.getFloat32( DemBinary.OFFSET_DESC_HMAX_V1, true );  // 最大標高
+            const flags = header.getUint8( DemBinary.OFFSET_FLAGS );
+            const ns = flags & 0x3;
+            this.nan_state = (
+                ns === 0 ? NanState.NO_NAN :
+                ns === 1 ? NanState.ALL_NAN :
+                NanState.PARTIAL_NAN
+            );
+            // 標高配列への参照を取得
+            this._body = new DataView( array, DemBinary.HEADER_BYTES_V1, this._size * this._size * 2 );
+
+            const tile_height_min = header.getFloat32( DemBinary.OFFSET_TILE_HMIN_V1, true );
+            if ( isNaN( tile_height_min ) ) {
+                this._sample_height_func = RETURN_NAN_FUNC;
+            }
+            else {
+                const tile_height_max = header.getFloat32( DemBinary.OFFSET_TILE_HMAX_V1, true );
+                const height_factor = ( tile_height_max - tile_height_min ) / DemBinary.HEIGHT16_MAX;
+                this._sample_height_func = ( u, v ) => {
+                    const index = ( this._size * v + u ) * 2; // 2 bytes/pixel
+                    const value = this._body.getUint16( index, true );
+                    return value === DemBinary.HEIGHT16_NAN ? NaN : value * height_factor + tile_height_min;
+                };
+            }
+
+            const has_pixel_info = ( flags & 0x4 ) !== 0;
+            if ( has_pixel_info ) {
+                const offset_hmin_values = DemBinary.HEADER_BYTES_V1 + this._size * this._size * 2;
+                const values_size = ( this._size - 1 ) * ( this._size - 1 );
+
+                const hmin_values = new DataView( array, offset_hmin_values, values_size );
+                const hmax_values = new DataView( array, offset_hmin_values + values_size, values_size );
+
+                const factor = ( this.height_max - this.height_min ) / DemBinary.HEIGHT8_MAX;
+                this._sample_pixel_info_func = ( u, v ) => {
+                    const index = v * ( this._size - 1 ) + u;
+                    const hmin = hmin_values.getUint8( index );
+                    if ( hmin === DemBinary.HEIGHT8_NAN ) return null;
+                    const hmax = hmax_values.getUint8( index );
+                    return {
+                        range: [
+                            hmin * factor + this.height_min,
+                            hmax * factor + this.height_min
+                        ],
+                        nan_state: hmin & 0x1 ? NanState.PARTIAL_NAN : NanState.NO_NAN,
+                    };
+                };
+            }
+            else {
+                if (isNaN( this.height_min )) {
+                    this._sample_pixel_info_func = RETURN_NULL_FUNC;
+                }
+                else {
+                    this._sample_pixel_info_func = ( u, v ) => ({
+                            range: [
+                                this.height_min,
+                                this.height_max
+                            ],
+                            nan_state: NanState.NO_NAN,
+                    });
+                }
+            }
+        }
+        else if ( this._version.major === 0 ) {
+            this._ω = this._createωArray( header, DemBinary.OFFSET_ω_V0 );               // 複雑度
+            this.height_min = header.getFloat32( DemBinary.OFFSET_DESC_HMIN_V0, true );  // 最小標高
+            this.height_max = header.getFloat32( DemBinary.OFFSET_DESC_HMAX_V0, true );  // 最大標高
+            // 標高配列への参照を取得
+            this._body = new DataView( array, DemBinary.HEADER_BYTES_V0 );
+            if ( contains_nan ) {
+                const data = this._calcBaseHeightAndNaNState();
+                this.base_height = data.base_height;
+                this.nan_state = data.nan_state;
+            }
+            else {
+                this.base_height = ( this.height_min + this.height_max ) / 2;
+                this.nan_state = NanState.NO_NAN;
+            }
+
+            this._sample_height_func = ( u, v ) => {
+                const index = ( this._size * v + u ) * 4; // 4 bytes/pixel
+                return this._body.getFloat32( index, true );
+            };
+
+            this._sample_pixel_info_func = RETURN_NULL_FUNC;
+        }
+        else {
+            throw new Error( `Dem format version not supported: ${this._version.major}.${this._version.minor}` );
+        }
     }
 
 
@@ -104,7 +226,7 @@ class DemBinary implements Area {
         }
         else {
             var q = this._qlevels;
-            return (q[0] == 0) || (q[1] == 0) || (q[2] == 0) || (q[3] == 0);
+            return ( q[0] == 0 ) && ( q[1] == 0 ) && ( q[2] == 0 ) && ( q[3] == 0 );
         }
     }
 
@@ -164,7 +286,7 @@ class DemBinary implements Area {
      *
      * @returns  4隅の標高の配列 [左上, 右上, 左下, 右下]
      */
-    getHeights( u: number, v: number ): number[]
+    getHeights( u: number, v: number ): [number, number, number, number]
     {
         var FLT_BYTES = 4;
         var    origin = FLT_BYTES * (v * this._size + u);
@@ -214,16 +336,38 @@ class DemBinary implements Area {
     /**
      * DEM サンプラーを生成
      *
-     * @param flake_area  地表断片の領域
+     * @param z Z レベル
+     * @param cs 座標系
      *
      * @returns  DEM サンプラー
      */
-    newSampler( flake_area: Area ): DemSampler
+    newSampler( z: number, cs: DemSampler.CoordinateSystem = DemSampler.CoordinateSystem.MERCATOR ): DemSampler
     {
-        // 今のところ、地表断片が 1 標高点またはそれ以上のとき、最近傍サンプラーでも結果が
-        // 変わらないので、最適化のためにサンプラーを別けている
-        var samplerClass = (flake_area.z - this.z > this._ρ) ? DemSamplerLinear : DemSamplerNearest;
-        return new samplerClass( this, this._ρ, this._body );
+        // 分割レベル が DEMの分割レベルと同じかそれ以上のとき、
+        // 最近傍サンプラーでも結果が変わらないので、最適化のためにサンプラーを別けている
+        if ( z > this.z + this._ρ ) {
+            return this.newLinearSampler( cs );
+        }
+        else {
+            return this.newNearestSampler( cs );
+        }
+    }
+
+
+    /**
+     * 最近傍 DEM サンプラーを生成
+     *
+     * @returns  DEM サンプラー
+     */
+    newNearestSampler( cs: DemSampler.CoordinateSystem = DemSampler.CoordinateSystem.MERCATOR ): DemSamplerNearest
+    {
+        const index = getSamplerCacheIndex( cs, DemSampler.NanInterpolationType.NONE );
+        if ( this._nearest_sampler_cache[index] ) {
+            return this._nearest_sampler_cache[index];
+        }
+        const sampler = new DemSamplerNearest( this, this._ρ, cs, this._sample_height_func );
+        this._nearest_sampler_cache[index] = sampler;
+        return sampler;
     }
 
 
@@ -232,9 +376,47 @@ class DemBinary implements Area {
      *
      * @returns  DEM サンプラー
      */
-    newLinearSampler(): DemSamplerLinear
+    newLinearSampler( cs: DemSampler.CoordinateSystem = DemSampler.CoordinateSystem.MERCATOR ): DemSamplerLinear
     {
-        return new DemSamplerLinear( this, this._ρ, this._body );
+        const nan_interpolation_type = this.nan_state === NanState.NO_NAN ? DemSampler.NanInterpolationType.NONE : DemSampler.NanInterpolationType.DIAGONAL;
+        const index = getSamplerCacheIndex( cs, nan_interpolation_type );
+        if ( this._linear_sampler_cache[index] ) {
+            return this._linear_sampler_cache[index];
+        }
+
+        let linear_interpolation_func;
+        if ( nan_interpolation_type === DemSampler.NanInterpolationType.DIAGONAL ) {
+            linear_interpolation_func = ( quad: Quad<number>, u: number, v: number, m?: number ) => {
+                const hs = DemUtil.fillNaNDiagonal( quad, u, v, m );
+                return hs ? DemUtil.linearInterpolateHeights( hs, u, v ) : NaN;
+            }
+        }
+        else {
+            linear_interpolation_func = ( quad: Quad<number>, u: number, v: number, m?: number ) => {
+                return DemUtil.linearInterpolateHeights( quad, u, v );
+            }
+        }
+
+        const sampler = new DemSamplerLinear( this, this._ρ, cs, this._sample_height_func, linear_interpolation_func );
+        this._linear_sampler_cache[index] = sampler;
+        return sampler;
+    }
+
+
+    /**
+     * PixelInfo DEM サンプラーを生成
+     *
+     * @returns  DEM サンプラー
+     */
+    newPixelInfoSampler( cs: DemSampler.CoordinateSystem = DemSampler.CoordinateSystem.MERCATOR ): DemSamplerPixelInfo<PixelInfo>
+    {
+        const index = getSamplerCacheIndex( cs, DemSampler.NanInterpolationType.NONE );
+        if ( this._pixel_info_sampler_cache[index] ) {
+            return this._pixel_info_sampler_cache[index];
+        }
+        const sampler = new DemSamplerPixelInfo( this, this._ρ, cs, this._sample_pixel_info_func );
+        this._pixel_info_sampler_cache[index] = sampler;
+        return sampler;
     }
 
 
@@ -245,22 +427,23 @@ class DemBinary implements Area {
      */
     newAvgHeightMaps(): AvgHeightMaps
     {
-        return new AvgHeightMaps( this._ρ, this._body );
+        return new AvgHeightMaps( this._ρ, this._sample_height_func, this._sample_pixel_info_func );
     }
 
 
-    private _createωArray( header: DataView ): Float32Array[]
+    private _createωArray( header: DataView, offset: number ): Float32Array[]
     {
         var FLT_BYTES = 4;
 
         var ωs: Float32Array[] = [];
-        var offset = 0;
+        let index = offset;
+
         for ( var down = 0; down < 3; ++down ) {
             var count = 1 << (2 * down);
             var array = new Float32Array( count );
             for ( var i = 0; i < count; ++i ) {
-                array[i] = header.getFloat32( DemBinary.OFFSET_ω + offset, true );
-                offset += FLT_BYTES;
+                array[i] = header.getFloat32( index, true );
+                index += FLT_BYTES;
             }
             ωs.push( array );
         }
@@ -305,26 +488,104 @@ class DemBinary implements Area {
     }
 
 
+    /**
+     * データから平均標高を算出
+     * また、データ数に対する NaN の含有状態を返す
+     * 旧フォーマットでのみ使用する
+     *
+     * @return base_height 平均標高 nan_state NaN含有状態
+     */
+    private _calcBaseHeightAndNaNState(): { base_height: number, nan_state: NanState }
+    {
+        const FLT_BYTES = 4;
+
+        const num_data = this._size * this._size;
+
+        let sum_height = 0;
+        let nan_count = 0;
+        for ( let i = 0, offset = 0; i < num_data; i++, offset += FLT_BYTES ) {
+            const height = this._body.getFloat32( offset, true );
+            if ( isNaN( height ) ) {
+                nan_count++;
+            }
+            else {
+                sum_height += height;
+            }
+        }
+
+
+        const base_height = sum_height / ( num_data - nan_count );
+        const nan_state = nan_count === 0 ? NanState.NO_NAN :
+                          nan_count === num_data ? NanState.ALL_NAN : NanState.PARTIAL_NAN;
+
+        return  { base_height, nan_state };
+    }
+
     private _ρ:      number;
     private _qlevels: number[];
     private _ω:      Float32Array[];
     private _body:    DataView;
     private _size:    number;
+    private _version: { major: number, minor: number };
+    private _sample_height_func: SampleFunc<number>;
+    private _sample_pixel_info_func: SampleFunc<PixelInfo>;
 
     private static readonly OFFSET_QLEVEL_00 = 0;
     private static readonly OFFSET_QLEVEL_10 = 1;
     private static readonly OFFSET_QLEVEL_01 = 2;
     private static readonly OFFSET_QLEVEL_11 = 3;
-    private static readonly OFFSET_HMIN      = 4;
-    private static readonly OFFSET_HMAX      = 8;
-    private static readonly OFFSET_ω        = 12;
-    private static readonly HEADER_BYTES     = 96;
-    static ω_limit                           = 6;
+
+    private static readonly OFFSET_DESC_HMIN_V0 = 4;
+    private static readonly OFFSET_DESC_HMAX_V0 = 8;
+    private static readonly OFFSET_ω_V0         = 12;
+    private static readonly HEADER_BYTES_V0     = 96;
+
+    private static readonly OFFSET_TILE_HMIN_V1 = 4;
+    private static readonly OFFSET_TILE_HMAX_V1 = 8;
+    private static readonly OFFSET_DESC_HMIN_V1 = 12;
+    private static readonly OFFSET_DESC_HMAX_V1 = 16;
+    private static readonly OFFSET_ω_V1         = 20;
+    private static readonly OFFSET_FLAGS        = 104;
+    private static readonly HEADER_BYTES_V1     = 105;
+
+    private static readonly HEIGHT16_NAN = 65535;
+    private static readonly HEIGHT16_MAX = 65534;
+
+    private static readonly HEIGHT8_NAN = 255;
+    private static readonly HEIGHT8_MAX = 254;
+
+    static ω_limit = 6;
 
     private static readonly _getHeights_result: [number, number, number, number] = [0, 0, 0, 0];
     private static readonly _getDivisionPowers_result: [number, number] = [0, 0];
 
+    /** @internal */
+    static readonly SUPPORTED_DEM_VERSIONS = [0, 1];
+
 }
+
+
+const getSamplerCacheIndex = ( cs: DemSampler.CoordinateSystem, nan_interpolation_type: DemSampler.NanInterpolationType ) => {
+    let flag = 0;
+    flag |= cs === DemSampler.CoordinateSystem.ALCS ? 1 : 0;
+    flag |= (
+        nan_interpolation_type === DemSampler.NanInterpolationType.DIAGONAL   ? 0:
+        nan_interpolation_type === DemSampler.NanInterpolationType.ORTHOGONAL ? 1:
+        2
+    ) << 1;
+    return flag;
+};
+
+
+
+interface SampleFunc<T> {
+    ( u: number, v: number ): T;
+}
+
+const RETURN_NAN_FUNC: SampleFunc<number> = ( u, v ) => NaN;
+
+const RETURN_NULL_FUNC: SampleFunc<null> = ( u, v ) => null;
+
 
 
 export default DemBinary;

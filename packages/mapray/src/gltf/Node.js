@@ -1,5 +1,6 @@
 import GeoMath from "../GeoMath";
 import Mesh from "./Mesh";
+import Accessor from "./Accessor";
 import CommonData from "./CommonData";
 
 
@@ -14,22 +15,115 @@ class Node {
      * 初期化
      * @param {mapray.gltf.Context} ctx    読み込みコンテキスト
      * @param {number}              index  ノード索引
+     * @param {object}              [jnode]  glTF の node オブジェクト (specification/2.0/schema/node.schema.json)。省略すると nodes[index]
      */
-    constructor( ctx, index )
+    constructor( ctx, index, jnode = ctx.gjson.nodes[index] )
     {
-        // glTF の node オブジェクト (specification/2.0/schema/node.schema.json)
-        var jnode = ctx.gjson.nodes[index];
 
         this._commonData = new CommonData( jnode, ctx );
+        this._index      = index;
 
         this._children = [];
         this._matrix   = null;
         this._mesh     = null;
 
+        // TRS 指定のノードはアニメーションが成分単位で駆動するため生の値も保持する
+        this._translation = jnode.translation ? jnode.translation.slice() : null;
+        this._rotation    = jnode.rotation    ? jnode.rotation.slice()    : null;
+        this._scale       = jnode.scale       ? jnode.scale.slice()       : null;
+
+        this._skin = (jnode.skin !== undefined) ? jnode.skin : -1;
+        this._light = jnode.extensions?.KHR_lights_punctual?.light ?? -1;
+        this._camera = jnode.camera ?? -1;
+        this._visible = jnode.extensions?.KHR_node_visibility?.visible !== false;
+        this._weights = jnode.weights ? jnode.weights.slice() : null;
+        this._instancing = null;
+
         this._setupChildren( jnode, ctx );
         this._setupMatrix( jnode );
         this._setupMesh( jnode, ctx );
+        this._setupInstancing( jnode, ctx );
     }
+
+
+    /**
+     * gltf node index を取得 (animation channel との対応に使用)
+     * @type {number}
+     * @readonly
+     */
+    get index() { return this._index; }
+
+
+    /**
+     * 平行移動成分を取得 (未指定は null)
+     * @type {?number[]}
+     * @readonly
+     */
+    get translation() { return this._translation; }
+
+
+    /**
+     * 回転成分 (四元数 [x, y, z, w]) を取得 (未指定は null)
+     * @type {?number[]}
+     * @readonly
+     */
+    get rotation() { return this._rotation; }
+
+
+    /**
+     * スケール成分を取得 (未指定は null)
+     * @type {?number[]}
+     * @readonly
+     */
+    get scale() { return this._scale; }
+
+
+    /**
+     * skins 配列の索引を取得 (skin なしは -1)
+     * @type {number}
+     * @readonly
+     */
+    get skin() { return this._skin; }
+
+
+    /**
+     * KHR_lights_punctual の lights 配列の索引を取得 (光源なしは -1)
+     * @type {number}
+     * @readonly
+     */
+    get light() { return this._light; }
+
+
+    /**
+     * cameras 配列の索引を取得 (カメラなしは -1)
+     * @type {number}
+     * @readonly
+     */
+    get camera() { return this._camera; }
+
+
+    /**
+     * KHR_node_visibility の可視性 (親が非表示なら子孫も非表示。既定は true)
+     * @type {boolean}
+     * @readonly
+     */
+    get visible() { return this._visible; }
+
+
+    /**
+     * モーフターゲットの重み (mesh の既定を上書きする。無ければ null)
+     * @type {number[]|null}
+     * @readonly
+     */
+    get weights() { return this._weights; }
+
+
+    /**
+     * EXT_mesh_gpu_instancing の属性 (属性名 -> Accessor) を取得 (拡張なしは null)
+     * @type {?Object<string, mapray.gltf.Accessor>}
+     * @readonly
+     */
+    get instancing() { return this._instancing; }
 
 
     /**
@@ -141,6 +235,27 @@ class Node {
         if ( index === undefined ) return;  // メッシュなしのノード
 
         this._mesh = new Mesh( ctx, index );
+    }
+
+
+    /**
+     * this._instancing を設定
+     *
+     * @param {object}              jnode  glTF の node オブジェクト
+     * @param {mapray.gltf.Context} ctx    読み込みコンテキスト
+     * @private
+     */
+    _setupInstancing( jnode, ctx )
+    {
+        const attributes = jnode.extensions?.EXT_mesh_gpu_instancing?.attributes;
+        if ( !attributes || this._mesh === null ) return;  // メッシュの無いノードの挙動は仕様で未定義
+
+        this._instancing = {};
+        for ( const name of Object.keys( attributes ) ) {
+            const accessor = new Accessor( ctx, attributes[name] );
+            this._instancing[name] = accessor;
+            ctx.addAccessor( accessor, "ATTRIBUTE" );
+        }
     }
 
 }

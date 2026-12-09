@@ -1,7 +1,8 @@
 import Mesh from "./Mesh";
-import GeoMath, { Matrix } from "./GeoMath";
-import GeoPoint from "./GeoPoint";
+import { Matrix } from "./GeoMath";
+import ExtrasState from "./ExtrasState";
 import SunMaterial from "./SunMaterial";
+import * as ParameterRouting from "./ParameterRouting";
 
 import Viewer from "./Viewer";
 import GLEnv from "./GLEnv";
@@ -10,6 +11,10 @@ import RenderStage from "./RenderStage";
 
 /**
  * 太陽を表現するクラス
+ *
+ * 同時に使えるのは 1 つの Viewer だけ。破棄されていない別の Viewer に渡すと、その Viewer の constructor が
+ * 何も作らずに `Error` を throw する。Viewer を作り直して使い回すときは、前の Viewer の {@link Viewer.destroy} を先に呼ぶ
+ * (設定した値は次の Viewer へ引き継がれる)。複数の Viewer を並べるときは Viewer ごとに作る。
  */
 class SunVisualizer {
 
@@ -17,13 +22,15 @@ class SunVisualizer {
     private _viewer!: Viewer;
     private _glenv!: GLEnv;
     private _mesh!: Mesh;
+    private _material?: SunMaterial;
 
-    private _visibility!: boolean;
+    private _visibility: boolean = true;
 
-    private _radius!: number;
-    private _intensity!: number;
-
-    private _parameters!: SunVisualizer.Parameters;
+    /**
+     * 太陽の円光を持ち主 (Viewer の Sun) へ書く口。Viewer に渡す前の
+     * 書き込みはここに保留され、Viewer の constructor が流す。
+     */
+    private readonly _routing = new ParameterRouting.PendingWrites();
 
     /**
      * constructor
@@ -45,20 +52,44 @@ class SunVisualizer {
      */
     init( viewer: Viewer )
     {
+        if ( this._routing.owners !== viewer ) {
+            // attach() を経ない呼び出し (Viewer 以外から直接 init した場合)
+            ParameterRouting.connect( viewer, [ this.attach( viewer ) ] );
+        }
         this._viewer = viewer;
         this._glenv = viewer.glenv;
 
-        this._visibility = true;
-
-        this._radius = 1.0;
-        this._intensity = 1.0;
-
-        this._parameters = {
-            kr: 0.0025, km: 0.001, scale_depth: 0.25, esun: 20.0
-        };
-
         this._createMesh();
-        this._checkMaterials();
+        this._createMaterials();
+    }
+
+
+    /**
+     * {@link attach} が受け付けるかを、状態を変えずに確かめる。Viewer の constructor が資源を作る前に呼ぶ
+     * ({@link ParameterRouting.checkViewer})。
+     *
+     * @param viewer  接続する Viewer
+     * @throws Error 別の Viewer に接続中のとき
+     * @internal
+     */
+    checkAttachable( viewer: Viewer ): void
+    {
+        ParameterRouting.checkOwner( this._routing.owners, viewer, "SunVisualizer" );
+    }
+
+
+    /**
+     * Viewer に接続する。Viewer の constructor が同期的に呼ぶ ({@link ParameterRouting.connectViewer})。
+     *
+     * @param viewer  接続する Viewer
+     * @returns 保留を流す口。この Viewer に接続済みなら null
+     * @throws Error 別の Viewer に接続中のとき。接続は変えない
+     * @internal
+     */
+    attach( viewer: Viewer ): ParameterRouting.PendingWrites | null
+    {
+        this.checkAttachable( viewer );
+        return this._routing.owners === viewer ? null : this._routing;
     }
 
 
@@ -69,6 +100,22 @@ class SunVisualizer {
     {
         this._deleteMaterials();
         if (this._mesh) this._mesh.dispose();
+        this.detach();
+    }
+
+
+    /**
+     * Viewer から切り離す。設定した値は持ち越し、次に接続した Viewer へ流す。
+     * Viewer の destroy() が呼ぶ。
+     *
+     * @param viewer  切り離す Viewer。接続先が別の Viewer なら何もしない。省略すると接続先を問わない
+     *
+     * @internal
+     */
+    detach( viewer?: Viewer ): void
+    {
+        if ( viewer && this._routing.owners !== viewer ) return;
+        this._routing.detach( true );
     }
 
 
@@ -88,69 +135,40 @@ class SunVisualizer {
 
 
     /**
-     * 半径係数を設定
+     * 太陽の周囲の円光 (明るい暈) の強さを設定する。
      *
-     * @param value  半径係数
-     */
-    setRadius( value: number ) {
-        if ( value < 0 ) { value = 0.1; }
-        this._radius = value;
-    }
-
-
-    /**
-     * 輝度係数を設定
+     * 円光の強さは大気のもや量 ({@link Atmosphere.setGroundMie}) が主に駆動するが、
+     * それだけでは実写ほど目立たないため、これは実写 (低い太陽の周りに見える暖色の暈) の
+     * 見え方に合わせて円光だけを底上げする演出上の増幅である。0 で円光を無効化できる。
      *
-     * @param value  輝度係数
-     */
-    setIntensity( value: number ) {
-        this._intensity = value;
-    }
-
-
-
-    /**
-     * レイリー係数を設定
+     * 効き方は太陽の高度に強く依存する: 地平線に近いほど効果が薄く、高く昇るほど
+     * 効果が大きくなる (目安として地平線付近と高い太陽とで 8 倍程度の差がある)。
      *
-     * @param value  レイリー係数
+     * {@link SunVisualizer.setVisibility} で太陽を隠している間は円光も描かれない
+     * (値は保たれ、表示を戻すとそのまま反映される)。プリセット
+     * ({@link Atmosphere.applyPreset}) の `aureole_intensity` もここへ書き込まれ、
+     * 後から書いたほうが残る。
+     *
+     * @param value  円光の強さ (無次元の倍率)。0.0 以上 (負の値は 0.0)。2〜3 が快晴を保てる上限の目安
+     *
+     * @defaultValue `0.3` (`filmic-physical` プリセットの値)
      */
-    setRayleigh( value: number )
+    setGlowIntensity( value: number ): void
     {
-        this._parameters.kr = value;
+        this._routing.write( "sun_glow_intensity", value );
     }
 
 
     /**
-     * ミー係数を設定
+     * 太陽の周囲の円光の強さ (無次元の倍率。0.0 以上)。
      *
-     * @param value  ミー係数
-     */
-    setMie( value: number )
-    {
-        this._parameters.km = value;
-    }
-
-
-    /**
-     * 大気スケール係数を設定
+     * 置かれた値を返す。太陽を隠している間も値は変わらない。
      *
-     * @param value  大気スケール係数
+     * @see {@link SunVisualizer.setGlowIntensity}
+     * @readonly
      */
-    setScaleDepth( value: number )
-    {
-        this._parameters.scale_depth = value;
-    }
+    get glow_intensity(): number { return this._routing.read( "sun_glow_intensity" ); }
 
-
-    /**
-     * 大気太陽係数を設定
-     *
-     * @param value  大気太陽係数
-     */
-    setSunRate( value: number )
-    {
-        this._parameters.esun = value;
-    }
 
 
     /**
@@ -235,14 +253,10 @@ class SunVisualizer {
 
 
     /**
-     * マテリアルを確認してCacheにセット
+     * マテリアルを生成
      */
-    private _checkMaterials() {
-        // @ts-ignore
-        const render_cache = this._viewer._render_cache || (this._viewer._render_cache = {});
-        if ( !render_cache.sun_material ) {
-            render_cache.sun_material = new SunMaterial( this._viewer );
-        }
+    private _createMaterials() {
+        this._material = new SunMaterial( this._viewer );
     }
 
 
@@ -250,11 +264,8 @@ class SunVisualizer {
      * マテリアルを削除
      */
     private _deleteMaterials() {
-        // @ts-ignore
-        const render_cache = this._viewer._render_cache;
-        if ( render_cache && render_cache.sun_material ) {
-            render_cache.sun_material.dispose();
-        }
+        this._material?.dispose();
+        this._material = undefined;
     }
 
 
@@ -267,16 +278,10 @@ class SunVisualizer {
      */
     draw( render_stage: RenderStage, gocs_to_clip: Matrix, view_to_gocs: Matrix )
     {
-        // @ts-ignore
-        const  material = this._viewer._render_cache.sun_material;
+        const  material = this._material!;
 
-        material.bindProgram();
-        const need_draw = material.setParameter( render_stage, gocs_to_clip, view_to_gocs,
-          this._viewer.sun, this._radius, this._intensity, this._parameters );
-
-        if( need_draw ) {
-            this._mesh.draw( material );
-        }
+        render_stage.extras_pass.encodeMesh( material, this._mesh, ExtrasState.brighten( render_stage.ldr_output ), () =>
+            material.setParameter( render_stage, gocs_to_clip, view_to_gocs, this._viewer.sun ) );
     }
 
 
@@ -319,23 +324,6 @@ const LAYER_COLOR_TABLE = [
     20,
     0
 ];
-
-
-
-namespace SunVisualizer {
-
-
-
-export interface Parameters {
-    kr: number,
-    km: number,
-    scale_depth: number,
-    esun: number,
-}
-
-
-
-} // namespace SunVisualizer
 
 
 

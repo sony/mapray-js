@@ -1,5 +1,5 @@
 /**
- * 制御フロー分析可能なアサーション関数 [[cfa_assert]] を提供する。
+ * 制御フロー分析可能なアサーション関数 {@link cfa_assert} を提供する。
  *
  * @module
  */
@@ -26,9 +26,9 @@ export class AssertionError extends Error {
  * 制御フロー分析可能なアサーション
  *
  * `condition` が真値 (truthy) のときは何もせず、偽値 (falsy) のときは
- * [[AssertionError]] インスタンスをスローする。
+ * {@link AssertionError} インスタンスをスローする。
  *
- * スローされる [[AssertionError]] インスタンスのエラーメッセージとし
+ * スローされる {@link AssertionError} インスタンスのエラーメッセージとし
  * て `message` を指定することができる。
  *
  * `console.assert()` と違い、この関数の呼び出しに続くフローでは、
@@ -38,7 +38,7 @@ export class AssertionError extends Error {
  * この関数の呼び出しは `production` ビルドのとき、TypeScript から
  * JavaScript のコードに変換された後にコードから削除される。
  *
- * @throws [[AssertionError]]
+ * @throws {@link AssertionError}
  *
  * 引数 `condition` が偽値 (falsy) のとき
  *

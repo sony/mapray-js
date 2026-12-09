@@ -1,5 +1,6 @@
 import * as animation from "../dist/es/animation/animation";
 import GeoMath from "../dist/es/GeoMath";
+import AnimUtil from "../dist/es/animation/AnimUtil";
 
 const Time             = animation.Time;
 const Interval         = animation.Interval;
@@ -12,6 +13,7 @@ const ConstantCurve    = animation.ConstantCurve;
 const KFLinearCurve    = animation.KFLinearCurve;
 const KFStepCurve      = animation.KFStepCurve;
 const ComboVectorCurve = animation.ComboVectorCurve;
+
 
 // lessThan, lessEqual
 test('compare_times', () => {
@@ -323,8 +325,6 @@ describe( "EasyBindingBlock tests", () => {
     } );
 
     test( "unbind and addEntry", () => {
-        // https://github.com/jozoprj/inou/issues/259 の問題をテスト
-
         let p1;
 
         const number = Type.find( "number" );
@@ -399,6 +399,71 @@ test('kfstep_curve_tests', () => {
 });
 
 
+test( "a two-key step curve updates the parameter when the time lands exactly on the second key", () => {
+    const type = Type.find( "number" );
+    const curve = new KFStepCurve( type, [ Time.fromNumber( 1 ), 3, Time.fromNumber( 4 ), 7 ] );
+    const updater = new Updater();
+    const setter = jest.fn();
+    const binder = new Binder( updater, curve, type, setter );
+
+    updater.update( Time.fromNumber( 2 ) );
+    // The step curve holds the first key's value until the second key.
+    expect( setter ).toHaveBeenCalledTimes( 1 );
+    expect( setter ).toHaveBeenLastCalledWith( 3 );
+
+    updater.update( Time.fromNumber( 4 ) );
+    // At the second key, its value replaces the first key's value.
+    expect( setter ).toHaveBeenCalledTimes( 2 );
+    expect( setter ).toHaveBeenLastCalledWith( 7 );
+
+    updater.update( Time.fromNumber( 4 ) );
+    expect( setter ).toHaveBeenCalledTimes( 2 );
+    expect( setter ).toHaveBeenLastCalledWith( 7 );
+
+    binder.unbind();
+} );
+
+
+describe( "Updater.update after unbinding a curve", () => {
+
+    const type = Type.find( "number" );
+
+    const createLinearCurve = ( t0, t1 ) => {
+        const curve = new KFLinearCurve( type );
+        curve.setKeyFrames( [ Time.fromNumber( t0 ), 0, Time.fromNumber( t1 ), 1 ] );
+        return curve;
+    };
+
+    test( "Updater.update does not throw after unbinding a linear curve whose interval overlaps those of other curves", () => {
+        const updater = new Updater();
+        const binders = [ [0, 2], [1, 3], [2, 5] ].map( ( [t0, t1] ) => {
+            const binder = new Binder( updater, createLinearCurve( t0, t1 ), type, () => {} );
+            updater.update( Time.fromNumber( 0 ) );
+            return binder;
+        } );
+
+        binders[1].unbind();
+
+        expect( () => updater.update( Time.fromNumber( 10 ) ) ).not.toThrow();
+    } );
+
+    test( "Updater.update does not throw after unbinding a two-key step curve that shares a key time with other curves", () => {
+        const updater = new Updater();
+        for ( const [t0, t1] of [ [0, 3], [1, 5], [3, 6] ] ) {
+            new Binder( updater, createLinearCurve( t0, t1 ), type, () => {} );
+        }
+        const step = new KFStepCurve( type, [ Time.fromNumber( 0 ), 0, Time.fromNumber( 3 ), 1 ] );
+        const binder = new Binder( updater, step, type, () => {} );
+        updater.update( Time.fromNumber( 0 ) );
+
+        binder.unbind();
+
+        expect( () => updater.update( Time.fromNumber( 10 ) ) ).not.toThrow();
+    } );
+
+} );
+
+
 test('compovec_curve_tests', () => {
     let parameter;
 
@@ -424,6 +489,78 @@ test('compovec_curve_tests', () => {
 });
 
 
+describe( "ComboVectorCurve constructor type validation", () => {
+
+    const TypeMismatchError = animation.TypeMismatchError;
+
+    // 子関数の定数値 (要素ごとに異なる非ゼロ値)
+    const compo_values = [3, 5, 7, 11];
+
+    /**
+     * compo_values を定数値とする number 型の子関数を dimension 個生成
+     */
+    const createChildren = ( dimension ) => {
+        const number = Type.find( "number" );
+
+        let children = [];
+        for ( let i = 0; i < dimension; ++i ) {
+            children.push( new ConstantCurve( number, compo_values[i] ) );
+        }
+
+        return children;
+    };
+
+    /**
+     * type_name のベクトル型が受理され、各要素が子関数の値になることを確認
+     */
+    const expectAccepted = ( type_name, dimension ) => {
+        const type = Type.find( type_name );
+
+        const curve = new ComboVectorCurve( type, createChildren( dimension ) );
+        const value = curve.getValue( Time.fromNumber( 13 ), type );
+
+        expect( value ).toHaveLength( dimension );
+        for ( let i = 0; i < dimension; ++i ) {
+            expect( value[i] ).toBeCloseTo( compo_values[i] );
+        }
+    };
+
+    test( "accepts vector2", () => {
+        expectAccepted( "vector2", 2 );
+    } );
+
+    test( "accepts vector3", () => {
+        expectAccepted( "vector3", 3 );
+    } );
+
+    test( "accepts vector4", () => {
+        expectAccepted( "vector4", 4 );
+    } );
+
+    test( "rejects number", () => {
+        expect( () => new ComboVectorCurve( Type.find( "number" ) ) ).toThrow( TypeMismatchError );
+    } );
+
+    test( "rejects number with children", () => {
+        // 子関数が妥当でも、型の検証は構築子で先に失敗する
+        expect( () => new ComboVectorCurve( Type.find( "number" ), createChildren( 1 ) ) ).toThrow( TypeMismatchError );
+    } );
+
+    test( "rejects boolean", () => {
+        expect( () => new ComboVectorCurve( Type.find( "boolean" ) ) ).toThrow( TypeMismatchError );
+    } );
+
+    test( "rejects string", () => {
+        expect( () => new ComboVectorCurve( Type.find( "string" ) ) ).toThrow( TypeMismatchError );
+    } );
+
+    test( "rejects matrix", () => {
+        expect( () => new ComboVectorCurve( Type.find( "matrix" ) ) ).toThrow( TypeMismatchError );
+    } );
+
+} );
+
+
 test('value_change_test', () => {
     let parameter;
 
@@ -446,62 +583,33 @@ test('value_change_test', () => {
 });
 
 
+// 検索対象は AnimUtil の実装そのもの。テスト側に同じ二分探索を写すと、
+// 実装が壊れてもテストが一緒に壊れるだけで検出できない。
 test('find_keyframe_tests', () => {
     for ( let j = 1; j <= 50; ++j ) {
         let array = new Array( j );
         for ( let i = 0; i < j; ++i ) {
-            array[i] = i;
+            array[i] = Time.fromNumber( i );
         }
 
+        const find = t => AnimUtil.findKeyFrameIndex( Time.fromNumber( t ), array, 0, array.length );
+
+        // キー時刻に一致するとき、返るのはその次の索引
         for ( let i = 0; i < array.length; ++i ) {
-            let it = findKeyFrameIndex( i, array, 0, array.length );
-            if ( it != i + 1 ) {
-                console.error( "findKeyFrameIndex error" );
-            }
+            expect( find( i ) ).toBe( i + 1 );
         }
 
-        if ( findKeyFrameIndex( -1, array, 0, array.length ) != 0 ) {
-            console.error( "findKeyFrameIndex error" );
+        for ( let i = 0; i < array.length - 1; ++i ) {
+            expect( find( i + 0.5 ) ).toBe( i + 1 );
         }
 
-        if ( findKeyFrameIndex( array.length, array, 0, array.length ) != array.length ) {
-            console.error( "findKeyFrameIndex error" );
-        }
+        expect( find( -1 ) ).toBe( 0 );
+        expect( find( -0.5 ) ).toBe( 0 );
+        expect( find( array.length ) ).toBe( array.length );
     }
 });
 
 
-const findKeyFrameIndex = ( time, key_times, lower, upper ) => {
-    let l_idx = lower;
-    let u_idx = upper;
-
-    for (;;) {
-        if ( u_idx - l_idx >= 2 ) {
-            let m_idx  = Math.floor( (l_idx + u_idx) / 2 );  // 中間インデックス
-            let m_time = key_times[m_idx];
-
-            if ( m_time <  time ) {
-                // m_time < time なので [m_idx, u_idx) に存在するかもしれない
-                l_idx = m_idx;
-            }
-            else if ( time < m_time ) {
-                // m_time > time なので [l_idx, m_idx) を確認
-                u_idx = m_idx;
-            }
-            else {
-                // m_time == time なので m_idx の次が結果になる
-                return m_idx + 1;
-            }
-        }
-        else {
-            // u_idx - l_idx == 1
-            let l_time = key_times[l_idx];
-            return time < l_time ? l_idx : u_idx;
-        }
-    }
-
-    return 0; // 警告回避
-};
 
 
 /**
@@ -551,3 +659,59 @@ class ValueChangeCurve extends Curve
 
 }
 
+
+
+// KFStepCurve の値はキー時刻の一点で変わる。Updater がその点をまたぐ更新で値を届けることを、
+// 2 キーと 3 キーで、前進・後退・キー時刻ちょうどの更新について固定する。
+test.each( [
+    [ "two keys",   [ 0, 10, 1, 20 ],        [ [ 0.5, 10 ], [ 1, 20 ], [ 2, 20 ], [ 0.5, 10 ], [ 1, 20 ], [ -1, 10 ] ] ],
+    [ "three keys", [ 0, 10, 1, 20, 2, 30 ], [ [ 0.5, 10 ], [ 1, 20 ], [ 1.5, 20 ], [ 2, 30 ], [ 3, 30 ], [ 0.5, 10 ], [ 1.5, 20 ], [ -1, 10 ] ] ],
+] )( 'a step curve with %s changes its value at each key time through the updater', ( _name, keys, steps ) => {
+    const number = Type.find( "number" );
+    const curve = new KFStepCurve( number );
+    curve.setKeyFrames( keys.map( ( v, i ) => i % 2 === 0 ? Time.fromNumber( v ) : v ) );
+
+    let latest = null;
+    const block = new animation.EasyBindingBlock();
+    block.addEntry( "p", [ number ], null, value => { latest = value; } );
+    const updater = new Updater();
+    block.bind( "p", updater, curve );
+    for ( const [ t, expected ] of steps ) {
+        updater.update( Time.fromNumber( t ) );
+        expect( latest ).toBe( expected );
+    }
+
+    // 不変区間はキー時刻を含まない
+    const key_times = keys.filter( ( _, i ) => i % 2 === 0 );
+    const covers = time => curve.getInvariance( Interval.UNIVERSAL )._$getArray().some( ival => ival.includesTime( Time.fromNumber( time ) ) );
+    expect( key_times.slice( 1 ).map( covers ) ).toEqual( key_times.slice( 1 ).map( () => false ) );
+    expect( covers( 0.5 ) ).toBe( true );
+} );
+
+
+// Updater は変化点 (一点の非不変区間) を端の開閉で 4 種に分けて持つ。左閉右開の区間に続く点 (oneshot_L) は、
+// 左からその時刻へ進む更新で拾われなければならない。
+test( 'the updater collects a change point at the start of a left-closed interval', () => {
+    const number = Type.find( "number" );
+    // (-∞, 1) で 10、[1, ∞) で 20 と申告する曲線 (変化点 1 は右側の区間の端に含まれる)
+    class LeftClosedStep extends animation.Curve {
+        isTypeSupported( type ) { return type === number; }
+        getValue( time, type ) { return time.lessThan( Time.fromNumber( 1 ) ) ? 10 : 20; }
+        getInvariance( interval ) {
+            const one = Time.fromNumber( 1 );
+            return new animation.Invariance()
+                .write( new Interval( Time.MIN_TIME, one, false, true ) )
+                .write( new Interval( one, Time.MAX_TIME, false, false ) )
+                .getNarrowed( interval );
+        }
+    }
+    let latest = null;
+    const block = new animation.EasyBindingBlock();
+    block.addEntry( "p", [ number ], null, value => { latest = value; } );
+    const updater = new Updater();
+    block.bind( "p", updater, new LeftClosedStep() );
+    for ( const [ t, expected ] of [ [ 0.5, 10 ], [ 1, 20 ], [ 0.5, 10 ], [ 3, 20 ] ] ) {
+        updater.update( Time.fromNumber( t ) );
+        expect( latest ).toBe( expected );
+    }
+} );

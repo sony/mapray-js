@@ -1,13 +1,23 @@
 import GLEnv from "./GLEnv";
 import Scene from "./Scene";
-import Mesh, { MeshData } from "./Mesh";
-import RenderStage from "./RenderStage";
-import GeoMath, { Vector3, Vector4 } from "./GeoMath";
+import GeoMath, { Vector3, Vector4, Matrix } from "./GeoMath";
 import GeoPoint from "./GeoPoint";
-import PointCloudMaterial, { PointCloudDebugWireMaterial, PointCloudDebugFaceMaterial, PointCloudPickMaterial } from "./PointCloudMaterial";
+import GeoRegion from "./GeoRegion";
+import PointCloudFilter from "./PointCloudFilter";
+import PointCloudMaterial from "./PointCloudMaterial";
 import PointCloudProvider from "./PointCloudProvider";
 import PointCloudBoxCollector from "./PointCloudBoxCollector";
 import { AttributeBindInfoDict } from "./Material";
+import { AtmosphereLightingMode } from "./AtmosphereLighting";
+import * as ViewerDefs from "./ViewerDefs";
+import type { Attributions } from "./Attribution";
+import { MaprayError, LogCode, LogLevel, LogSource, logOnce } from "./MaprayError";
+import type PointCloudCollection from "./PointCloudCollection";
+import Device from "./gpu/Device";
+import GpuBuffer from "./gpu/GpuBuffer";
+import WebGL2Buffer from "./gpu/webgl2/WebGL2Buffer";
+
+import type PointCloudDebugPlugin from "./debug/PointCloudDebugPlugin";
 
 
 /**
@@ -23,19 +33,27 @@ import { AttributeBindInfoDict } from "./Material";
  * point_cloud.setPointShape( mapray.PointCloud.PointShapeType.GRADIENT_CIRCLE );
  * ```
  *
+ * プロバイダのメタデータは、WebGPU では読み込まれない ({@link PointCloudProvider.Metadata})。
+ *
  * @see {@link PointCloudProvider}
  */
 class PointCloud {
 
-    private _glenv: GLEnv;
+    private readonly _glenv: GLEnv;
 
-    private _scene: Scene;
+    private readonly _scene: Scene;
 
-    private _provider: PointCloudProvider;
+    private readonly _provider: PointCloudProvider;
 
     private _root: PointCloud.Box;
 
+    private _matrix: Matrix;
+
+    private _matrix_is_identity: boolean = true;
+
     private _points_per_pixel: number;
+
+    private _plane_threshold: number = 0.8;
 
     private _point_shape: PointCloud.PointShapeType;
 
@@ -47,35 +65,70 @@ class PointCloud {
 
     private _visibility: boolean;
 
-    private _dispersion: boolean;
+    private _atm_lighting_mode: AtmosphereLightingMode;
 
     private _rid?: number;
 
-    // for debug
+    private _filter?: PointCloudFilter;
 
-    private _debug_shader: boolean;
+    /**
+     * この `PointCloud` が生成し、破棄する責任を持つ既定のマテリアル。
+     * 利用者が渡したマテリアルは入れない。
+     *
+     * @internal
+     */
+    private _default_material?: PointCloudMaterial;
 
-    private _debug_render_box: boolean;
+    private _material: PointCloudMaterial;
 
-    private _debug_render_ellipsoid: boolean;
+    /** 描画で例外を投げたマテリアル。{@link setMaterial} で替えるまで、この点群を描かない */
+    private _failed_material: PointCloudMaterial | null = null;
 
-    private _debug_render_axis: boolean;
+    /** @internal */
+    private _is_destroyed: boolean = false;
 
-    private _debug_render_section: boolean;
+    private _debug_plugin?: PointCloudDebugPlugin;
+
+    private _listeners: {
+        [key: string]: PointCloud.Listener[];
+        "load": PointCloud.Listener[];
+        "unload": PointCloud.Listener[];
+    };
+
+
+    private readonly _show_attributions: boolean;
 
 
     /**
      * @param scene 所属するシーン
      * @param provider プロバイダ
+     * @param add_options  {@link PointCloudCollection.add} のオプション
+     * @throws Error  WebGPU で `option.material` に継承したマテリアルを渡したとき
      */
-    constructor( scene: Scene, provider: PointCloudProvider )
+    constructor( scene: Scene, option: PointCloud.Option | PointCloudProvider, add_options?: PointCloudCollection.AddOption )
     {
+        this._show_attributions = add_options?.show_attributions ?? false;
         this._glenv = scene.glenv;
         this._scene = scene;
 
-        this._provider = provider;
+        this._listeners = {
+            "load": [],
+            "unload": [],
+        };
+
+        if ( option instanceof PointCloudProvider ) {
+            this._provider = option;
+            this._default_material = new PointCloudMaterial( scene.viewer, {} );
+            this._material = this._default_material;
+        }
+        else {
+            PointCloud._assertMaterialAvailable( scene.glenv, option.material );
+            this._provider = option.provider;
+            this._material = option.material;
+        }
 
         this._root = PointCloud.Box.createRoot( this );
+        this._matrix = GeoMath.setIdentity( GeoMath.createMatrix() );
 
         // properties
         this._points_per_pixel = 0.7;
@@ -84,20 +137,7 @@ class PointCloud {
         this._point_size = 1;
         this._point_size_limit = 10;
         this._visibility = true;
-
-        // hidden properties
-        this._dispersion = true;
-        this._debug_shader = false;
-
-        // for debug
-        this._debug_render_box = false;
-        this._debug_render_ellipsoid = false;
-        this._debug_render_axis = false;
-        this._debug_render_section = false;
-
-        this._checkMaterials();
-
-        PointCloud._instances.push(this);
+        this._atm_lighting_mode = AtmosphereLightingMode.INHERIT;
     }
 
 
@@ -108,6 +148,14 @@ class PointCloud {
      */
     async init() {
         await this._provider.init();
+        if ( this._is_destroyed ) {
+            return;
+        }
+
+        const content_root = this._provider.getContentRoot();
+        if ( content_root ) {
+            this._root = PointCloud.Box.createRoot( this, content_root );
+        }
     }
 
     /**
@@ -116,16 +164,127 @@ class PointCloud {
      * @internal
      */
     async destroy() {
+        if ( this._is_destroyed ) {
+            return;
+        }
+        this._is_destroyed = true;
+        this.setDebugPlugin( undefined );
+        this._disposeDefaultMaterial();
         if (this._provider) {
             await this._provider.destroy();
         }
         if (this._root) {
             await this._root.dispose();
         }
-        const index = PointCloud._instances.indexOf( this );
-        if ( index !== -1 ) {
-            PointCloud._instances.splice( index, 1 );
+    }
+
+
+    /**
+     * 指定した種類のイベントリスナーを登録します。
+     * @experimental
+     * @param type イベント種別
+     * @param listener リスナー
+     */
+    addEventListener( type: PointCloud.EventType, listener: PointCloud.Listener ): void {
+        const listeners = this._listeners[ type ];
+        if ( !listeners ) {
+            throw new Error(`${type} not found`);
         }
+        listeners.push( listener );
+    }
+
+
+    /**
+     * 指定した種類のイベントリスナーを削除します。
+     * @experimental
+     * @param type イベント種別
+     * @param listener リスナー
+     */
+    removeEventListener( type: PointCloud.EventType, listener: PointCloud.Listener ): void {
+        const listeners = this._listeners[ type ];
+        if ( !listeners ) {
+            throw new Error(`${type} not found`);
+        }
+        const index = listeners.indexOf( listener );
+        if ( index !== -1 ) {
+            listeners.splice( index, 1 );
+        }
+    }
+
+
+    /**
+     * リスナーにイベントが起きたことを通知します。
+     * @experimental
+     * @internal
+     * @param type イベント種別
+     * @param event イベント
+     */
+    notifyEvent( type: PointCloud.EventType, event: PointCloud.Event ): void {
+        const listeners = this._listeners[ type ];
+        if ( !listeners ) {
+            throw new Error(`${type} not found`);
+        }
+        for ( let listener of listeners ) {
+            listener( event );
+        }
+    }
+
+
+    /**
+     * 行列を設定
+     */
+    setMatrix( mat: Matrix ): void
+    {
+        GeoMath.copyMatrix( mat, this._matrix );
+        this._matrix_is_identity = mat.every( ( v, i ) => v === ( i % 5 === 0 ? 1 : 0 ) );
+    }
+
+
+    /**
+     * 行列が単位行列か
+     *
+     * compute ラスタは点群の行列を掛けずに投影するので、単位行列でない点群はクワッド描画経路で描く
+     * ({@link RenderStage.encodePointsCompute})。
+     *
+     * @internal
+     */
+    isMatrixIdentity(): boolean
+    {
+        return this._matrix_is_identity;
+    }
+
+
+    /**
+     * 行列を取得
+     * @param dst 結果を保持する行列
+     */
+    getMatrix( dst: Matrix ): Matrix
+    {
+        return GeoMath.copyMatrix( this._matrix, dst );
+    }
+
+
+    /**
+     * @experimental
+     */
+    getFilter() {
+        return this._filter;
+    }
+
+
+    /**
+     * @experimental
+     */
+    setFilter( filter?: PointCloudFilter ) {
+        this._filter = filter;
+    }
+
+
+    /**
+     * @experimental
+     */
+    clearFilter() {
+        this._filter = undefined;
     }
 
 
@@ -161,9 +320,34 @@ class PointCloud {
 
 
     /**
+     * 問題を {@link Viewer.addEventListenerForLog} へ出す。
+     *
+     * target が無い問題には、この点群を target として付ける。source が無い問題の source は点群にする。
+     * @internal
+     */
+    log( error: MaprayError ): void
+    {
+        this._scene.viewer.log( error.with( { target: error.target ?? this } ), LogSource.POINT_CLOUD );
+    }
+
+
+    /**
      * プロバイダ
      */
     get provider() { return this._provider; }
+
+
+    /**
+     * 出典欄に出す出典 (`show_attributions` で、点群を表示している間だけ)
+     * @internal
+     */
+    getDisplayedAttributions(): Attributions | undefined
+    {
+        if ( !this._show_attributions || !this._visibility || !this._scene.viewer.getVisibility( ViewerDefs.Category.POINT_CLOUD ) ) {
+            return undefined;
+        }
+        return this._provider.getAttributions();
+    }
 
 
     /**
@@ -171,6 +355,150 @@ class PointCloud {
      * @internal
      */
     get root() { return this._root };
+
+
+    /**
+     * バウンディングボックスを算出
+     */
+    getBounds(): GeoRegion
+    {
+        return this._provider.getBounds();
+    }
+
+
+    /**
+     * 読み込み済みの `Box` を引数として、指定されたコールバック関数を呼び出します。
+     * 読み込み済みとは、`Box.status == PointCloud.Status.LOADED` を満たす `Box` を指します。
+     * @experimental
+     * @param callback コールバック関数
+     */
+    forEach( callback: ( box: PointCloud.Box ) => void ) {
+        this.root.forEach( callback );
+    }
+
+
+    /**
+     * 渡された座標に最も近い点のGOCS座標を返す。
+     * 最大距離よりも近い点が見つからない場合はundefinedを返す。
+     * @experimental
+     * @param pos GOCS座標系
+     * @param max_distance 最大距離（デフォルト: 5m）
+     */
+    getNearestPointPosition( pos: Vector3, max_distance: number = 5 ): Vector3 | undefined {
+        let nearest: Vector3 | undefined;
+        let nearest_dist_sq = max_distance * max_distance;
+
+        this.root.forEach( box => {
+            // @ts-ignore
+            const child_indices = box._metaInfo?.indices;
+            if ( !child_indices ) {
+                return;
+            }
+
+            // Boxを8分割した領域ごとに最近傍点を探す
+            for (let i=0; i<8; i++) {
+                const child = box.getChild( i );
+                if ( child && child.is_loaded ) {
+                    continue;
+                }
+
+                // 領域が探索範囲外にある場合、スキップする
+                let dist_sq = 0.0;
+                for (let j=0; j<3; j++) {
+                    const gocs_min = box.gocs_center[j] - ( ((i >> j) & 1) ? 0 : box.size );
+                    const gocs_max = box.gocs_center[j] + ( ((i >> j) & 1) ? box.size : 0 );
+                    const nearest_point = Math.max( gocs_min, Math.min( pos[j], gocs_max ) );
+                    dist_sq += (nearest_point - pos[j]) * (nearest_point - pos[j]);
+                }
+                if ( dist_sq > nearest_dist_sq ) {
+                    continue;
+                }
+
+                const vpos = GeoMath.createVector3();
+                const vidx_init = (i == 0) ? 0 : child_indices[i-1];
+                for (let vidx=vidx_init; vidx<child_indices[i]; vidx++) {
+                    box.getVertexPosition( vidx, vpos );
+                    const dist_sq = GeoMath.lengthSquared3([
+                        pos[0] - vpos[0],
+                        pos[1] - vpos[1],
+                        pos[2] - vpos[2],
+                    ]);
+                    if ( dist_sq <= nearest_dist_sq ) {
+                        nearest = GeoMath.createVector3( vpos );
+                        nearest_dist_sq = dist_sq;
+                    }
+                }
+            }
+        }, { min: [ pos[0]-max_distance, pos[1]-max_distance, pos[2]-max_distance ],
+             max: [ pos[0]+max_distance, pos[1]+max_distance, pos[2]+max_distance ]} );
+
+        return nearest;
+    }
+
+
+    /**
+     * マテリアルを設定
+     *
+     * `material` は呼び出し側が所有し、`PointCloud` は破棄しない。
+     * `PointCloud` が生成した既定のマテリアルは、別のマテリアルに置き換えた時点で破棄される。
+     * 継承したマテリアルは {@link PointCloudMaterial} を参照。
+     * @experimental
+     * @param material - マテリアル
+     * @throws Error  WebGPU で継承したマテリアルを渡したとき
+     */
+    setMaterial( material: PointCloudMaterial ) {
+        PointCloud._assertMaterialAvailable( this._glenv, material );
+        this._material._detach( this ).catch( err => { console.error( err ); } );
+        if ( material !== this._default_material ) {
+            this._disposeDefaultMaterial();
+        }
+        this._material = material;
+        this._failed_material = null;
+        this._material._attach( this ).catch( err => { console.error( err ); } );
+    }
+
+
+    /**
+     * いまのマテリアルが描画で例外を投げたか
+     * @internal
+     */
+    get material_failed(): boolean
+    {
+        return this._failed_material === this._material;
+    }
+
+
+    /**
+     * 描画に失敗したマテリアルを {@link setMaterial} で交換するまで描画対象から外す。マテリアルごとに一度ログで通知する。
+     *
+     * @internal
+     */
+    failMaterial( error: MaprayError ): void
+    {
+        this._failed_material = this._material;
+        logOnce( this._material, error, e => this.log( e ) );
+    }
+
+
+    /**
+     * 継承したマテリアルのフックと、名前で送る uniform は、マテリアル自身の GLSL プログラムが要る。
+     * WebGPU のパイプラインはそれを持たないので、設定した時点で例外にする
+     */
+    private static _assertMaterialAvailable( glenv: GLEnv, material: PointCloudMaterial ): void
+    {
+        if ( material.is_builtin ) return;
+        glenv.assertWebGL2Only( "a PointCloudMaterial subclass defined by the application",
+                                "A pipeline cannot run its shader hooks and the uniforms it sets by name." );
+    }
+
+
+    /**
+     * マテリアルを取得
+     * @experimental
+     */
+    getMaterial() {
+        return this._material;
+    }
 
 
     // Properties
@@ -201,6 +529,49 @@ class PointCloud {
      */
     setPointShape( val: PointCloud.PointShapeType ) {
         this._point_shape = val;
+    }
+
+    /**
+     * 大気ライティングモード (既定 INHERIT)
+     * @see {@link PointCloud.setAtmosphereLightingMode}
+     */
+    get atmosphere_lighting_mode(): AtmosphereLightingMode { return this._atm_lighting_mode; }
+
+    /**
+     * 大気ライティングモードを設定する。
+     *
+     * - {@link mapray.AtmosphereLightingMode.INHERIT} (既定): viewer.atmosphere の全体デフォルトに追随
+     *   (Atmosphere.setDefaultLightingMode による「まとめ変更」に従う)。
+     * - AUTO    : エンジンが自動判定する。点群は法線を持たないため SIMPLE に解決される。
+     * - PHYSICAL: 天頂近似の直達光 + アンビエント + 空気遠近の合成 (明示指定時のみ)。
+     * - SIMPLE  : PHYSICAL から空気遠近の合成を除いたもの (軽量、明るさは PHYSICAL と同じ)。点群で推奨。
+     * - OFF     : 大気エフェクト無効。点の色をそのまま表示。
+     *
+     * シェーダは実効モード別に再ビルド・キャッシュされ、次フレームから反映される。
+     *
+     * @param val 設定する {@link mapray.AtmosphereLightingMode}
+     */
+    setAtmosphereLightingMode( val: AtmosphereLightingMode ) {
+        this._atm_lighting_mode = val;
+    }
+
+    /**
+     * 点が平面上に分布しているかの閾値
+     */
+    get plane_threshold(): number { return this._plane_threshold; }
+
+    /**
+     * 点が平面上に分布しているかの閾値を設定。
+     *
+     * Box 内の点の分布の最も薄い方向の広がりが、Box の一辺に対してこの比率より
+     * 小さい場合に平面上に分布しているとみなし、解像度計算を平面向けに切り替える。
+     * 値を大きくするほど平面と判定されやすくなる。既定値は 0.8。
+     * 0 を設定すると全てを平面でないと判定する。
+     *
+     * @param val 設定する値
+     */
+    setPlaneThreshold( val: number ) {
+        this._plane_threshold = val;
     }
 
     /**
@@ -267,278 +638,144 @@ class PointCloud {
     }
 
 
-    // hidden properties
+    /**
+     * デバッグ表示プラグインを取得
+     * @experimental
+     */
+    getDebugPlugin(): PointCloudDebugPlugin | undefined { return this._debug_plugin; }
 
-    /** @internal */
-    getDispersion() { return this._dispersion }
-
-    /** @internal */
-    setDispersion( val: boolean ) { this._dispersion = val; }
-
-
-    // for debug
-
-    /** @internal */
-    getDebugShader() { return this._debug_shader; }
-
-    /** @internal */
-    setDebugShader( val: boolean ) { this._debug_shader = val; }
-
-    /** @internal */
-    getDebugRenderBox() { return this._debug_render_box; }
-
-    /** @internal */
-    setDebugRenderBox( val: boolean ) { this._debug_render_box = val; this._updateDebugMesh(); }
-
-    /** @internal */
-    getDebugRenderEllipsoid() { return this._debug_render_ellipsoid }
-
-    /** @internal */
-    setDebugRenderEllipsoid( val: boolean ) { this._debug_render_ellipsoid = val; this._updateDebugMesh(); }
-
-    /** @internal */
-    getDebugRenderAxis() { return this._debug_render_axis; }
-
-    /** @internal */
-    setDebugRenderAxis( val: boolean ) { this._debug_render_axis = val; this._updateDebugMesh(); }
-
-    /** @internal */
-    getDebugRenderSection() { return this._debug_render_section; }
-
-    /** @internal */
-    setDebugRenderSection( val: boolean ) { this._debug_render_section = val; this._updateDebugMesh(); }
-
-    /** @internal */
-    _updateDebugMesh() {
-        if ( this._root ) {
-            this._root._updateDebugMeshes();
-        }
-    }
 
     /**
-     * Traverse結果の統計情報を取得。
-     * リクエストキューに登録し、{@link RenderStage} が処理を完了するのを待つ。
-     * @return {Promise<PointCloud.Statistics>}
-     * @internal
+     * デバッグ表示プラグインを設定。
+     * `undefined` を設定するとデバッグ関連の処理は一切実行されなくなる。
+     * @experimental
      */
-    private static async requestTraverseSummary(): Promise<PointCloud.Statistics> {
-        return new Promise(onSuccess => {
-                const notifier = (statistics: PointCloud.Statistics) => {
-                    onSuccess(statistics);
-                    const index = PointCloud.getTraverseDataRequestQueue().indexOf(notifier);
-                    if (index !== -1) PointCloud.getTraverseDataRequestQueue().splice(index, 1);
-                };
-                PointCloud.getTraverseDataRequestQueue().push( notifier );
-        });
-    }
-
-    /**
-     * Traverse結果取得用のリクエストキューを取得
-     * @internal
-     */
-    private static getTraverseDataRequestQueue() {
-        return PointCloud._traverseDataRequestQueue || (PointCloud._traverseDataRequestQueue=[]);
-    }
-
-    /* *
-     * 指定された level, x, y, z のURLを生成します
-     * @param level
-     * @param x
-     * @param y
-     * @param z
-     * /
-    private getURL( level: number, x: number, y: number, z: number ): string
+    setDebugPlugin( plugin?: PointCloudDebugPlugin ): void
     {
-        return this._urlGenerator( level, x, y, z );
-    }
-    */
-
-
-    /**
-     */
-    private _checkMaterials() {
-        const viewer = this._scene.viewer;
-        const render_cache: RenderCacheType = viewer._render_cache as RenderCacheType || ( viewer._render_cache = {} );
-        if ( !render_cache.point_cloud_materials ) {
-            const map = new Map<PointCloud.PointShapeType, PointCloudMaterial>();
-            PointCloud.ListOfPointShapeTypes.forEach( point_shape_type => {
-                    map.set( point_shape_type, new PointCloudMaterial( viewer, { point_shape_type } ) );
-            } );
-            render_cache.point_cloud_materials = map;
-        }
-        if ( !render_cache.point_cloud_pick_materials ) {
-            const map = new Map<PointCloud.PointShapeType, PointCloudPickMaterial>();
-            PointCloud.ListOfPointShapeTypes.forEach( point_shape_type => {
-                map.set( point_shape_type, new PointCloudPickMaterial( viewer, { point_shape_type } ) );
-            } );
-            render_cache.point_cloud_pick_materials = map;
-        }
-        if ( !render_cache.point_cloud_debug_wire_material ) {
-            render_cache.point_cloud_debug_wire_material = new PointCloudDebugWireMaterial( viewer );
-        }
-        if ( !render_cache.point_cloud_debug_face_material ) {
-            render_cache.point_cloud_debug_face_material = new PointCloudDebugFaceMaterial( viewer );
-        }
+        if ( this._debug_plugin === plugin ) return;
+        this._debug_plugin?._detach();
+        this._debug_plugin = plugin;
+        this._debug_plugin?._attach( this );
     }
 
 
     /**
      * @internal
      */
-    getMaterial( point_shape: PointCloud.PointShapeType, renderTarget: RenderStage.RenderTarget ): PointCloudMaterial {
-        const viewer = this._scene.viewer;
-        const render_cache: RenderCacheType = viewer._render_cache as RenderCacheType || ( viewer._render_cache = {} );
-        const materials = (
-            renderTarget === RenderStage.RenderTarget.SCENE ? render_cache.point_cloud_materials :
-            render_cache.point_cloud_pick_materials
-        );
-        const material = materials.get( point_shape );
-
-        if ( !material ) {
-            throw new Error( 'pointcloud material not initialized' );
+    private _disposeDefaultMaterial(): void
+    {
+        const material = this._default_material;
+        if ( material !== undefined ) {
+            this._default_material = undefined;
+            material.dispose();
         }
-        return material;
     }
 
 
     /**
+     * デバッグプラグインの統計 `PointCloudDebugPlugin.Statistics.lod` に LOD の内訳を記録するか (既定値は `false`)。
+     *
      * @internal
      */
-    static setStatisticsHandler( statistics_handler?: PointCloud.StatisticsHandler )
-    {
-        PointCloud._statistics = (statistics_handler ?
-            {
-                statistics_obj: new PointCloud.Statistics(),
-                statistics_handler: statistics_handler,
-            }:
-            undefined
-        );
-    }
+    static lod_debug: boolean = false;
 
-    /** @internal */
-    static getStatistics(): StatisticsComponent | undefined
-    {
-        return PointCloud._statistics;
-    }
-
-    /** @internal */
-    private static _statistics?: StatisticsComponent;
-
-    /** @internal */
-    private static _instances: PointCloud[] = [];
-
-    /** @internal */
-    private static _traverseDataRequestQueue: any[] = [];
+    /**
+     * LOD のレベルの選び方 (既定 AUTO)。WebGPU だけが読む。WebGL2 は常に `DESCEND_BELOW_TARGET`
+     * @internal
+     */
+    // 名前空間の enum はクラス本体より後に評価されるので 0 (AUTO) を直接書く
+    static lod_mode: PointCloud.LodMode = 0;
 }
 
-type RenderCacheType = {
-    point_cloud_materials: Map<PointCloud.PointShapeType, PointCloudMaterial>;
-    point_cloud_debug_wire_material: PointCloudDebugWireMaterial;
-    point_cloud_debug_face_material: PointCloudDebugFaceMaterial;
-    point_cloud_pick_materials: Map<PointCloud.PointShapeType, PointCloudPickMaterial>;
-}
-
-
-interface StatisticsComponent {
-    statistics_obj: PointCloud.Statistics,
-    statistics_handler: PointCloud.StatisticsHandler,
-}
 
 
 namespace PointCloud {
 
 
 
-/**
- * @internal
- */
-export class Statistics {
-
-    render_point_count: number;
-
-    total_point_count: number;
-
-    render_boxes: number;
-
-    total_boxes: number;
-
-    loading_boxes: number;
-
-    created_boxes: number;
-
-    disposed_boxes: number;
-
-    total_time: number;
-
-    traverse_time: number;
-
-    render_time: number;
-
-    private _start_time: number;
-
-    private _done_time: number;
-
-    private _done_traverse_time: number;
-
-    _now: () => number;
+export type EventType = "load" | "unload";
 
 
-    constructor() {
-        this._now = performance ? () => performance.now() : () => Date.now();
-        this.clear();
+export interface Event {
+    point_cloud: PointCloud;
+    box: Box;
+}
 
-        this.render_point_count = 0;
-        this.total_point_count = 0;
-        this.render_boxes = 0;
-        this.total_boxes = 0;
-        this.loading_boxes = 0;
-        this.created_boxes = 0;
-        this.disposed_boxes = 0;
-        this.total_time = 0.0;
-        this.traverse_time = 0.0;
-        this.render_time = 0.0;
+export type Listener = (event: Event) => void;
 
-        this._start_time = -1;
-        this._done_time = -1;
-        this._done_traverse_time = -1;
-    };
 
-    start() {
-        this._start_time = this._now();
-    }
 
-    doneTraverse() {
-        this._done_traverse_time = this._now();
-        this.traverse_time += this._done_traverse_time - this._start_time;
-    }
+export interface Option {
+    provider: PointCloudProvider;
 
-    done() {
-        this._done_time = this._now();
-        this.render_time += this._done_time - this._done_traverse_time;
-        this.total_time  += this._done_time - this._start_time;
-    }
-
-    clear() {
-        this.render_point_count = 0;
-        this.total_point_count = 0;
-        this.render_boxes = 0;
-        this.total_boxes = 0;
-        this.loading_boxes = 0;
-        this.created_boxes = 0;
-        this.disposed_boxes = 0;
-        this.total_time = 0.0;
-        this.traverse_time = 0.0;
-        this.render_time = 0.0;
-
-        this._start_time = -1;
-        this._done_time = -1;
-        this._done_traverse_time = -1;
-    }
+    /**
+     * マテリアル
+     *
+     * 呼び出し側が所有し、`PointCloud` は破棄しない。
+     * 継承したマテリアルは {@link PointCloudMaterial} を参照。
+     * @experimental
+     */
+    material: PointCloudMaterial;
 }
 
 
+/**
+ * LOD のレベルの選び方
+ * @internal
+ */
+export enum LodMode {
+    /** `DESCEND_BELOW_TARGET` と同じ選び方 */
+    AUTO,
 
-export type StatisticsHandler = (statistics_obj: PointCloud.Statistics) => void;
+    /**
+     * 目標の点密度を挟む二つの LOD レベルから、点密度が目標に近い方を選ぶ。
+     * 点のサイズが固定 (`PIXEL` または `MILLIMETERS`) の場合は、粗いレベルで点がまばらになり、背景が透けることがある。
+     */
+    NEAREST_LEVEL,
+
+    /** 目標を下回ったら必ず 1 レベル降りる */
+    DESCEND_BELOW_TARGET,
+}
+
+
+/**
+ * デバッグプラグインの統計 (`PointCloudDebugPlugin.Statistics.lod`) の 1 レベル分
+ * @internal
+ */
+export interface LodLevelStats {
+    /** 箱の半辺長 [m] */
+    size: number;
+
+    /** 描画した箱の数 */
+    boxes: number;
+
+    /** 描画した点の数 */
+    points: number;
+
+    /** 実測点数と投影面積から見積もった箱の数 */
+    measured_boxes: number;
+
+    ppp_min: number;
+
+    ppp_max: number;
+
+    /** 点数で重み付けした ppp の和 */
+    ppp_weighted_sum: number;
+
+    /** 点数で重み付けした「格子の間隔による ppp」の和 */
+    ppp_grid_weighted_sum: number;
+
+    /** 点数で重み付けした「実測点数と投影面積による ppp」の和 */
+    ppp_measured_weighted_sum: number;
+
+    /** `eigenVectorLength[0] / size` の箱ごとの和 */
+    ev0_ratio_sum: number;
+
+    /** 視軸方向の距離 [m] の範囲 */
+    depth_min: number;
+
+    depth_max: number;
+}
 
 
 
@@ -605,7 +842,6 @@ export enum PointSizeType {
 /**
  * 点群ツリーを構成するノード。
  * ルート要素(level === 0) は、Box.createRoot()を用いて作成する。
- * @internal
  */
 export class Box {
 
@@ -647,9 +883,13 @@ export class Box {
 
     /**
      * GOCS座標系でのBoxの中心位置
-     * @internal
      */
     gocs_center: Vector3;
+
+    /**
+     * GOCS座標系での上方向
+     */
+    private _upward_vector?: Vector3;
 
     /**
      * GOCS座標系でのBoxの最小位置
@@ -673,6 +913,10 @@ export class Box {
      * 子Box、セルに関する情報
      */
     private _metaInfo!: PointCloud.BoxInfo;
+
+
+    /** 子のセルごとの点の終わり (累積のインデックス、8 個)。セルの情報が無ければ `undefined` @internal */
+    get cell_ends(): ArrayLike<number> | undefined { return this._metaInfo?.indices; }
 
     /**
      * 子Box。
@@ -701,6 +945,32 @@ export class Box {
      */
     private _vertex_buffer!: WebGLBuffer;
 
+    /** 頂点バッファ。GL を直接呼ぶ描画は `_vertex_buffer` (生のハンドル) を使う */
+    private _vertex_gpu_buffer?: GpuBuffer;
+
+    /**
+     * @internal
+     */
+    private _vertex_values!: Float32Array | Uint8Array;
+
+    /**
+     * 量子化フォーマットの場合のみ設定される。
+     * @internal
+     */
+    private _vertex_view?: DataView;
+
+    /**
+     * 頂点座標の基準点(GOCS)
+     * @internal
+     */
+    private _vertex_origin: Vector3;
+
+    /**
+     * 頂点座標に掛かるスケール
+     * @internal
+     */
+    private _vertex_scale: number = 1;
+
     /**
      * @internal
      */
@@ -714,14 +984,7 @@ export class Box {
     /**
      * @internal
      */
-    private debug1!: number;
-
-    /**
-     * @internal
-     */
     private _abort_controller?: AbortController;
-
-    private _debugMesh?: Mesh[];
 
 
     /**
@@ -734,17 +997,13 @@ export class Box {
     constructor( parent: Box | undefined, level: number, x: number, y: number, z: number )
     {
         this._parent = parent;
-
         if (parent) {
             this._owner = parent._owner;
         }
 
         this.level = level;
-
         this.x = x;
-
         this.y = y;
-
         this.z = z;
 
         /*
@@ -793,6 +1052,8 @@ export class Box {
                 this.gocs_center[2] + size
         ]);
 
+        this._vertex_origin = this.gocs_center;
+
         this._status = Box.Status.NOT_LOADED;
 
         this._children = [
@@ -800,248 +1061,36 @@ export class Box {
             undefined, undefined, undefined, undefined,
         ];
 
-        if ( this._owner ) {
-            this._updateDebugMesh();
-        }
+        this._vertex_attribs = {};
     }
 
     /**
      * 読み込み済みの `Box` を引数として、指定されたコールバック関数を呼び出します。
      * 読み込み済みとは、`Box.status == PointCloud.Status.LOADED` を満たす `Box` を指します。
+     * `bounds` が指定された場合は、`bounds`と交差するBoxのみを対象としてコールバック関数を呼び出します。
+     * @experimental
      * @param callback コールバック関数
+     * @param bounds バウンディングボックス（GOCS座標）
      */
-    forEach( callback: ( box: PointCloud.Box ) => void ) {
+    forEach( callback: ( box: PointCloud.Box ) => void, bounds?: { min: Vector3, max: Vector3 } ) {
+        if ( bounds ) {
+            // Check for intersection along each dimension (x, y, z)
+            if ( bounds.max[0] < this.gocs_min[0] || bounds.min[0] > this.gocs_max[0] ||
+                 bounds.max[1] < this.gocs_min[1] || bounds.min[1] > this.gocs_max[1] ||
+                 bounds.max[2] < this.gocs_min[2] || bounds.min[2] > this.gocs_max[2] ) {
+                return;
+            }
+        }
+
         for (let i=0; i<this._children.length; i++) {
             const child = this._children[i];
             if ( child && child.status === Box.Status.LOADED ) {
-                child.forEach( callback );
+                child.forEach( callback, bounds );
             }
         }
         callback( this );
     }
 
-
-    /**
-     * デバッグ表示用のメッシュを生成します。
-     * @internal
-     */
-    _updateDebugMeshes() {
-        this._updateDebugMesh();
-        for (let i=0; i<this._children.length; i++) {
-            const child = this._children[i];
-            if ( child ) {
-                child._updateDebugMeshes();
-            }
-        }
-    }
-
-
-    /**
-     * デバッグ表示用のメッシュを生成します。
-     * @internal
-     */
-    _updateDebugMesh() {
-        const vertices = [];
-        const indices  = [];
-        const tindices = [];
-
-        if ( this._owner.getDebugRenderBox() ) {
-            /*
-            *         4----------5
-            *       .´:        .´|
-            *     .´  :      .´  |
-            *    0----------1    |
-            *    |    6 - - |----7
-            *    |  .´      |  .´ 
-            *    |.´        |.´   
-            *    2----------3     
-            */
-            for ( let i=0; i<PointCloud.CHILDREN_INDICES.length; i++) {
-                vertices.push(
-                    this.size * (2 * PointCloud.CHILDREN_INDICES[i][2] - 1),
-                    this.size * (2 * PointCloud.CHILDREN_INDICES[i][1] - 1),
-                    this.size * (2 * PointCloud.CHILDREN_INDICES[i][0] - 1)
-                );
-            }
-
-            indices.push(
-                0, 1, 1, 3, 3, 2, 2, 0,
-                4, 5, 5, 7, 7, 6, 6, 4,
-                0, 4, 1, 5, 3, 7, 2, 6,
-            );
-
-            //*
-            tindices.push(
-                0, 2, 1, 1, 2, 3,
-                4, 5, 6, 7, 6, 5,
-                0, 1, 4, 1, 5, 4,
-                1, 3, 5, 3, 7, 5,
-                3, 6, 7, 3, 2, 6,
-                6, 2, 4, 2, 0, 4,
-            );
-            //*/
-        }
-
-        if ( this.average && !isNaN( this.eigenVector[0][0] ) ) {
-            if ( this._owner.getDebugRenderAxis() ) { // Render Normal
-                let offset = vertices.length / 3;
-                for ( let i=0; i<3; i++) {
-                    const len = Math.max(0.2, this.eigenVectorLength[i]);
-                    const ev = this.eigenVector[i];
-                    for ( let j=0; j<3; j++ ) vertices.push( this.average[j] - len * ev[j] );
-                    for ( let j=0; j<3; j++ ) vertices.push( this.average[j] + len * ev[j] );
-                    indices.push( offset++, offset++ );
-                }
-            }
-
-            if ( this._owner.getDebugRenderSection() ) {
-                if ( this.level > 20 && this.vertex_length > 5000 && this.eigenVectorLength[0] < this.size * 0.2 ) { // = 10% = (2 * s) / 10
-                    this._putSectionShapePoints(vertices, indices, tindices); // Render Cross Section
-                }
-            }
-            if ( this._owner.getDebugRenderEllipsoid() ) {
-                this._putVariancePoints(vertices, indices, tindices); // Render Normal Ring
-            }
-        }
-
-        const meshes = [];
-        if (indices.length > 0) {
-            const mesh_data: MeshData = {
-                vtype: [
-                    { name: "a_position", size: 3 }
-                ],
-                ptype: "lines",
-                vertices: vertices,
-                indices: indices
-            };
-            meshes.push( new Mesh( this._owner.glenv, mesh_data ) );
-        }
-        if (tindices.length > 0) {
-            const mesh_data: MeshData = {
-                vtype: [
-                    { name: "a_position", size: 3 }
-                ],
-                ptype: "triangles",
-                vertices: vertices,
-                indices: tindices
-            };
-            meshes.push( new Mesh( this._owner.glenv, mesh_data ) );
-        }
-
-        this._debugMesh = meshes;
-    }
-
-
-    /**
-     * @internal
-     */
-    private _putVariancePoints( vertices: number[], indices: number[], tindices: number[] ) {
-        const offset = vertices.length / 3;
-        const [ e1, e2, e3 ]  = this.eigenVector;
-        const [ e1l, e2l, e3l ] = this.eigenVectorLength;
-        const cache = PointCloud._variance_points_cache;
-        const G = cache.G;
-        const N = cache.N;
-        const putPoint = (ro: number, th: number, vs: number[]) => {
-            const cos_ro = cache.cos_ro[ro];
-            const sin_ro = cache.sin_ro[ro];
-            const cos_th = cache.cos_th[th];
-            const sin_th = cache.sin_th[th];
-            vs.push(
-                this.average[0] + sin_ro * (e2l * cos_th * e2[0] + e3l * sin_th * e3[0]) + e1l * cos_ro * e1[0],
-                this.average[1] + sin_ro * (e2l * cos_th * e2[1] + e3l * sin_th * e3[1]) + e1l * cos_ro * e1[1],
-                this.average[2] + sin_ro * (e2l * cos_th * e2[2] + e3l * sin_th * e3[2]) + e1l * cos_ro * e1[2]
-            );
-        }
-        for ( let j=0; j<=G; ++j ) {
-            for ( let i=0; i<=N; ++i ) {
-                putPoint(j, i, vertices);
-            }
-        }
-        for ( let j=0; j<G; ++j ) {
-            for ( let i=0; i<N; ++i ) {
-                const p = offset + j * (N+1) + i;
-                indices.push( p, p+1, p, p+N+1 );
-                tindices.push( p, p+1, p+N+1, p+N+1, p+1, p+N+2 );
-            }
-        }
-    }
-
-
-    /**
-     * @internal
-     */
-    private _putSectionShapePoints( vertices: number[], indices: number[], tindices: number[] ) {
-        const offset = vertices.length / 3;
-        const a = this.average;
-        const e = this.eigenVector[0];
-        const s = this.size;
-        const l = Math.sqrt( e[0] * e[0] + e[1] * e[1] + e[2] * e[2] );
-        const ue = [ e[0] / l, e[1] / l, e[2] / l ];
-        const ps = [];
-        /*
-          Compute Intersection(c) of Plane(a, ue) and Line(p, v)
-                \             a: average point
-                 \   ue      ue: eigenVector (normal vector)
-                  a-¯¯        p: point
-                   \          v: vector
-          p---> . . c         c = p + alpha v
-              v      \       
-                      \               (a - p) ue 
-          |-------->|  \     alpha = ------------
-            alpha v     \                v ue    
-        */
-        const q = []
-        for ( let i=0; i<2; ++i ) {
-            for ( let j=0; j<2; ++j ) {
-                q.push(
-                    { p: [i>0?s:-s, j>0?s:-s,        0], v: [0, 0, s] },
-                    { p: [j>0?s:-s,        0, i>0?s:-s], v: [0, s, 0] },
-                    { p: [       0, i>0?s:-s, j>0?s:-s], v: [s, 0, 0] }
-                )
-            }
-        }
-
-        let isFirst = true;
-        const n = [0, 0, 0];
-        const t = [0, 0, 0];
-        for ( let i=0; i<q.length; i++ ) {
-            const p = q[i].p;
-            const v = q[i].v;
-            const alpha = ((a[0]-p[0])*ue[0] + (a[1]-p[1])*ue[1] + (a[2]-p[2])*ue[2]) / (v[0]*ue[0] + v[1]*ue[1] + v[2]*ue[2]);
-            if (Math.abs(alpha) <= 1.0) {
-                const c  = [p[0]+alpha*v[0], p[1]+alpha*v[1], p[2]+alpha*v[2]];
-                const lp = [c[0]-a[0], c[1]-a[1], c[2]-a[2]];
-                let angle;
-                if ( isFirst ) {
-                    angle = 0;
-                    t[0] = ue[1]*lp[2]-ue[2]*lp[1];
-                    t[1] = ue[2]*lp[0]-ue[0]*lp[2];
-                    t[2] = ue[0]*lp[1]-ue[1]*lp[0];
-                    n[0] = t[1]*ue[2]-t[2]*ue[1];
-                    n[1] = t[2]*ue[0]-t[0]*ue[2];
-                    n[2] = t[0]*ue[1]-t[1]*ue[0];
-                    isFirst = false;
-                }
-                else {
-                    angle = Math.atan2(t[0]*lp[0]+t[1]*lp[1]+t[2]*lp[2], n[0]*lp[0]+n[1]*lp[1]+n[2]*lp[2]);
-                }
-                ps.push([...c, angle, lp[0],lp[1],lp[2], n[0]*lp[0]+n[1]*lp[1]+n[2]*lp[2], t[0]*lp[0]+t[1]*lp[1]+t[2]*lp[2]]);
-            }
-        }
-        ps.sort((a, b) => a[3] - b[3]);
-        for ( let i=0; i<ps.length; ++i ) {
-            vertices.push(ps[i][0], ps[i][1], ps[i][2]);
-            indices.push( offset + i );
-            if (i==ps.length-1) indices.push( offset );
-            else indices.push( offset + i + 1 );
-            if (tindices) {
-                tindices.push( offset, offset + i );
-                if ( i == ps.length - 1 ) tindices.push( offset );
-                else tindices.push( offset+i + 1 );
-            }
-        }
-    }
 
 
     /**
@@ -1061,10 +1110,97 @@ export class Box {
 
 
     /**
+     * PointCloudオブジェクト
+     */
+    get owner(): PointCloud {
+        return this._owner;
+    }
+
+
+    /**
      * 親ノード
      */
     get parent(): Box | undefined {
         return this._parent;
+    }
+
+
+    /**
+     * @internal
+     */
+    get vertex_attribs() {
+        return this._vertex_attribs;
+    }
+
+
+    /**
+     * 組み込み属性 (`a_position` と `a_color`) 以外の頂点属性を持つか。
+     * `registerFloatVertexBuffer` で追加した属性はディスクリプタのスロット 0 に入らないため、
+     * マテリアルは WebGL を直接呼び出す描画へ切り替える。
+     *
+     * @internal
+     */
+    get has_extra_vertex_buffers(): boolean {
+        for ( const name in this._vertex_attribs ) {
+            if ( name !== "a_position" && name !== "a_color" ) return true;
+        }
+        return false;
+    }
+
+
+    /**
+     * 頂点座標の基準点(GOCS)。頂点属性の値にスケール {@link vertex_scale} を掛けて加算すると GOCS 座標になる。
+     * @internal
+     */
+    get vertex_origin(): Vector3 {
+        return this._vertex_origin;
+    }
+
+
+    /**
+     * 頂点バッファ
+     *
+     * エンコーダはこれを直にバインドする。GL を直接呼ぶ描画は `vertex_attribs` の生のハンドルを
+     * `vertexAttribPointer` へ渡す。
+     *
+     * @internal
+     */
+    get vertex_gpu_buffer(): GpuBuffer | undefined {
+        return this._vertex_gpu_buffer;
+    }
+
+
+    /**
+     * 頂点座標に掛かるスケール
+     * @internal
+     */
+    get vertex_scale(): number {
+        return this._vertex_scale;
+    }
+
+
+    /**
+     * 頂点バッファが量子化フォーマットか (読み込み前は false)
+     *
+     * ディスクリプタのバリアント (`PointCloudPipeline.Variant.quantized`) と compute ラスタの読み方が変わる
+     * @internal
+     */
+    get is_quantized(): boolean {
+        return this._vertex_view !== undefined;
+    }
+
+
+    /**
+     * 上方向のベクトル
+     */
+    get upward_vector(): Vector3 {
+        let upward_vector = this._upward_vector;
+        if ( !upward_vector ) {
+            const gp = new GeoPoint();
+            gp.setFromGocs( this.gocs_center );
+            upward_vector = this._upward_vector = gp.getUpwardVector( GeoMath.createVector3() );
+        }
+        return upward_vector;
     }
 
 
@@ -1104,6 +1240,28 @@ export class Box {
                 this._metaInfo.indices[ index ] > this._metaInfo.indices[ index - 1 ]
             )
         );
+    }
+
+
+    /**
+     * Box領域を8分割した領域ごとに点の数を調べる
+     *
+     * @internal
+     * @param index 子Boxと同様の順番
+     * @return 点の数
+     */
+    getNumPoints( index?: number ): number
+    {
+        if ( !this._metaInfo ) return -1;
+        if ( index === undefined ) {
+            return this._metaInfo.indices[7];
+        }
+        else {
+            return ( index === 0 ?
+                this._metaInfo.indices[ index ] :
+                this._metaInfo.indices[ index ] - this._metaInfo.indices[ index - 1 ]
+            );
+        }
     }
 
 
@@ -1169,6 +1327,156 @@ export class Box {
 
 
     /**
+     * 頂点座標の復元パラメータを設定します。
+     *
+     * 量子化レコードの [0, 65535] は Box の範囲 [gocs_min, gocs_max] に対応する。
+     * @internal
+     */
+    private _setupVertexDecode( is_quantized: boolean ): void {
+        if ( is_quantized ) {
+            this._vertex_origin = this.gocs_min;
+            this._vertex_scale  = 2 * this.size;
+        }
+        else {
+            this._vertex_origin = this.gocs_center;
+            this._vertex_scale  = 1;
+        }
+    }
+
+
+    /**
+     * 頂点位置を取得します。
+     * 座標値は `Gocs座標系` です。
+     * @experimental
+     */
+    getVertexPosition( vertexIndex: number, dst: Vector3 ): Vector3 {
+        const view = this._vertex_view;
+        if ( view ) {
+            // 量子化ステップは Box の大きさに比例するため、浅いレベルの Box では
+            // 測量精度より粗い値が返る。厳密な座標が必要な場合は深いレベルから読むこと。
+            let offset = vertexIndex * PointCloudProvider.QUANTIZED_STRIDE + PointCloudProvider.QUANTIZED_OFFSET.POSITION;
+            const scale = this._vertex_scale / 65535;
+            dst[0] = view.getUint16( offset,     true ) * scale + this._vertex_origin[0];
+            dst[1] = view.getUint16( offset + 2, true ) * scale + this._vertex_origin[1];
+            dst[2] = view.getUint16( offset + 4, true ) * scale + this._vertex_origin[2];
+            return dst;
+        }
+        let index = vertexIndex * 6;
+        dst[0] = this._vertex_values[index++] + this.gocs_center[0];
+        dst[1] = this._vertex_values[index++] + this.gocs_center[1];
+        dst[2] = this._vertex_values[index++] + this.gocs_center[2];
+        return dst;
+    }
+
+
+    /**
+     * 頂点色を取得します。
+     * @experimental
+     */
+    getVertexColor( vertexIndex: number, dst: Vector3 ): Vector3 {
+        const view = this._vertex_view;
+        if ( view ) {
+            let offset = vertexIndex * PointCloudProvider.QUANTIZED_STRIDE + PointCloudProvider.QUANTIZED_OFFSET.COLOR;
+            dst[0] = view.getUint8( offset++ ) / 255;
+            dst[1] = view.getUint8( offset++ ) / 255;
+            dst[2] = view.getUint8( offset++ ) / 255;
+            return dst;
+        }
+        let index = vertexIndex * 6 + 3;
+        dst[0] = this._vertex_values[index++];
+        dst[1] = this._vertex_values[index++];
+        dst[2] = this._vertex_values[index++];
+        return dst;
+    }
+
+
+    private _uploadVertices( values: Float32Array | Uint8Array, is_quantized: boolean,
+                             byte_stride: number, number_of_points: number ): void
+    {
+        const device = this._owner.glenv.device;
+        // 量子化フォーマットは転送フォーマットのままではバインドできないので詰め替える
+        // (PointCloudProvider.packQuantizedForVertexBuffer)。compute ラスタも詰め替えた並びを読む
+        const vertex_data = is_quantized
+            ? PointCloudProvider.packQuantizedForVertexBuffer( values as Uint8Array, number_of_points )
+            : values;
+
+        // compute ラスタが同じバッファを storage として読む (WebGPU のみ)
+        this._vertex_gpu_buffer = device.createBuffer(
+            GpuBuffer.alignedByteSize( vertex_data.byteLength ),
+            device.features.has( Device.Feature.COMPUTE ) ? GpuBuffer.Usage.VERTEX_STORAGE : GpuBuffer.Usage.VERTEX );
+        this._vertex_gpu_buffer.write( vertex_data );
+
+        // GL を直接呼ぶ描画は生の `WebGLBuffer` を `vertexAttribPointer` へ渡すので `_vertex_attribs` も
+        // 作る。WebGPU に `WebGLBuffer` は無いので辞書は作らない
+        if ( this._owner.glenv.backend === Device.Backend.WEBGL2 ) {
+            const gl = this._owner.glenv.context;
+            this._vertex_buffer = ( this._vertex_gpu_buffer as WebGL2Buffer ).handle;
+            if ( is_quantized ) {
+                /*
+                 * +------------+-----+-----------+----
+                 * | a_position | pad | a_color   | ...
+                 * +------------+-----+-----------+----
+                 *
+                 * |<---6 B---->|<2 B>|<---4 B--->|
+                 *
+                 * packQuantizedForVertexBuffer() で詰め替えた後のレイアウト。
+                 * 正規化された [0,1] の値として読み込ませ、Box 範囲への復元は
+                 * u_obj_to_clip に畳み込む(_vertex_origin / _vertex_scale)。
+                 *
+                 * どちらも 4 成分でバインドする。3 成分の正規化整数はドライバがネイティブに
+                 * 扱えず、タイルごとの詰め替えを誘発する。
+                 */
+                this._vertex_attribs = {
+                    "a_position": {
+                        buffer:         this._vertex_buffer,
+                        num_components: 4,
+                        component_type: gl.UNSIGNED_SHORT,
+                        normalized:     true,
+                        byte_stride:    byte_stride,
+                        byte_offset:    PointCloudProvider.QUANTIZED_GPU_OFFSET.POSITION
+                    },
+                    "a_color": {
+                        buffer:         this._vertex_buffer,
+                        num_components: 4,
+                        component_type: gl.UNSIGNED_BYTE,
+                        normalized:     true,
+                        byte_stride:    byte_stride,
+                        byte_offset:    PointCloudProvider.QUANTIZED_GPU_OFFSET.COLOR
+                    }
+                };
+            }
+            else {
+                /*
+                 * +------------+------------+----
+                 * | a_position | a_color    | ...
+                 * +------------+------------+----
+                 *
+                 * |<---12 B--->|<---12 B--->|
+                 */
+                this._vertex_attribs = {
+                    "a_position": {
+                        buffer:         this._vertex_buffer,
+                        num_components: 3,
+                        component_type: gl.FLOAT,
+                        normalized:     false,
+                        byte_stride:    byte_stride,
+                        byte_offset:    0
+                    },
+                    "a_color": {
+                        buffer:         this._vertex_buffer,
+                        num_components: 3,
+                        component_type: gl.FLOAT,
+                        normalized:     false,
+                        byte_stride:    byte_stride,
+                        byte_offset:    12
+                    }
+                };
+            }
+        }
+    }
+
+
+    /**
      * 点群の読み込み処理
      */
     async load(): Promise<void> {
@@ -1203,14 +1511,14 @@ export class Box {
             this.average = event.header.average;
             this.eigenVector = event.header.eigenVector;
             this.eigenVectorLength = event.header.eigenVectorLength;
-            this.debug1 = event.header.debug1;
 
             const values = event.body;
-            // console.assert( values.length > 0 );
-            // console.assert( values.length / 6 === this._metaInfo.indices[7] );
+            const format = this._owner.provider.getInfo().format;
+            const is_quantized = format === PointCloudProvider.Format.QUANTIZED;
+            const byte_stride = PointCloudProvider.getPointStride( format );
+            const number_of_points = values.byteLength / byte_stride;
 
             ASSERT: {
-                const number_of_points = values.length / 6;
                 for ( let i=0; i<8; ++i ) {
                     if (this._metaInfo.indices[i] > number_of_points) {
                         console.log("warning fix indices");
@@ -1219,45 +1527,53 @@ export class Box {
                 }
             }
 
-            const gl = this._owner.glenv.context;
+            this._vertex_values = values;
+            this._vertex_view = is_quantized ? new DataView( values.buffer, values.byteOffset, values.byteLength ) : undefined;
+            this._setupVertexDecode( is_quantized );
+            this._vertex_length = number_of_points;
 
-            const buffer = gl.createBuffer();
-            if ( !buffer ) throw new Error("failed to create buffer");
-            this._vertex_buffer = buffer;
+            // 子だけを持つ箱も読み込み済みにして、次の探索で子へ進める。
+            if ( number_of_points > 0 ) this._uploadVertices( values, is_quantized, byte_stride, number_of_points );
 
-            this._vertex_length = values.length / 6;
-            gl.bindBuffer(gl.ARRAY_BUFFER, this._vertex_buffer);
-            gl.bufferData(gl.ARRAY_BUFFER, values, gl.STATIC_DRAW);
-            gl.bindBuffer(gl.ARRAY_BUFFER, null);
-
-            /*
-                * +------------+------------+----
-                * | a_position | a_color    | ...
-                * +------------+------------+----
-                * 
-                * |<--12 bit-->|<--12 bit-->|
-                */
-            this._vertex_attribs = {
-                "a_position": {
-                    buffer:         this._vertex_buffer,
-                    num_components: 3,
-                    component_type: gl.FLOAT,
-                    normalized:     false,
-                    byte_stride:    24,
-                    byte_offset:    0
-                },
-                "a_color": {
-                    buffer:         this._vertex_buffer,
-                    num_components: 3,
-                    component_type: gl.FLOAT,
-                    normalized:     false,
-                    byte_stride:    24,
-                    byte_offset:    12
+            const metadata = this._owner.provider.getMetadata();
+            if ( number_of_points > 0 && metadata && event.metadata && !Box._isRuntimeVertexBufferAvailable( this._owner.glenv ) ) {
+                const owner = this._owner;
+                logOnce( owner, new MaprayError( LogCode.UNSUPPORTED_FEATURE,
+                    "point cloud metadata is not loaded on the WebGPU backend; the points are drawn without it",
+                    { level: LogLevel.WARNING, feature: "point cloud metadata" } ), e => owner.log( e ) );
+            }
+            else if ( number_of_points > 0 && metadata && event.metadata ) {
+                let byte_stride = 0;
+                for ( const entry of metadata.entries ) {
+                    const typeInfo = TypeInfo[entry.type];
+                    if ( typeInfo ) {
+                        byte_stride += typeInfo.byte_size * entry.size;
+                    }
+                    else {
+                        console.error( "point cloud metadata type not supported: " + entry.type );
+                        break; // because we couldn't estimate offset
+                    }
                 }
-            };
+                let byte_offset = 0;
+                for ( const entry of metadata.entries ) {
+                    const typeInfo = TypeInfo[entry.type];
+                    if ( typeInfo ) {
+                        this.registerFloatVertexBuffer( entry.name, {
+                                num_components: entry.size,
+                                byte_stride: byte_stride,
+                                byte_offset: byte_offset,
+                        }, event.metadata );
+                        byte_offset += typeInfo.byte_size * entry.size;
+                    }
+                }
+            }
+
             this._status = Box.Status.LOADED;
 
-            this._updateDebugMesh();
+            this.owner.notifyEvent( "load", {
+                    point_cloud: this.owner,
+                    box: this,
+            });
         }
         catch ( error: unknown ) {
             let skip_error = false;
@@ -1282,16 +1598,123 @@ export class Box {
 
 
     /**
+     * VertexBufferを登録します。
+     * 実行時の頂点バッファは {@link PointCloudMaterial} を参照。
+     * @experimental
+     * @param name
+     * @param attribute
+     * @param values
+     * @throws Error  WebGPU で呼んだとき
+     */
+    public registerFloatVertexBuffer( name: string, attribute: { num_components: number, byte_stride: number, byte_offset: number }, values: Float32Array ): void {
+        if ( this._vertex_attribs[ name ] ) {
+            throw new Error("vertex attribute already exists: " + name);
+        }
+        Box._assertRuntimeVertexBufferAvailable( this._owner.glenv, "registerFloatVertexBuffer" );
+        const gl = this._owner.glenv.context;
+        const buffer = gl.createBuffer();
+        if ( !buffer ) throw new Error( "failed to create buffer" );
+        gl.bindBuffer( gl.ARRAY_BUFFER, buffer );
+        gl.bufferData( gl.ARRAY_BUFFER, values, gl.STREAM_DRAW );
+        gl.bindBuffer( gl.ARRAY_BUFFER, null );
+        this._vertex_attribs[ name ] = {
+            buffer: buffer,
+            num_components: attribute.num_components,
+            component_type: gl.FLOAT,
+            normalized: false,
+            byte_stride: attribute.byte_stride,
+            byte_offset: attribute.byte_offset,
+        };
+    }
+
+
+    /**
+     * 頂点バッファが登録されているか確認します
+     * @experimental
+     */
+    public isFloatVertexBufferAvailable( name: string ): boolean {
+        return !!this._vertex_attribs[ name ];
+    }
+
+
+    /**
+     * 実行時に頂点バッファを変更できるかを返す。
+     * WebGPU のパイプラインでは頂点レイアウトが生成時に決まるため、実行時には属性を追加できない。
+     */
+    private static _isRuntimeVertexBufferAvailable( glenv: GLEnv ): boolean
+    {
+        return glenv.backend === Device.Backend.WEBGL2;
+    }
+
+
+    /**
+     * 実行時に頂点バッファを登録・更新・削除できるかを検証し、できない場合は例外を投げる。
+     */
+    private static _assertRuntimeVertexBufferAvailable( glenv: GLEnv, what: string ): void
+    {
+        if ( !Box._isRuntimeVertexBufferAvailable( glenv ) ) {
+            throw GLEnv.webgl2OnlyError( what, "The vertex layout of a pipeline is fixed when it is created." );
+        }
+    }
+
+
+    /**
+     * 頂点バッファの値を更新します
+     * 実行時の頂点バッファは {@link PointCloudMaterial} を参照。
+     * @experimental
+     * @throws Error  WebGPU で呼んだとき
+     */
+    public updateFloatVertexBuffer( name: string, values: Float32Array ): void {
+        // 登録が WebGPU で例外なので、更新も同じ扱いにする
+        Box._assertRuntimeVertexBufferAvailable( this._owner.glenv, "updateFloatVertexBuffer" );
+        const vertex_attrib = this._vertex_attribs[ name ];
+        if ( !vertex_attrib ) {
+            throw new Error("point attribute is not exists");
+        }
+        const gl = this._owner.glenv.context;
+        gl.bindBuffer( gl.ARRAY_BUFFER, vertex_attrib.buffer );
+        gl.bufferSubData( gl.ARRAY_BUFFER, 0, values );
+        gl.bindBuffer( gl.ARRAY_BUFFER, null );
+    }
+
+
+    /**
+     * バッファを削除します
+     * 実行時の頂点バッファは {@link PointCloudMaterial} を参照。
+     * @experimental
+     * @throws Error  WebGPU で呼んだとき
+     */
+    public unregisterFloatVertexBuffer( name: string ): void {
+        Box._assertRuntimeVertexBufferAvailable( this._owner.glenv, "unregisterFloatVertexBuffer" );
+        const vertex_attrib = this._vertex_attribs[ name ];
+        if ( !vertex_attrib ) {
+            throw new Error("point attribute is not exists");
+        }
+        delete this._vertex_attribs[ name ];
+        let bufferIsStillNeeded = false;
+        for ( const va of Object.values( this._vertex_attribs ) ) {
+            if ( va && va.buffer === vertex_attrib.buffer ) {
+                bufferIsStillNeeded = true;
+                break;
+            }
+        }
+        if ( !bufferIsStillNeeded ) {
+            const gl = this._owner.glenv.context;
+            gl.deleteBuffer( vertex_attrib.buffer );
+        }
+    }
+
+
+    /**
      * 子Boxを生成。(すでに存在する場合は既存のBoxを返す)
      * LOADED 状態でのみ呼ぶことができる
      * 
      * @param index 番号
-     * @param statistics 統計情報
      */
-    newChild( index: number, statistics?: PointCloud.Statistics ): Box | undefined
+    newChild( index: number ): Box | undefined
     {
         const [ u, v, w ] = PointCloud.CHILDREN_INDICES[ index ];
-        return this.newChildAt( u, v, w, statistics );
+        return this.newChildAt( u, v, w );
     }
 
 
@@ -1302,9 +1725,8 @@ export class Box {
      * @param u x方向-側は0、+側は1
      * @param v y方向-側は0、+側は1
      * @param w z方向-側は0、+側は1
-     * @param statistics 統計情報
      */
-    newChildAt( u: number, v: number, w: number, statistics?: PointCloud.Statistics ): Box | undefined
+    newChildAt( u: number, v: number, w: number ): Box | undefined
     {
         console.assert( this._status === Box.Status.LOADED );
         const index = u | v << 1 | w << 2;
@@ -1313,7 +1735,6 @@ export class Box {
 
         if ( !this.getChildInfo( index ) ) return undefined;
 
-        if ( statistics ) statistics.created_boxes++;
         return this._children[ index ] = new Box( this,
             this.level + 1,
             (this.x * 2) + u,
@@ -1334,137 +1755,16 @@ export class Box {
         return this._children[ index ];
     }
 
-    /**
-     * デバッグメッシュを描画
-     * 
-     * @param {mapray.RenderStage} render_stage レンダリングステージ
-     */
-    _drawDebugMesh( render_stage: RenderStage ) {
-        if ( !this._debugMesh ) return;
-
-        const gl = render_stage.glenv.context;
-        const color = PointCloud.STATUS_COLOR_TABLE.get( this._status );
-        const viewer = this._owner.scene.viewer;
-        const render_cache = viewer._render_cache;
-
-        gl.disable( gl.CULL_FACE );
-        for ( let debugMesh of this._debugMesh ) {
-            const debug_material = (debugMesh.gl_draw_mode === 1 ?
-                render_cache.point_cloud_debug_wire_material:
-                render_cache.point_cloud_debug_face_material
-            );
-            debug_material.bindProgram();
-            debug_material.setDebugBoundsParameter( render_stage, this.gocs_center, color );
-            debugMesh.draw( debug_material );
-        }
-        gl.enable( gl.CULL_FACE );
-    }
-
-
-    /**
-     * Boxを描画する。
-     * Box全体の描画および、Boxの8分割単位での描画に対応。
-     * 
-     * @param render_stage レンダリングステージ
-     * @param target_cells 描画対象の子番号の配列。ただしnullは全体を表す。
-     * @param points_per_pixels 点の解像度の配列。target_cells同じ順序であり、nullの場合は要素数1となる。
-     * @param statistics 統計情報
-     */
-    draw( render_stage: RenderStage, target_cells: number[] | undefined, points_per_pixels: number[], statistics?: PointCloud.Statistics )
-    {
-        if ( this._debugMesh ) {
-            this._drawDebugMesh( render_stage );
-        }
-
-        if ( this._status !== Box.Status.LOADED ) return;
-
-        const gl = render_stage.glenv.context;
-
-        const point_shape      = this._owner.getPointShape();
-        const point_size_type  = this._owner.getPointSizeType();
-        const point_size       = this._owner.getPointSize();
-        const point_size_limit = this._owner.getPointSizeLimit();
-        const debug_shader     = this._owner.getDebugShader();
-
-        if ( this._status === Box.Status.LOADED ) {
-            const material = this._owner.getMaterial( point_shape, render_stage.getRenderTarget() );
-            material.bindProgram();
-            material.setDebugBoundsParameter( render_stage, this.gocs_center );
-            material.bindVertexAttribs( this._vertex_attribs );
-            const rid = this._owner.getRenderId();
-            if ( rid !== undefined ) {
-                material.setRenderId( rid );
-            }
-
-
-            const overlap_scale = 3;
-            if ( !target_cells ) {
-                // draw whole points
-                const ppp = points_per_pixels[ 0 ];
-                if ( render_stage.getRenderTarget() === RenderStage.RenderTarget.SCENE ) {
-                    material.setPointSize(
-                        point_size_type === PointCloud.PointSizeType.PIXEL       ? point_size:
-                        point_size_type === PointCloud.PointSizeType.MILLIMETERS ? -0.001 * point_size / render_stage.pixel_step:
-                        Math.min( point_size_limit, Math.max( 1.0, overlap_scale / ppp ) )
-                    );
-                }
-                else {
-                    material.setPointSize( Math.min( 10000, Math.max( 1.0, overlap_scale / ppp ) ) );
-                }
-                material.setDebug( debug_shader ? 0.5 / ppp : -1.0 );
-                gl.drawArrays( gl.POINTS, 0, this._vertex_length );
-            }
-            else {
-                // draw only target regions
-                for ( let i=0; i<target_cells.length; i++ ) {
-                    const ppp = points_per_pixels[ i ];
-                    if ( render_stage.getRenderTarget() === RenderStage.RenderTarget.SCENE ) {
-                        material.setPointSize(
-                            point_size_type === PointCloud.PointSizeType.PIXEL       ? point_size:
-                            point_size_type === PointCloud.PointSizeType.MILLIMETERS ? -0.001 * point_size / render_stage.pixel_step:
-                            Math.min( point_size_limit, Math.max( 1.0, overlap_scale / ppp ) )
-                        );
-                    }
-                    else {
-                        material.setPointSize( Math.min( 10000, Math.max( 1.0, overlap_scale / ppp ) ) );
-                    }
-                    material.setDebug( debug_shader ? 0.5 / ppp : -1.0 );
-                    const childIndex = target_cells[ i ];
-                    const offset = childIndex > 0 ? this._metaInfo.indices[childIndex - 1] : 0;
-                    const length = this._metaInfo.indices[childIndex] - offset;
-                    if ( length > 0 ) gl.drawArrays( gl.POINTS, offset, length );
-                }
-            }
-
-            gl.bindBuffer(gl.ARRAY_BUFFER, null);
-
-            if ( statistics ) {
-                statistics.render_boxes++;
-                if ( target_cells && this._metaInfo.indices ) {
-                    for ( let childIndex of target_cells ) {
-                        const offset = childIndex > 0 ? this._metaInfo.indices[childIndex-1] : 0;
-                        const length = this._metaInfo.indices[childIndex] - offset;
-                        statistics.render_point_count += length;
-                    }
-                }
-                else {
-                    statistics.render_point_count += this._vertex_length;
-                }
-            }
-        }
-    }
-
 
     /**
      * 子孫Boxを全て削除する。
      * 全ての状態でこの関数を呼ぶことができ、複数回呼ぶことができる。
-     * @param statistics 統計情報
      */
-    disposeChildren( statistics?: PointCloud.Statistics ) {
+    disposeChildren() {
         for (let i=0; i<this._children.length; i++) {
             const child = this._children[i];
             if ( child ) {
-                child.dispose( statistics );
+                child.dispose();
                 this._children[i] = undefined;
             }
         }
@@ -1474,27 +1774,40 @@ export class Box {
     /**
      * Boxを破棄します。子孫Boxも全て削除する。
      * 全ての状態でこの関数を呼ぶことができ、複数回呼ぶことができる。
-     * @param statistics 統計情報
      */
-    dispose( statistics?: PointCloud.Statistics ) {
+    dispose() {
         if ( this._status === Box.Status.LOADING ) {
             if ( this._abort_controller ) {
                 this._abort_controller.abort();
             }
         }
 
-        this.disposeChildren( statistics );
+        this.owner.notifyEvent( "unload", {
+                point_cloud: this.owner,
+                box: this,
+        });
 
-        if ( this._vertex_buffer ) {
-            const gl = this._owner.glenv.context;
-            gl.deleteBuffer(this._vertex_buffer);
-        }
+        this.disposeChildren();
 
-        if ( this._debugMesh ) {
-            // this.debugMesh.dispose();
-        }
+        // 本体の頂点バッファは `GpuBuffer` が持つ。GL を直接呼ぶ描画の辞書は同じものを
+        // 生のハンドルで指しているので、二重に消さないよう先に除く
+        const own_handle = this._vertex_gpu_buffer !== undefined ? this._vertex_buffer : null;
+        this._vertex_gpu_buffer?.destroy();
+        this._vertex_gpu_buffer = undefined;
 
-        if ( statistics ) statistics.disposed_boxes++;
+        // 辞書は GL を直接呼ぶ描画のためのもので WebGL2 でしか作られない。WebGPU で `glenv.context`
+        // を参照すると例外になり、視界から外れた箱の破棄で点群の探索全体が止まる
+        const gl = this._owner.glenv.backend === Device.Backend.WEBGL2
+                 ? this._owner.glenv.context : null;
+        const deletedBuffers: WebGLBuffer[] = own_handle !== null ? [ own_handle ] : [];
+        for ( const vertex_attrib of Object.values( this._vertex_attribs ) ) {
+            if ( vertex_attrib && deletedBuffers.indexOf( vertex_attrib.buffer ) === -1 ) {
+                gl?.deleteBuffer( vertex_attrib.buffer );
+                deletedBuffers.push( vertex_attrib.buffer );
+            }
+        };
+        this._vertex_attribs = {};
+
         this._status = Box.Status.DESTROYED;
     }
 
@@ -1527,9 +1840,9 @@ export class Box {
      * ルートBoxを生成します。
      * @param owner
      */
-    static createRoot( owner: PointCloud ): Box
+    static createRoot( owner: PointCloud, content_root?: [level: number, x: number, y: number, z: number] ): Box
     {
-        const box = new Box( undefined, 0, 0, 0, 0 );
+        const box = content_root ? new Box( undefined, ...content_root ) : new Box( undefined, 0, 0, 0, 0 );
         box._owner = owner;
         return box;
     }
@@ -1538,6 +1851,7 @@ export class Box {
         return Status;
     }
 }
+
 
 
 export type ChildInfo = object;
@@ -1560,42 +1874,6 @@ export const CHILDREN_INDICES = [
     [0, 1, 1],
     [1, 1, 1],
 ];
-
-
-
-export interface VariancePoints {
-    cos_ro: number[];
-    sin_ro: number[];
-    cos_th: number[];
-    sin_th: number[];
-    G: number;
-    N: number;
-};
-
-
-export const _variance_points_cache: VariancePoints = (() => {
-        const G = 6;
-        const N = 12;
-        const cos_ro = [];
-        const sin_ro = [];
-        const cos_th = [];
-        const sin_th = [];
-        for ( let j=0; j<=G; ++j ) {
-            const ro = Math.PI * j / G;
-            cos_ro[j] = Math.cos(ro);
-            sin_ro[j] = Math.sin(ro);
-        }
-        for ( let i=0; i<=N; ++i ) {
-            const th = 2 * Math.PI * i/N;
-            cos_th[i] = Math.cos(th);
-            sin_th[i] = Math.sin(th);
-        }
-        return {
-            cos_ro, sin_ro,
-            cos_th, sin_th,
-            G, N,
-        };
-})();
 
 
 
@@ -1642,20 +1920,16 @@ export enum Status {
 
 
 
-export const STATUS_COLOR_TABLE = new Map<Status, [number, number, number] | [number, number, number, number]>();
-{
-    PointCloud.STATUS_COLOR_TABLE.set(Status.LOADED,     [0.0, 0.8, 1.0, 0.5]);
-    PointCloud.STATUS_COLOR_TABLE.set(Status.DESTROYED,  [1.0, 0.0, 0.0]);
-    PointCloud.STATUS_COLOR_TABLE.set(Status.LOADING,    [1.0, 1.0, 0.0]);
-    PointCloud.STATUS_COLOR_TABLE.set(Status.NOT_LOADED, [0.0, 1.0, 0.0]);
-};
-
-
 export const MIN_INT = 1 << 31;
 
 
-
 } // namespace PointCloud
+
+
+
+const TypeInfo = {
+    "float32": { byte_size: 4 },
+};
 
 
 

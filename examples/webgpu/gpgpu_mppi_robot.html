@@ -1,0 +1,650 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GpuLayer: an MPPI planner running on the GPU</title>
+  <link rel="icon" href="data:," />
+  <meta property="og:description" content="GpuLayer sample: a delivery robot driven by Model Predictive Path Integral control. 2048 sampled trajectories are rolled out, weighted, averaged and drawn entirely on the GPU, with no readback. GpuLayer is an experimental API." />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body {margin: 0; padding: 0;}
+    html, body, div#mapray-container { height: 100%; }
+    #message {
+      position: absolute; top: 8px; left: 8px; max-width: 420px; padding: 6px 10px;
+      font: 13px/1.4 sans-serif; color: #fff; background: rgba(0, 0, 0, 0.6); border-radius: 4px;
+    }
+    #message.error { background: rgba(160, 0, 0, 0.85); }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+<div id="message"></div>
+</body>
+</html>
+
+<script>
+    // GpuLayer は試験的な API です。今後、互換性のない変更が入る場合があります。
+
+    const message = document.getElementById( "message" );
+    function showError( text ) {
+        message.textContent = text;
+        message.className = "error";
+    }
+
+    // ローカル座標の原点は東京駅前の行幸通りの南側車道。
+    // X は道路に沿う方向 (東から反時計回りに ROAD_YAW 度)、Y は左、Z は上。単位は m。
+    // 高度は 0.5 秒ごとに地表の高さと GROUND_OFFSET の合計で更新する。
+    const ORIGIN = new mapray.GeoPoint( 139.7638, 35.68165, 0 );
+    const ROAD_YAW = -16.6;
+    const GROUND_OFFSET = 0.3;
+    const MESH_CODES = [ "533946" ];       // PLATEAU B3D tiles covering the road
+
+    const K = 2048;          // sampled trajectories (rollouts)
+    const T = 40;            // steps per trajectory
+    const DT = 0.15;         // seconds per step: the horizon is T * DT = 6 s
+    const LAMBDA = 50;       // temperature: smaller means the best few rollouts dominate the weighted mean
+    const SIGMA = [ 1.2, 0.18 ];   // noise std of (acceleration m/s^2, steering angle rad)
+    const GAMMA_RATIO = 0.1;       // gamma = lambda (1 - alpha) with alpha = 0.9: only a tenth of the noise is charged back to the controls
+    const RHO = 0.9;               // time correlation of the noise, so that a rollout bends smoothly instead of jittering
+
+    // ロボットには二輪の運動学モデルを使う。GOAL_X に達すると反対車線の START_X から走り直す。
+    // ROBOT_RADIUS は描画する車体を覆う大きさ。障害物はコスト計算と同じ半径で描画する。
+    const WHEELBASE = 1.2, A_MAX = 2.5, DELTA_MAX = 0.6, V_MAX = 4.5, V_REF = 3.5, ROBOT_RADIUS = 1.0, ROAD_HALF_WIDTH = 10;
+    const START_X = -12, GOAL_X = 34, LANE_Y = [ -4.5, 4.5 ];
+    const GRAB_MARGIN = 3;       // grabbed when the ground point under the pointer is within the radius plus this (meters); a tall object is hit behind its base
+
+    // 障害物は位置・半径・種類、速度、移動範囲の順に格納する。種類は 0 がコーン、1 が歩行者。
+    // 経路探索に避けやすい方向ができるよう、コーンを車線の中心から少しずらす。
+    const cone = ( x, y ) => [ x, y, 0.5, 0,  0, 0, 0, 0,  0, 0, 0, 0 ];
+    const walker = ( x, y, vy ) => [ x, y, 0.4, 1,  0, vy, 0, 0,  x, -8, x, 8 ];
+    const OBSTACLES = [
+        cone( -4, -4 ), cone( 6, -5 ), cone( 16, -4 ), cone( 26, -5 ),
+        cone( -2,  4 ), cone( 8,  5 ), cone( 18,  4 ), cone( 28,  5 ),
+        walker( 2, -8, 1.2 ), walker( 12, 6, -1.0 ), walker( 22, 0, 0.8 ),
+    ].map( o => new Float32Array( o ) );
+
+    const CONSTANTS_WGSL = `
+        const K = ${K}u;
+        const T = ${T}u;
+        const NOBS = ${OBSTACLES.length}u;
+        const DT = ${DT};
+    `;
+
+    // 各制御周期で次の 5 つのカーネルを順に実行する。データは GPU バッファに保持する。
+    //   rollout -> reduce_min -> weights_sum -> update -> advance
+    const MPPI_WGSL = CONSTANTS_WGSL + `
+        const LAMBDA = ${LAMBDA};
+        const GAMMA = LAMBDA * ${GAMMA_RATIO};
+        const SIGMA = vec2<f32>( ${SIGMA[0]}, ${SIGMA[1]} );
+        const RHO = ${RHO};
+        const U_MAX = vec2<f32>( ${A_MAX}, ${DELTA_MAX} );
+        const WHEELBASE = ${WHEELBASE};
+        const V_MAX = ${V_MAX};
+        const V_REF = ${V_REF};
+        const ROBOT_RADIUS = ${ROBOT_RADIUS};
+        const ROAD_HALF_WIDTH = ${ROAD_HALF_WIDTH};
+        const NWG = ${K / 256}u;
+
+        struct Params { dt : f32, shift : f32, step : u32, pad : u32 };
+        @group(0) @binding(0)  var<uniform> params : Params;
+        // state[0] = (x, y, heading, speed), state[1] = (goal x, goal y, lane, 0)
+        @group(0) @binding(1)  var<storage, read_write> state : array<vec4<f32>>;
+        @group(0) @binding(2)  var<storage, read_write> obst : array<vec4<f32>>;       // 3 vec4 per obstacle
+        @group(0) @binding(3)  var<storage, read_write> ctl : array<vec2<f32>>;        // nominal controls U[t] = (accel, steer)
+        @group(0) @binding(4)  var<storage, read_write> ctl_next : array<vec2<f32>>;   // U after the weighted update
+        @group(0) @binding(5)  var<storage, read_write> eps : array<vec2<f32>>;        // noise of rollout k at step t: eps[k * T + t]
+        @group(0) @binding(6)  var<storage, read_write> rollouts : array<vec4<f32>>;   // states of rollout k: rollouts[k * (T + 1) + t]
+        @group(0) @binding(7)  var<storage, read_write> costs : array<f32>;
+        @group(0) @binding(8)  var<storage, read_write> weights : array<f32>;
+        @group(0) @binding(9)  var<storage, read_write> part_min : array<f32>;         // per workgroup minimum of costs
+        @group(0) @binding(10) var<storage, read_write> part_sum : array<f32>;         // per workgroup sum of weights
+        @group(0) @binding(11) var<storage, read_write> nominal : array<vec4<f32>>;    // the nominal trajectory, drawn as the chosen path
+
+        fn next( s : ptr<function, u32> ) -> f32 {
+            // PCG hash -> [0, 1)
+            let st = *s * 747796405u + 2891336453u;
+            *s = st;
+            let word = ( ( st >> ( ( st >> 28u ) + 4u ) ) ^ st ) * 277803737u;
+            return f32( ( word >> 22u ) ^ word ) / 4294967296.0;
+        }
+
+        fn gauss( s : ptr<function, u32> ) -> f32 {
+            let u1 = max( next( s ), 1e-6 );
+            return sqrt( -2.0 * log( u1 ) ) * cos( 6.2831853 * next( s ) );
+        }
+
+        // kinematic bicycle: u = (acceleration, steering angle)
+        fn integrate( s : vec4<f32>, u : vec2<f32>, dt : f32 ) -> vec4<f32> {
+            return vec4<f32>( s.x + s.w * cos( s.z ) * dt, s.y + s.w * sin( s.z ) * dt,
+                              s.z + s.w * tan( u.y ) / WHEELBASE * dt, clamp( s.w + u.x * dt, 0.0, V_MAX ) );
+        }
+
+        // 1. Rollout: perturb the nominal controls with noise, integrate the model T steps, and score the whole path.
+        //    One thread per rollout; the path goes to a buffer that the vertex shader reads later as it is.
+        @compute @workgroup_size(64)
+        fn rollout( @builtin(global_invocation_id) gid : vec3<u32> ) {
+            let k = gid.x;
+            if ( k >= K ) { return; }
+            var seed = ( k + 1u ) * 9781u + params.step * 6271u;
+            next( &seed );
+            // aim past the finish line, so that rollouts do not circle around the marker
+            let goal = state[ 1 ].xy + vec2<f32>( 40.0, 0.0 );
+            var s = state[ 0 ];
+            rollouts[ k * ( T + 1u ) ] = s;
+            // start the AR(1) noise from its stationary distribution
+            var e = vec2<f32>( gauss( &seed ), gauss( &seed ) ) * SIGMA;
+            var cost = 0.0;
+            for ( var t = 0u; t < T; t++ ) {
+                e = RHO * e + sqrt( 1.0 - RHO * RHO ) * vec2<f32>( gauss( &seed ), gauss( &seed ) ) * SIGMA;
+                eps[ k * T + t ] = e;
+                let u = clamp( ctl[ t ] + e, -U_MAX, U_MAX );
+                s = integrate( s, u, DT );
+                rollouts[ k * ( T + 1u ) + t + 1u ] = s;
+
+                cost += 0.5 * length( s.xy - goal ) + 0.5 * ( s.w - V_REF ) * ( s.w - V_REF );
+                // moving obstacles are predicted along their velocity
+                let tt = f32( t + 1u ) * DT;
+                for ( var i = 0u; i < NOBS; i++ ) {
+                    let o = obst[ i * 3u ];
+                    let gap = length( s.xy - ( o.xy + obst[ i * 3u + 1u ].xy * tt ) ) - ( o.z + ROBOT_RADIUS );
+                    if ( gap < 0.0 ) { cost += 400.0; }
+                    else if ( gap < 2.5 ) { let q = 1.0 - gap / 2.5; cost += 40.0 * q * q; }
+                }
+                cost += 30.0 * max( abs( s.y ) - ROAD_HALF_WIDTH, 0.0 );
+                cost += 0.1 * u.x * u.x + 2.0 * u.y * u.y;
+                // MPPI control term gamma * U^T Sigma^-1 eps: keeps the sampling distribution consistent with the nominal U
+                cost += GAMMA * dot( ctl[ t ] * e, 1.0 / ( SIGMA * SIGMA ) );
+            }
+            cost += 3.0 * length( s.xy - goal );
+            costs[ k ] = cost;
+        }
+
+        var<workgroup> sh_f : array<f32, 256>;
+
+        // 2. Minimum cost: reduce inside each workgroup here, the second level is done where the minimum is used.
+        //    Subtracting it before exp() keeps the best rollout at weight 1 instead of underflowing to 0.
+        @compute @workgroup_size(256)
+        fn reduce_min( @builtin(global_invocation_id) gid : vec3<u32>, @builtin(local_invocation_id) lid : vec3<u32>,
+                       @builtin(workgroup_id) wid : vec3<u32> ) {
+            sh_f[ lid.x ] = select( 1e30, costs[ min( gid.x, K - 1u ) ], gid.x < K );
+            workgroupBarrier();
+            for ( var h = 128u; h > 0u; h >>= 1u ) {
+                if ( lid.x < h ) { sh_f[ lid.x ] = min( sh_f[ lid.x ], sh_f[ lid.x + h ] ); }
+                workgroupBarrier();
+            }
+            if ( lid.x == 0u ) { part_min[ wid.x ] = sh_f[ 0 ]; }
+        }
+
+        // 3. Weights w_k = exp( -( S_k - min S ) / lambda ), plus the per workgroup sum of the weights.
+        @compute @workgroup_size(256)
+        fn weights_sum( @builtin(global_invocation_id) gid : vec3<u32>, @builtin(local_invocation_id) lid : vec3<u32>,
+                        @builtin(workgroup_id) wid : vec3<u32> ) {
+            var smin = part_min[ 0 ];
+            for ( var g = 1u; g < NWG; g++ ) { smin = min( smin, part_min[ g ] ); }
+            var w = 0.0;
+            if ( gid.x < K ) {
+                w = exp( -( costs[ gid.x ] - smin ) / LAMBDA );
+                weights[ gid.x ] = w;
+            }
+            sh_f[ lid.x ] = w;
+            workgroupBarrier();
+            for ( var h = 128u; h > 0u; h >>= 1u ) {
+                if ( lid.x < h ) { sh_f[ lid.x ] += sh_f[ lid.x + h ]; }
+                workgroupBarrier();
+            }
+            if ( lid.x == 0u ) { part_sum[ wid.x ] = sh_f[ 0 ]; }
+        }
+
+        var<workgroup> sh_v : array<vec2<f32>, 128>;
+
+        // 4. Update: U[t] += sum_k w_k eps[k][t] / sum_k w_k. One workgroup per step t, its threads stride over the rollouts.
+        @compute @workgroup_size(128)
+        fn update( @builtin(local_invocation_id) lid : vec3<u32>, @builtin(workgroup_id) wid : vec3<u32> ) {
+            let t = wid.x;
+            var acc = vec2<f32>( 0.0 );
+            for ( var k = lid.x; k < K; k += 128u ) { acc += weights[ k ] * eps[ k * T + t ]; }
+            sh_v[ lid.x ] = acc;
+            workgroupBarrier();
+            for ( var h = 64u; h > 0u; h >>= 1u ) {
+                if ( lid.x < h ) { sh_v[ lid.x ] += sh_v[ lid.x + h ]; }
+                workgroupBarrier();
+            }
+            if ( lid.x == 0u ) {
+                var total = 0.0;
+                for ( var g = 0u; g < NWG; g++ ) { total += part_sum[ g ]; }
+                ctl_next[ t ] = clamp( ctl[ t ] + sh_v[ 0 ] / total, -U_MAX, U_MAX );
+            }
+        }
+
+        // 5. Advance: drive the robot with U[0] for the real elapsed time, shift U toward the future by the same time
+        //    (linear interpolation, so that a control period shorter than DT still works), and move the pedestrians.
+        //    The nominal trajectory is integrated from the new state for drawing.
+        @compute @workgroup_size(64)
+        fn advance( @builtin(local_invocation_id) lid : vec3<u32> ) {
+            let i = lid.x;
+            if ( i < T ) { ctl[ i ] = mix( ctl_next[ i ], ctl_next[ min( i + 1u, T - 1u ) ], params.shift ); }
+            if ( i < NOBS ) {
+                var o = obst[ i * 3u ];
+                var v = obst[ i * 3u + 1u ];
+                let box = obst[ i * 3u + 2u ];
+                if ( any( v.xy != vec2<f32>( 0.0 ) ) ) {
+                    // pedestrians walk back and forth inside their box
+                    o = vec4<f32>( o.xy + v.xy * params.dt, o.zw );
+                    if ( o.x < box.x || o.x > box.z ) { v.x = -v.x; }
+                    if ( o.y < box.y || o.y > box.w ) { v.y = -v.y; }
+                    obst[ i * 3u ] = vec4<f32>( clamp( o.xy, box.xy, box.zw ), o.zw );
+                    obst[ i * 3u + 1u ] = v;
+                }
+            }
+            if ( i == 0u ) {
+                var s = integrate( state[ 0 ], clamp( ctl_next[ 0 ], -U_MAX, U_MAX ), params.dt );
+                var g = state[ 1 ];
+                if ( s.x > g.x ) {
+                    // finish line crossed: start the next lap from the west end on the other lane
+                    let lane = 1.0 - g.z;
+                    let y = select( ${LANE_Y[0]}, ${LANE_Y[1]}, lane > 0.5 );
+                    s = vec4<f32>( ${START_X}, y, 0.0, 2.0 );
+                    g = vec4<f32>( ${GOAL_X}, y, lane, 0.0 );
+                }
+                state[ 0 ] = s;
+                state[ 1 ] = g;
+                nominal[ 0 ] = s;
+                for ( var t = 0u; t < T; t++ ) {
+                    s = integrate( s, mix( ctl_next[ t ], ctl_next[ min( t + 1u, T - 1u ) ], params.shift ), DT );
+                    nominal[ t + 1u ] = s;
+                }
+            }
+        }`;
+
+    // 頂点シェーダは計算で書き込んだバッファを直接参照する。
+    const DRAW_WGSL = CONSTANTS_WGSL + `
+        struct Frame { local_to_view : mat4x4<f32>, view_to_clip : mat4x4<f32>, output : vec4<f32> };   // output: display_to_scene, ldr_output
+        @group(0) @binding(0) var<uniform> frame : Frame;
+        @group(0) @binding(6) var<storage, read> rollouts : array<vec4<f32>>;
+        @group(0) @binding(8) var<storage, read> weights : array<f32>;
+        @group(0) @binding(11) var<storage, read> nominal : array<vec4<f32>>;
+        @group(0) @binding(1) var<storage, read> state : array<vec4<f32>>;
+        @group(0) @binding(2) var<storage, read> obst : array<vec4<f32>>;
+
+        struct VsOut {
+            @builtin(position) pos : vec4<f32>,
+            @location(0) color : vec4<f32>,
+        };
+
+        fn to_clip( view : vec4<f32> ) -> vec4<f32> {
+            let clip = frame.view_to_clip * view;
+            // GL clip z in [-1, 1] -> WebGPU z in [0, 1]; without this the depth does not match the scene
+            return vec4<f32>( clip.xy, ( clip.z + clip.w ) * 0.5, clip.w );
+        }
+
+        fn local_to_clip( p : vec3<f32> ) -> vec4<f32> {
+            return to_clip( frame.local_to_view * vec4<f32>( p, 1.0 ) );
+        }
+
+        fn quad( vi : u32 ) -> vec2<f32> {
+            var q = array<vec2<f32>, 6>( vec2<f32>( -1.0, -1.0 ), vec2<f32>( 1.0, -1.0 ), vec2<f32>( 1.0, 1.0 ),
+                                         vec2<f32>( -1.0, -1.0 ), vec2<f32>( 1.0, 1.0 ), vec2<f32>( -1.0, 1.0 ) );
+            return q[ vi % 6u ];
+        }
+
+        // A segment a -> b drawn as a camera facing ribbon: a plain 1 px line would be too thin to see.
+        fn ribbon( vi : u32, a : vec2<f32>, b : vec2<f32>, half_width : f32 ) -> vec4<f32> {
+            let q = quad( vi );
+            let va = frame.local_to_view * vec4<f32>( a, 0.05, 1.0 );
+            let vb = frame.local_to_view * vec4<f32>( b, 0.05, 1.0 );
+            let along = normalize( vb.xy - va.xy + vec2<f32>( 1e-6, 0.0 ) );
+            let side = vec2<f32>( -along.y, along.x ) * q.y * half_width;
+            return to_clip( vec4<f32>( mix( va.xyz, vb.xyz, 0.5 + 0.5 * q.x ) + vec3<f32>( side, 0.0 ), 1.0 ) );
+        }
+
+        // display color (sRGB) -> value for the target: as it is when ldr_output is true,
+        // otherwise linearized with pow( c, 2.2 ) and scaled by display_to_scene to cancel the tone map exposure.
+        // The vertex shaders convert the colors, so the shading factor and the alpha stay linear
+        fn display_to_target( c : vec3<f32> ) -> vec3<f32> {
+            return select( pow( c, vec3<f32>( 2.2 ) ) * frame.output.x, c, frame.output.y > 0.5 );
+        }
+
+        // Every sampled rollout, one ribbon per segment: wider, brighter and more opaque as the weight gets heavier.
+        @vertex fn vs_rollout( @builtin(vertex_index) vi : u32, @builtin(instance_index) ii : u32 ) -> VsOut {
+            let k = ii / T;
+            let t = ii % T;
+            let heat = smoothstep( 0.05, 0.9, weights[ k ] );
+            var out : VsOut;
+            out.pos = ribbon( vi, rollouts[ k * ( T + 1u ) + t ].xy, rollouts[ k * ( T + 1u ) + t + 1u ].xy, 0.03 + 0.1 * heat );
+            out.color = vec4<f32>( display_to_target( mix( vec3<f32>( 0.1, 0.45, 1.0 ), vec3<f32>( 1.0, 0.92, 0.35 ), heat ) ),
+                                   ( 0.03 + 0.4 * heat * heat ) * ( 0.35 + 0.65 * f32( t ) / f32( T ) ) );
+            return out;
+        }
+
+        // The nominal trajectory: an opaque green ribbon on top of the samples.
+        @vertex fn vs_nominal( @builtin(vertex_index) vi : u32, @builtin(instance_index) t : u32 ) -> VsOut {
+            var out : VsOut;
+            out.pos = ribbon( vi, nominal[ t ].xy, nominal[ t + 1u ].xy, 0.12 );
+            out.color = vec4<f32>( display_to_target( vec3<f32>( 0.2, 1.0, 0.45 ) ), 1.0 );
+            return out;
+        }
+
+        fn shade( n : vec3<f32> ) -> f32 {
+            return 0.4 + 0.6 * max( dot( n, vec3<f32>( 0.3, -0.5, 0.8 ) ), 0.0 );
+        }
+
+        // Obstacles, the goal marker (a disc and a pole) and the robot (4 boxes: body, lid, two wheel strips) as prisms:
+        // 16 sided for the round ones, 4 sided for boxes. Positions come from the buffers compute wrote.
+        @vertex fn vs_solid( @builtin(vertex_index) vi : u32, @builtin(instance_index) ii : u32 ) -> VsOut {
+            var center = state[ 1 ].xy;
+            var radii = vec2<f32>( select( 1.5, 0.12, ii > NOBS ) );
+            var z0 = 0.0;
+            var height = select( 0.08, 4.0, ii > NOBS );
+            var top = 1.0;       // radius at the top, relative to the bottom
+            var sides = 16.0;
+            var yaw = 0.0;
+            var color = vec3<f32>( 1.0, 0.25, 0.75 );
+            var unlit = true;    // the goal marker is drawn without shading
+            if ( ii < NOBS ) {
+                let o = obst[ ii * 3u ];
+                let cone = o.w < 0.5;
+                center = o.xy;
+                radii = vec2<f32>( o.z );
+                height = select( 1.7, 1.0, cone );
+                top = select( 0.9, 0.15, cone );
+                color = select( vec3<f32>( 0.15, 0.45, 1.0 ), vec3<f32>( 1.0, 0.4, 0.05 ), cone );
+                unlit = false;
+            }
+            else if ( ii > NOBS + 1u ) {
+                var offsets = array<vec3<f32>, 4>( vec3<f32>( 0.0, 0.0, 0.2 ), vec3<f32>( -0.1, 0.0, 0.68 ),
+                                                   vec3<f32>( 0.0, 0.45, 0.0 ), vec3<f32>( 0.0, -0.45, 0.0 ) );
+                var halves = array<vec3<f32>, 4>( vec3<f32>( 0.85, 0.42, 0.25 ), vec3<f32>( 0.5, 0.38, 0.12 ),
+                                                  vec3<f32>( 0.7, 0.07, 0.2 ), vec3<f32>( 0.7, 0.07, 0.2 ) );
+                var colors = array<vec3<f32>, 4>( vec3<f32>( 1.0, 0.55, 0.1 ), vec3<f32>( 0.95 ), vec3<f32>( 0.1 ), vec3<f32>( 0.1 ) );
+                let part = ii - NOBS - 2u;
+                let s = state[ 0 ];
+                let c = vec2<f32>( cos( s.z ), sin( s.z ) );
+                center = s.xy + vec2<f32>( c.x * offsets[ part ].x - c.y * offsets[ part ].y, c.y * offsets[ part ].x + c.x * offsets[ part ].y );
+                z0 = offsets[ part ].z;
+                radii = halves[ part ].xy * 1.41421356;     // corner distance of a box with these half sizes
+                height = 2.0 * halves[ part ].z;
+                sides = 4.0;
+                yaw = s.z;
+                color = colors[ part ];
+                unlit = false;
+            }
+
+            // 9 vertices per segment: 6 for the side, 3 for the cap. Segments past the side count collapse to a point.
+            let seg = vi / 9u;
+            let j = vi % 9u;
+            let step = 6.2831853 / sides;
+            let offset = select( 0.0, 0.7853982, sides < 5.0 );
+            var level = 1.0;
+            var r = top;
+            var a = f32( seg + select( 0u, j - 7u, j > 6u ) );
+            if ( j < 6u ) {
+                let q = quad( j );
+                level = 0.5 + 0.5 * q.y;
+                r = mix( 1.0, top, level );
+                a = f32( seg ) + 0.5 + 0.5 * q.x;
+            }
+            else if ( j == 6u ) { r = 0.0; }
+            if ( f32( seg ) >= sides ) { r = 0.0; level = 0.0; }
+            // smooth normals for round shapes, one normal per face for boxes
+            let an = select( a, f32( seg ) + 0.5, sides < 5.0 ) * step + offset + yaw;
+            let nrm = select( vec3<f32>( cos( an ), sin( an ), 0.3 ), vec3<f32>( 0.0, 0.0, 1.0 ), j >= 6u );
+            let ang = a * step + offset;
+            let rim = r * vec2<f32>( cos( ang ) * radii.x, sin( ang ) * radii.y );
+            var out : VsOut;
+            out.pos = local_to_clip( vec3<f32>( center + vec2<f32>( cos( yaw ) * rim.x - sin( yaw ) * rim.y, sin( yaw ) * rim.x + cos( yaw ) * rim.y ), z0 + level * height ) );
+            out.color = vec4<f32>( display_to_target( color ) * select( shade( normalize( nrm ) ), 1.0, unlit ), 1.0 );
+            return out;
+        }
+
+        @fragment fn fs( in : VsOut ) -> @location(0) vec4<f32> {
+            return in.color;
+        }`;
+
+    const VEC4 = 16, VEC2 = 8;
+
+    // [ entry point, workgroups, bound buffers ] in the order they run
+    const KERNELS = [
+        [ "rollout", K / 64, [ 0, 1, 2, 3, 5, 6, 7 ] ],
+        [ "reduce_min", K / 256, [ 7, 9 ] ],
+        [ "weights_sum", K / 256, [ 7, 8, 9, 10 ] ],
+        [ "update", T, [ 3, 4, 5, 8, 10 ] ],
+        [ "advance", 1, [ 0, 1, 2, 3, 4, 11 ] ],
+    ];
+
+    class MppiLayer {
+
+        constructor( viewer, origin ) {
+            this.viewer = viewer;
+            this.origin = origin;
+            this.pipelines = new Map();
+            this.local_to_gocs = mapray.GeoMath.createMatrix();
+            this.updateLocalFrame();
+            this.local_to_view = mapray.GeoMath.createMatrix();
+            this.draw_data = new Float32Array( 16 + 16 + 4 );
+            this.params_data = new ArrayBuffer( 16 );
+            this.step = 0;
+            this.last_time = null;
+            this.ground_time = -1;
+            // ドラッグ対象のコーンの位置は CPU 側で管理し、GPU からの読み出しを避ける。
+            this.cones = OBSTACLES.map( ( o, i ) => i ).filter( i => OBSTACLES[ i ][3] === 0 );
+            this.obstacles = OBSTACLES.map( o => o.slice() );
+            this.held = -1;
+        }
+
+        onAttach( { device } ) {
+            this.device = device;
+            const storage = ( size, init ) => {
+                const buffer = device.createBuffer( { size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST } );
+                if ( init ) device.queue.writeBuffer( buffer, 0, init );
+                return buffer;
+            };
+
+            // シミュレーションの状態は GPU に保持する。CPU は初期値と、毎フレームの uniform 16 バイトを書き込む。
+            const obstacles = new Float32Array( OBSTACLES.length * 12 );
+            OBSTACLES.forEach( ( o, i ) => obstacles.set( o, i * 12 ) );
+            this.buffers = [
+                device.createBuffer( { size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST } ),     // 0 params
+                storage( 2 * VEC4, new Float32Array( [ START_X, LANE_Y[0], 0, 2,  GOAL_X, LANE_Y[0], 0, 0 ] ) ),  // 1 state
+                storage( obstacles.byteLength, obstacles ),                                                       // 2 obstacles
+                storage( T * VEC2 ),                                                                              // 3 U
+                storage( T * VEC2 ),                                                                              // 4 U after the update
+                storage( K * T * VEC2 ),                                                                          // 5 noise
+                storage( K * ( T + 1 ) * VEC4 ),                                                                  // 6 rollouts
+                storage( K * 4 ),                                                                                 // 7 costs
+                storage( K * 4 ),                                                                                 // 8 weights
+                storage( K / 256 * 4 ),                                                                           // 9 partial minimum
+                storage( K / 256 * 4 ),                                                                           // 10 partial sum
+                storage( ( T + 1 ) * VEC4 ),                                                                      // 11 nominal trajectory
+            ];
+
+            // 自動レイアウトにはシェーダが参照するバッファだけが含まれる。
+            const module = device.createShaderModule( { code: MPPI_WGSL } );
+            this.kernels = KERNELS.map( ( [ entryPoint, groups, bindings ] ) => {
+                const pipeline = device.createComputePipeline( { layout: "auto", compute: { module, entryPoint } } );
+                const group = device.createBindGroup( {
+                    layout: pipeline.getBindGroupLayout( 0 ),
+                    entries: bindings.map( binding => ( { binding, resource: { buffer: this.buffers[ binding ] } } ) ),
+                } );
+                return { entryPoint, groups, pipeline, group };
+            } );
+            this.draw_module = device.createShaderModule( { code: DRAW_WGSL } );
+        }
+
+        onCompute( frame, context ) {
+            // 同じフレームで複数回呼ばれても進みすぎないよう、前回の呼び出しからの経過時間を使う。
+            const now = performance.now();
+            const dt = this.last_time === null ? 0 : Math.min( ( now - this.last_time ) / 1000, 0.1 );
+            this.last_time = now;
+            this.updateGround( now );
+
+            const view = new DataView( this.params_data );
+            view.setFloat32( 0, dt, true );
+            view.setFloat32( 4, Math.min( dt / DT, 1 ), true );
+            view.setUint32( 8, ++this.step, true );
+            this.device.queue.writeBuffer( this.buffers[0], 0, this.params_data );
+
+            for ( const { entryPoint, groups, pipeline, group } of this.kernels ) {
+                const pass = context.beginComputePass( "mppi " + entryPoint );
+                pass.setPipeline( pipeline );
+                pass.setBindGroup( 0, group );
+                pass.dispatchWorkgroups( groups );
+                pass.end();
+            }
+        }
+
+        onDraw( frame, pass ) {
+            const entry = this.pipelineFor( frame );
+
+            // GOCS 座標を含む変換は f64 で合成してから f32 に変換する。
+            mapray.GeoMath.mul_AA( frame.gocs_to_view, this.local_to_gocs, this.local_to_view );
+            this.draw_data.set( this.local_to_view, 0 );
+            this.draw_data.set( frame.view_to_clip, 16 );
+            this.draw_data[32] = frame.display_to_scene;
+            this.draw_data[33] = frame.ldr_output ? 1 : 0;
+            this.device.queue.writeBuffer( entry.uniform, 0, this.draw_data );
+
+            // 経路の候補は半透明で、その他の物体は不透明で描画する。
+            const draw = ( { pipeline, group }, vertices, instances ) => {
+                pass.setPipeline( pipeline );
+                pass.setBindGroup( 0, group );
+                pass.draw( vertices, instances );
+            };
+            draw( entry.rollout, 6, K * T );
+            draw( entry.nominal, 6, T );
+            draw( entry.solid, 16 * 9, OBSTACLES.length + 6 );
+        }
+
+        grab( gocs ) {
+            const p = this.toLocal( gocs );
+            const gaps = this.cones.map( i => Math.hypot( this.obstacles[ i ][0] - p[0], this.obstacles[ i ][1] - p[1] ) - this.obstacles[ i ][2] );
+            const best = gaps.indexOf( Math.min( ...gaps ) );
+            this.held = gaps[ best ] <= GRAB_MARGIN ? this.cones[ best ] : -1;
+            // ドラッグ開始時のオフセットを保ち、コーンの位置が操作の途中で飛ばないようにする。
+            if ( this.held >= 0 ) this.offset = [ this.obstacles[ this.held ][0] - p[0], this.obstacles[ this.held ][1] - p[1] ];
+            return this.held >= 0;
+        }
+
+        drag( gocs ) {
+            const p = this.toLocal( gocs ), o = this.obstacles[ this.held ];
+            o.set( [ p[0] + this.offset[0], p[1] + this.offset[1] ] );
+            this.device.queue.writeBuffer( this.buffers[2], this.held * 48, o, 0, 2 );
+        }
+
+        toLocal( gocs ) {
+            const gocs_to_local = mapray.GeoMath.inverse_A( this.local_to_gocs, mapray.GeoMath.createMatrix() );
+            return mapray.GeoMath.transformPosition_A( gocs_to_local, gocs, mapray.GeoMath.createVector3() );
+        }
+
+        onDetach() {
+            for ( const buffer of this.buffers ) buffer.destroy();
+            for ( const entry of this.pipelines.values() ) entry.uniform.destroy();
+            this.pipelines.clear();
+        }
+
+        // 詳細な DEM タイルの読み込みに合わせ、地表の高さを更新する。
+        updateGround( now ) {
+            if ( now - this.ground_time < 500 ) return;
+            this.ground_time = now;
+            this.origin.altitude = this.viewer.getElevation( this.origin, true ) + GROUND_OFFSET;
+            this.updateLocalFrame();
+        }
+
+        updateLocalFrame() {
+            const mlocs_to_gocs = this.origin.getMlocsToGocsMatrix( mapray.GeoMath.createMatrix() );
+            const yaw = ROAD_YAW * Math.PI / 180, c = Math.cos( yaw ), s = Math.sin( yaw );
+            const rotation = new Float64Array( [ c, s, 0, 0,  -s, c, 0, 0,  0, 0, 1, 0,  0, 0, 0, 1 ] );
+            mapray.GeoMath.mul_AA( mlocs_to_gocs, rotation, this.local_to_gocs );
+        }
+
+        // target.key ごとにパイプラインを用意し、各描画では参照するバッファだけをバインドする。
+        pipelineFor( frame ) {
+            const target = frame.target;
+            let entry = this.pipelines.get( target.key );
+            if ( entry ) return entry;
+
+            const additive = { color: { srcFactor: "src-alpha", dstFactor: "one" }, alpha: { srcFactor: "zero", dstFactor: "one" } };
+            const uniform = this.device.createBuffer( {
+                size: this.draw_data.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST } );
+            const make = ( vs, fs, blend, bindings ) => {
+                const pipeline = this.device.createRenderPipeline( {
+                    layout: "auto",
+                    vertex: { module: this.draw_module, entryPoint: vs },
+                    fragment: {
+                        module: this.draw_module, entryPoint: fs,
+                        targets: target.color_formats.map( format => ( { format, blend } ) ),
+                    },
+                    primitive: { topology: "triangle-list", cullMode: "none" },
+                    depthStencil: target.depth_stencil_format === null ? undefined : {
+                        format: target.depth_stencil_format, depthWriteEnabled: blend === undefined, depthCompare: "less-equal",
+                    },
+                    multisample: { count: target.sample_count },
+                } );
+                const group = this.device.createBindGroup( {
+                    layout: pipeline.getBindGroupLayout( 0 ),
+                    entries: bindings.map( binding => ( {
+                        binding, resource: { buffer: binding === 0 ? uniform : this.buffers[ binding ] } } ) ),
+                } );
+                return { pipeline, group };
+            };
+            entry = {
+                uniform,
+                rollout: make( "vs_rollout", "fs", additive, [ 0, 6, 8 ] ),
+                nominal: make( "vs_nominal", "fs", undefined, [ 0, 11 ] ),
+                solid: make( "vs_solid", "fs", undefined, [ 0, 1, 2 ] ),
+            };
+            this.pipelines.set( target.key, entry );
+            return entry;
+        }
+    }
+
+
+    message.textContent = "MPPI on the GPU: " + K + " rollouts x " + T + " steps (" + ( T * DT ).toFixed( 1 ) + " s), lambda " + LAMBDA +
+        ". Rollouts, weights and the robot state never leave the GPU. Drag a cone and the path changes.";
+
+    if ( !navigator.gpu ) {
+        showError( "WebGPU is not available in this browser. This sample needs a WebGPU-enabled browser." );
+    }
+    else {
+        const cloudApi = new mapray.cloud.CloudApiV2( {
+            tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+            token: "<your access token here>"
+        } );
+
+        // backend オプションは StandardUIViewer から mapray.Viewer に渡される。
+        const uiviewer = new maprayui.StandardUIViewer( "mapray-container", {
+            dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() ),
+            backend: "webgpu"
+        } );
+        const viewer = uiviewer.viewer;
+
+        // 経路の計算では、背景の PLATEAU の建物を障害物に含めない。
+        for ( const code of MESH_CODES ) {
+            const provider = new mapray.StandardB3dProvider( { url: `https://opentiles.mapray.com/3dcity/${code}/tile-index.json` } );
+            viewer.b3d_collection.createScene( provider );
+        }
+
+        const layer = new MppiLayer( viewer, ORIGIN );
+        viewer.addGpuLayer( layer );
+
+        viewer.init_promise.then( () => {
+            // コーンのドラッグをカメラ操作に渡さないよう、window のキャプチャフェーズで判定する。
+            const canvas = viewer.canvas_element;
+            const groundAt = e => {
+                const rect = canvas.getBoundingClientRect(), hit = viewer.pick( [ e.clientX - rect.left, e.clientY - rect.top ] );
+                return hit && hit.position;
+            };
+            const listen = ( type, handler ) => window.addEventListener( type, e => { if ( handler( e ) ) e.stopImmediatePropagation(); }, true );
+            listen( "mousedown", e => { const p = e.target === canvas && e.button === 0 && groundAt( e ); return p && layer.grab( p ); } );
+            listen( "mousemove", e => { if ( layer.held < 0 ) return false; const p = groundAt( e ); if ( p ) layer.drag( p ); return true; } );
+            listen( "mouseup", e => { const held = layer.held >= 0; layer.held = -1; return held; } );
+        } ).catch( error => showError( "Failed to start WebGPU: " + error.message ) );
+
+        // 出発地点の後方上空から道路に沿って見る。
+        uiviewer.setCameraPosition( { longitude: 139.763418, latitude: 35.681808, height: 30 } );
+        uiviewer.setLookAtPosition( { longitude: 139.763900, latitude: 35.681607, height: 3 } );
+    }
+</script>

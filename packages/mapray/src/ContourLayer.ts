@@ -34,11 +34,7 @@ class ContourLayer extends Layer {
         this._line_width = line_width > 5 ? 5 : line_width;
         this._color = init.color ?? [ 1, 1, 1, 1 ];
 
-        const render_cache = this._viewer._render_cache || (this._viewer._render_cache = {});
-        if ( !render_cache.contour_surface_material ) {
-            render_cache.contour_surface_material = new ContourSurfaceMaterial( this._viewer );
-        }
-        this._material = render_cache.contour_surface_material;
+        this._material = this._viewer.material_cache.contour_surface_material ??= new ContourSurfaceMaterial( this._viewer );
     }
 
 

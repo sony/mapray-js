@@ -36,7 +36,7 @@ class GeoRegion {
     private _max_alt: number = 0;
 
 
-    constructor( region?: GeoRegion.RegionData2D | GeoRegion.RegionData3D  )
+    constructor( region?: GeoRegion.RegionData2D | GeoRegion.RegionData3D )
     {
         if ( region ) this.setRegion( region );
     }
@@ -184,22 +184,61 @@ class GeoRegion {
      */
     intersects( region: GeoRegion | GeoRegion.RegionData2D | GeoRegion.RegionData3D ): boolean
     {
-        if ( region instanceof GeoRegion ) region = [region._min_lon, region._min_lat, region._max_lon, region._max_lat, region._min_alt, region._max_alt];
+        if ( this._status === Status.EMPTY ) return false;
+        if ( region instanceof GeoRegion ) {
+            if ( region._status === Status.EMPTY ) return false;
+            if ( this._max_alt < region._min_alt || region._max_alt < this._min_alt ) return false;
+            return this._intersectsNonEmptyGeoRegion2D( region );
+        }
+        else {
+            if ( region.length === 6 && ( this._max_alt < region[2] || region[5] < this._min_alt ) ) return false;
+            return this._intersectsNonEmptyRegionData2D( region );
+        }
+    }
+
+
+    /**
+     * 高さ方向を無視し、水平方向のみで共通領域が存在するかを判定します。
+     */
+    intersects2D( region: GeoRegion | GeoRegion.RegionData2D | GeoRegion.RegionData3D ): boolean
+    {
+        if ( this._status === Status.EMPTY ) return false;
+        if ( region instanceof GeoRegion ) {
+            if ( region._status === Status.EMPTY ) return false;
+            return this._intersectsNonEmptyGeoRegion2D( region );
+        }
+        else {
+            return this._intersectsNonEmptyRegionData2D( region );
+        }
+    }
+
+
+    private _intersectsNonEmptyGeoRegion2D( region: GeoRegion ) {
+        if ( this._max_lat < region._min_lat || region._max_lat < this._min_lat ) return false;
+        if ( this._max_lon < region._min_lon ) {
+            return region._min_lon <= this._max_lon + 360 && this._min_lon + 360 <= region._max_lon;
+        }
+        else if ( region._max_lon < this._min_lon ) {
+            return region._min_lon <= this._max_lon - 360 && this._min_lon - 360 <= region._max_lon
+        }
+        return true;
+    }
+
+
+    private _intersectsNonEmptyRegionData2D( region: GeoRegion.RegionData2D | GeoRegion.RegionData3D ) {
         const is3d = region.length === 6;
         let p = 0;
-        const west = region[p++];
-        const south = region[p++];
+        const min_lon = region[p++];
+        const min_lat = region[p++];
         if ( is3d ) p++;
-        const east = region[p++];
-        const north = region[p++];
-        if ( region.length === 6 && ( this._max_alt < region[2] || region[5] < this._min_alt ) ) {
-            return false;
+        const max_lon = region[p++];
+        const max_lat = region[p++];
+        if ( this._max_lat < min_lat || max_lat < this._min_lat ) return false;
+        if ( this._max_lon < min_lon ) {
+            return min_lon <= this._max_lon + 360 && this._min_lon + 360 <= max_lon;
         }
-        if ( this._max_lat < south || north < this._min_lat ) {
-            return false;
-        }
-        if ( this._max_lon < west || east < this._min_lon ) {
-            return false;
+        else if ( max_lon < this._min_lon ) {
+            return min_lon <= this._max_lon - 360 && this._min_lon - 360 <= max_lon;
         }
         return true;
     }
@@ -302,10 +341,12 @@ class GeoRegion {
      * PointArrayを追加
      *
      * @param  pointsArray  地理空間位置Array
+     * @param  offset       追加を開始する配列番号
+     * @param  length       追加する配列要素数
      */
-    addPointsAsArray( pointsArray: number[] | Float64Array )
+    addPointsAsArray( pointsArray: number[] | Float64Array, offset: number = 0, length: number = pointsArray.length )
     {
-        for ( let i = 0; i < pointsArray.length; i += 3 ) {
+        for ( let i = offset; i < length; i += 3 ) {
             this._add( pointsArray[i], pointsArray[i+1], pointsArray[i+2] );
         };
     }
@@ -419,9 +460,9 @@ class GeoRegion {
      * @param alt_pos  anlitude位置割合
      * @return   GeoPoint
      */
-    getPoint( lon_pos: number, lat_pos: number, alt_pos: number = 0 ): GeoPoint | null
+    getPoint( lon_pos: number, lat_pos: number, alt_pos: number = 0 ): GeoPoint
     {
-        if ( this.is_empty ) { return null; }
+        if ( this.is_empty ) throw new Error( "Region is Empty" );
         return new GeoPoint(
             (1-lon_pos) * this._min_lon + lon_pos * this._max_lon,
             (1-lat_pos) * this._min_lat + lat_pos * this._max_lat,
@@ -435,9 +476,9 @@ class GeoRegion {
      *
      * @return  南西(min)のGeoPoint
      */
-    getSouthWest(): GeoPoint | null
+    getSouthWest(): GeoPoint
     {
-        if ( this.is_empty ) { return null; }
+        if ( this.is_empty ) throw new Error( "Region is Empty" );
         return new GeoPoint( this._min_lon, this._min_lat, this._min_alt );
     }
 
@@ -447,9 +488,9 @@ class GeoRegion {
      *
      * @return  北東(max)のGeoPoint
      */
-    getNorthEast(): GeoPoint | null
+    getNorthEast(): GeoPoint
     {
-        if ( this.is_empty ) { return null; }
+        if ( this.is_empty ) throw new Error( "Region is Empty" );
         return new GeoPoint( this._max_lon, this._max_lat, this._max_alt );
     }
 
@@ -459,9 +500,9 @@ class GeoRegion {
      *
      * @return  中心(center)のGeoPoint
      */
-    getCenter(): GeoPoint | null
+    getCenter(): GeoPoint
     {
-        if ( this.is_empty ) { return null; }
+        if ( this.is_empty ) throw new Error( "Region is Empty" );
         return this.getPoint( 0.5, 0.5, 0.5 );
     }
 
@@ -471,11 +512,11 @@ class GeoRegion {
      *
      * @return  Longitude方向の地表面距離
      */
-    getLongitudeDistance(): number | null
+    getLongitudeDistance(): number
     {
         const a = this.getPoint( 0, 0.5 );
         const b = this.getPoint( 1, 0.5 );
-        return (a && b) ? a.getGeographicalDistance( b ) : null;
+        return a.getGeographicDistanceTo( b );
     }
 
 
@@ -484,11 +525,11 @@ class GeoRegion {
      *
      * @return  Latitude方向の地表面距離
      */
-    getLatitudeDistance(): number | null
+    getLatitudeDistance(): number
     {
         const a = this.getPoint( 0.5, 0 );
         const b = this.getPoint( 0.5, 1 );
-        return (a && b) ? a.getGeographicalDistance( b ) : null;
+        return a.getGeographicDistanceTo( b );
     }
 }
 

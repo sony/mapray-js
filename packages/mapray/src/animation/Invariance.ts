@@ -9,7 +9,7 @@ import OrderedMap from "../OrderedMap";
  *
  * Curve のサブクラスの実装者が、アニメーション関数値が一定となる時刻区間を表明するために利用するクラスである。
  *
- * @see [[Curve.getInvariance]]
+ * @see {@link Curve.getInvariance}
  */
 class Invariance
 {
@@ -81,7 +81,7 @@ class Invariance
     {
         // todo: 計算量を分析 (OrderMap#remove() に依存)
 
-        if ( interval.isEmpty() ) {
+        if ( interval.isEmpty() || this._imap.isEmpty() ) {
             // 空時刻区間の消去は変化なし
             return this;
         }
@@ -139,7 +139,7 @@ class Invariance
     {
         const invr = new Invariance();
 
-        if ( narrow.isEmpty() ) {
+        if ( narrow.isEmpty() || this._imap.isEmpty() ) {
             // 交差しないので空を返す
             return invr;
         }
@@ -210,7 +210,7 @@ class Invariance
     /**
      * 不変性情報を修正
      *
-     * [[Curve.getInvariance Curve.getInvariance()]] で得た一部の不変性情報 subinvr を元に this を更新する。
+     * {@link Curve.getInvariance Curve.getInvariance()} で得た一部の不変性情報 subinvr を元に this を更新する。
      *
      * 更新後の this は Curve インスタンス全体の不変性情報と一致することが期待される。
      *

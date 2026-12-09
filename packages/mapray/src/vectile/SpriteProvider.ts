@@ -16,8 +16,8 @@ import { Json, isObject as json_isObject } from "../util/json_type";
  * 以下の抽象メソッドは既定の動作がないので、API 利用者はこれらのメソッ
  * ドをオーバライドした具象クラスを使用しなければならない。
  *
- * - [[requestLayout]]
- * - [[requestSheet]]
+ * - {@link requestLayout}
+ * - {@link requestSheet}
  */
 abstract class SpriteProvider {
 
@@ -39,7 +39,7 @@ abstract class SpriteProvider {
 
     /**
      * [index-file](https://docs.mapbox.com/mapbox-gl-js/style-spec/sprite/#index-file)
-     * 形式のレイアウトデータを解析して [[Layout]] に変換する。
+     * 形式のレイアウトデータを解析して {@link Layout} に変換する。
      *
      * @param json_layout - レイアウトデータ
      *
@@ -112,7 +112,7 @@ namespace SpriteProvider {
  * Canvas の座標系と同じように、スプライト画像の左上を座標原点 (0, 0)
  * とし、右方向に x 座標が増加し、下方向に y 座標が増加する。
  *
- * @see [[requesLayout]]
+ * @see {@link SpriteProvider.requestLayout}
  */
 export interface LayoutItem {
 
@@ -156,9 +156,9 @@ export interface LayoutItem {
 /**
  * アイコンのレイアウト情報の型
  *
- * これは [[LayoutItem]] インスタンスを反復できるオブジェクトの型を表す。
+ * これは {@link LayoutItem} インスタンスを反復できるオブジェクトの型を表す。
  *
- * @see [[requestLayout]], [[LayoutItem]]
+ * @see {@link SpriteProvider.requestLayout}, {@link LayoutItem}
  */
 export type Layout = Iterable<LayoutItem>;
 
@@ -166,10 +166,9 @@ export type Layout = Iterable<LayoutItem>;
 /**
  * スプライトの画像データの型
  *
- * @see [[requestSheet]]
+ * @see {@link SpriteProvider.requestSheet}
  */
-export type Sheet = TexImageSource;
-
+export type Sheet = ImageBitmap | ImageData | HTMLImageElement | HTMLCanvasElement | HTMLVideoElement | OffscreenCanvas; // @ToDo: Support TexImageSource
 
 }
 

@@ -10,6 +10,15 @@ import LineMaterial from "./LineMaterial";
 
 /**
  * 太さ付き連続線エンティティ
+ *
+ * @animationBinding
+ *
+ * | Name        | Type                      |
+ * | ----------- | ------------------------- |
+ * | width       | number                    |
+ * | color       | vector3                   |
+ * | opacity     | number                    |
+ *
  */
 class MarkerLineEntity extends AbstractLineEntity {
 
@@ -19,7 +28,7 @@ class MarkerLineEntity extends AbstractLineEntity {
      */
     constructor( scene: Scene, opts: MarkerLineEntity.Option = {} )
     {
-        super( scene, false, opts );
+        super( scene, opts );
 
         this._width   = 1.0;
         this._color   = GeoMath.createVector3( [1.0, 1.0, 1.0] );
@@ -109,72 +118,6 @@ class MarkerLineEntity extends AbstractLineEntity {
 
 
     /**
-     * すべての頂点を削除する
-     * @experimental
-     */
-    removeAllPoints() {
-        this._num_points = 0;
-        // 形状が変化した可能性がある
-        this._producer.onChangePoints();
-    }
-
-
-    /**
-     * 指定された頂点を削除する
-     * @experimental
-     * @param index 対象頂点のindex
-     */
-    removePointAt( index: number ) {
-        // 負の値は後ろから数える
-        const idx = (index >= 0 ? index : this._num_points + index );
-
-        if ( idx < 0 || idx >= this._num_points ) {
-            throw new Error( `index out of bounds: ${index} (${this._num_points})` );
-        }
-
-        this._num_points--;
-
-        // 最後の要素でない場合
-        if ( idx !== this._num_points ) {
-            // それ以外の場合
-            let j = idx * 3;
-            let k = j + 3;
-            for ( let i=idx; i < this._num_points; ++i ) {
-                this._point_array[j++] = this._point_array[k++];
-                this._point_array[j++] = this._point_array[k++];
-                this._point_array[j++] = this._point_array[k++];
-            }
-        }
-
-        // 形状が変化した可能性がある
-        // @ts-ignore
-        this._producer.onChangePoints();
-    }
-
-
-    /**
-     * 指定された頂点座標を返す
-     * @experimental
-     * @param index
-     */
-    getPointAt( index: number ): Vector3 | undefined {
-        // 負の値は後ろから数える
-        const idx = (index >= 0 ? index : this._num_points + index );
-
-        if ( idx < 0 || idx >= this._num_points ) {
-            throw new Error( `index out of bounds: ${index} (${this._num_points})` );
-        }
-
-        let p = idx * 3;
-        return [
-            this._point_array[ p++ ],
-            this._point_array[ p++ ],
-            this._point_array[ p++ ],
-        ];
-    }
-
-
-    /**
      * 指定された頂点座標を変更する
      * @experimental
      * @param index 変更対象の頂点Index
@@ -216,6 +159,7 @@ class MarkerLineEntity extends AbstractLineEntity {
 
     /**
      * 専用マテリアルを取得
+     * @internal
      */
     protected override getLineMaterial( render_target: RenderStage.RenderTarget ): LineMaterial
     {
@@ -226,16 +170,16 @@ class MarkerLineEntity extends AbstractLineEntity {
         );
 
         // @ts-ignore
-        let material = scene[cache_id];
-        if ( !material ) {
+        const material = scene[cache_id];
+        if ( material ) {
+            return material;
+        }
+        else {
             // scene にマテリアルをキャッシュ
             const opt = { ridMaterial: render_target === RenderStage.RenderTarget.RID };
-            material = new LineMaterial( scene.glenv, false, opt );
             // @ts-ignore
-            scene[cache_id] = material;
+            return scene[cache_id] = new LineMaterial( scene.glenv, false, opt );
         }
-
-        return material;
     }
 }
 

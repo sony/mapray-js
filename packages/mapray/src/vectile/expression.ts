@@ -107,7 +107,7 @@ export interface ResolvedImage {
     /**
      * 画像の有無
      *
-     * [[Context.image_names]] に `name` の値が存在するとき `true`, そ
+     * {@link Context.image_names} に `name` の値が存在するとき `true`, そ
      * れ以外のとき `false` が設定される。
      */
     available: boolean
@@ -118,7 +118,7 @@ export interface ResolvedImage {
 /**
  * 式の仕様情報を表現する。
  *
- * この値は [[MapboxExpr.constructor]] の `expr_spec` 引数に指定される。
+ * この値は {@link MapboxExpr.constructor} の `expr_spec` 引数に指定される。
  */
 export type Specification = {
     value_type:     'number';
@@ -220,7 +220,7 @@ export class MapboxExpr {
         }
         else {
             // value_type も expr_spec も指定されていない
-            spec_or_type as undefined; // CFA 型検査
+            // spec_or_type as undefined; // CFA 型検査
             cfa_assert( prop_spec === undefined );
         }
 
@@ -270,7 +270,7 @@ export class MapboxExpr {
     /**
      * 式インスタンスを評価する。
      *
-     * [[constructor]] の `json_expr` 引数に与えた式を評価して、その評
+     * {@link constructor} の `json_expr` 引数に与えた式を評価して、その評
      * 価値を返す。
      *
      * だだし、評価値が `expr_spec` 引数に与えた型と一致しないときは、

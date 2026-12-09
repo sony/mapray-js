@@ -1,32 +1,71 @@
 import GLEnv from "./GLEnv";
+import type ModelTexture from "./ModelTexture";
 import { Vector4 } from "./GeoMath";
 import { cfa_assert } from "./util/assertion";
+import GpuTexture from "./gpu/GpuTexture";
+import SamplerState from "./gpu/SamplerState";
+import TextureFormat from "./gpu/TextureFormat";
+import type { CompressedTextureData } from "./gpu/TextureCompression";
 
 
 /**
  * サポートされる入力画像の型
  */
-export type SourceImage = HTMLImageElement | HTMLCanvasElement;
+export type SourceImage = HTMLImageElement | HTMLCanvasElement | ImageBitmap;
 
 
 /**
- * モデルテクスチャ
+ * GPU 圧縮形式のミップマップデータ
+ *
+ * `levels` が完全なミップマップチェーンの段数 (`1 + floor(log2(max(width, height)))`) より少ない場合は、
+ * ミップマップを使用するフィルタであっても `levels` 段目までが使用される。多い場合は、完全なチェーンの段数を超えるレベルを転送しない。
+ * {@link Option.srgb} が `true` の場合は、対応する sRGB の圧縮フォーマットで転送される。
+ *
+ * @internal
  */
-class Texture {
+export type CompressedData = CompressedTextureData;
+
+
+/**
+ * ピクセルデータを直接指定する場合の入力
+ *
+ * `canvas` を経由せずに `texImage2D` へ転送する。`canvas` は内部で premultiplied
+ * alpha として保持するため、半透明のピクセルは往復変換によって RGB 値に量子化誤差が生じる。生成時と
+ * 部分更新 (`texSubImage2D`) で同一の値を保持したい場合はこのインターフェースを使用する。
+ * 部分更新 ({@link ModelTexture.updateSubImage}) は `flip_y: false` を指定して生成したテクスチャに対してのみ使用できる。
+ */
+export interface PixelData {
 
     /**
-     * オプション `mag_filter`, `min_filter`, `wrap_s`, `wrap_t` は
-     * WebGL の定数と同じ値を指定する。
-     *
-     * これらのうち、指定がなかったオプションは `usage` オプションによ
-     * り決定される。
-     *
+     * ピクセルデータ (`width * height * 4` バイトの RGBA8)
+     */
+    data: ArrayBufferView | null;
+
+    /** 幅 (ピクセル) */
+    width: number;
+
+    /** 高さ (ピクセル) */
+    height: number;
+
+}
+
+
+/**
+ * GPU テクスチャ
+ *
+ * アプリケーションには {@link ModelTexture} として公開する。
+ *
+ * @internal
+ */
+class Texture implements ModelTexture {
+
+    /**
      * @param glenv   - WebGL 環境
-     * @param image   - 元画像 (`usage=COLOR` のときは `null`)
+     * @param image   - 元画像、ピクセルデータ、または GPU 圧縮済みミップマップデータ (`usage=COLOR` のときは `null`)
      * @param options - オプション
      */
     constructor( glenv:    GLEnv,
-                 image:    SourceImage | null,
+                 image:    SourceImage | PixelData | CompressedData | null,
                  options?: Option )
     {
         this._glenv  = glenv;
@@ -37,7 +76,37 @@ class Texture {
     /**
      * テクスチャのハンドル
      */
-    get handle(): WebGLTexture { return this._handle; }
+    get handle(): GpuTexture { return this._handle; }
+
+
+    /**
+     * テクスチャが GPU メモリ上で占めるバイト数 (推定値)
+     *
+     * 非圧縮テクスチャは生成時の解像度から RGBA8 として算出し、ミップマップを
+     * 生成した場合は 4/3 倍を計上する。圧縮テクスチャ (BC1・BC3・ETC2・ETC2 EAC) は、
+     * 全ミップレベルの圧縮データの実バイト数の合計となる。{@link dispose} 呼び出し後は `0` を返す。
+     */
+    get byte_size(): number { return this._byte_size; }
+
+
+    /**
+     * テクスチャの指定矩形領域をピクセルデータで部分更新する (非圧縮の RGBA8 テクスチャのみ)
+     *
+     * `flip_y: false` を指定して生成したテクスチャに対してのみ使用できる。上下反転を行わずに転送するため、
+     * 既定値 (`flip_y: true`) で生成したテクスチャでは上下が逆の行に書き込まれてしまう。
+     *
+     * @param x       左端の X 座標 (テクセル単位)
+     * @param y       下端の Y 座標 (テクセル単位)
+     * @param width   更新領域の幅 (テクセル単位)
+     * @param height  更新領域の高さ (テクセル単位)
+     * @param data    RGBA8 形式のピクセルデータ (`width * height * 4` バイト)
+     */
+    updateSubImage( x: number, y: number, width: number, height: number, data: Uint8Array ): void
+    {
+        cfa_assert( !this._compressed );   // 圧縮テクスチャは部分更新できない
+        cfa_assert( !this._flip_y );
+        this._handle.writeData( data, { x, y, width, height } );
+    }
 
 
     /**
@@ -45,123 +114,117 @@ class Texture {
      */
     dispose(): void
     {
-        const gl = this._glenv.context;
-        gl.deleteTexture( this._handle );
-        // @ts-ignore
-        this._handle = null;
+        this._handle.destroy();
+        this._byte_size = 0;
     }
 
 
     /**
-     * WebGL テクスチャオブジェクトを生成
+     * GPU テクスチャを生成
      *
      * @param image - 元画像
      * @param opts  - オプション集合
-     *
-     * @return WebGL テクスチャオブジェクト
      */
-    private _createTexture( image: SourceImage | null,
-                            opts:  Option ): WebGLTexture
+    private _createTexture( image: SourceImage | PixelData | CompressedData | null,
+                            opts:  Option ): GpuTexture
     {
-        const      gl = this._glenv.context;
-        const  target = gl.TEXTURE_2D;
-        const texture = gl.createTexture();
+        const flip_y = opts.flip_y ?? true;
+        this._flip_y = flip_y;
 
-        if ( texture === null ) {
-            throw new Error( "Failed to create texture" );
+        const glenv   = this._glenv;
+        const sampler = opts.sampler ?? USAGE_SAMPLERS[opts.usage ?? Texture.Usage.GENERAL];
+
+        if ( Texture._isCompressedData( image ) ) {
+            this._compressed = true;
+            const format = TextureFormat.compressed( image.compression, image.alpha, opts.srgb === true );
+            // 不正なヘッダーが実際の寸法より多いミップレベルを指定していても、1 × 1 のレベルまでしか転送しない。
+            const mip_level_count = Math.min( image.levels, GpuTexture.mipLevelCount( image.width, image.height ) );
+            const texture = glenv.device.createTexture( {
+                width:  image.width,
+                height: image.height,
+                format, mip_level_count, sampler,
+            } );
+            this._byte_size = Texture._writeCompressedLevels( texture, image );
+            return texture;
         }
 
-        const params = Texture._getParameters( gl, opts );
+        const mipmap  = sampler.mip_filter !== SamplerState.MipFilter.NONE;
 
-        gl.bindTexture( target, texture );
+        const is_color  = ( opts.usage === Texture.Usage.COLOR );
+        const is_pixels = Texture._isPixelData( image );
 
-        const flip_y = opts.flip_y ?? true;
-        gl.pixelStorei( gl.UNPACK_FLIP_Y_WEBGL, flip_y );
-
-        if ( opts.usage === Texture.Usage.COLOR ) {
-            // 均一色テクスチャー
-            gl.texImage2D( target, 0, params.format, 1, 1, 0, params.format, params.type,
-                           Texture._getColorArray( opts ) );
+        let width:  number;
+        let height: number;
+        if ( is_color ) {
+            width = height = 1;
+        }
+        else if ( is_pixels ) {
+            ( { width, height } = image );
         }
         else {
-            // 画像テクスチャー
             cfa_assert( image !== null ); // usage=COLOR 以外のときは非 null
-            gl.texImage2D( target, 0, params.format, params.format, params.type, image );
+            [ width, height ] = GpuTexture.sizeOf( image as SourceImage );
         }
 
-        if ( flip_y ) {
-            gl.pixelStorei( gl.UNPACK_FLIP_Y_WEBGL, false );
+        // SIMPLETEXT はグリフをアルファに持つ (シェーダは .a を読む) ので、sRGB にしない
+        const srgb = opts.srgb === true && opts.usage !== Texture.Usage.SIMPLETEXT;
+
+        const texture = glenv.device.createTexture( {
+            width, height,
+            format:          srgb ? TextureFormat.Format.RGBA8_SRGB : TextureFormat.Format.RGBA8,
+            mip_level_count: mipmap ? GpuTexture.mipLevelCount( width, height ) : 1,
+            usage:           { render_target: mipmap },
+            sampler,
+        } );
+
+        try {
+            if ( is_color ) {
+                // 均一色テクスチャー
+                texture.writeData( Texture._getColorArray( opts ) );
+            }
+            else if ( is_pixels ) {
+                // ピクセルデータを直接アップロード (canvas の premultiply 往復を経ない)。
+                // 確保はゼロ初期化されるので、データが無ければ書かない
+                if ( image.data !== null ) {
+                    texture.writeData( flip_y ? Texture._flipRows( image ) : image.data );
+                }
+            }
+            else {
+                // 画像テクスチャー
+                texture.writeImage( image as SourceImage, { flip_y } );
+            }
+        }
+        catch ( error ) {
+            // close() 済みの ImageBitmap などで転送が投げても、テクスチャを残さない
+            texture.destroy();
+            throw error;
         }
 
-        if ( Texture._generateMipmapQ( gl, params ) ) {
-            gl.generateMipmap( target );
+        this._byte_size = width * height * 4;
+
+        if ( mipmap ) {
+            texture.generateMipmaps();
+            // ミップマップは全レベル合計でおよそ 1/3 増える
+            this._byte_size = Math.round( this._byte_size * 4 / 3 );
         }
-
-        gl.texParameteri( target, gl.TEXTURE_MAG_FILTER, params.mag_filter );
-        gl.texParameteri( target, gl.TEXTURE_MIN_FILTER, params.min_filter );
-        gl.texParameteri( target, gl.TEXTURE_WRAP_S, params.wrap_s );
-        gl.texParameteri( target, gl.TEXTURE_WRAP_T, params.wrap_t );
-
-        gl.bindTexture( target, null );
 
         return texture;
     }
 
 
     /**
-     * テクスチャの生成パラメータを取得
-     *
-     * @param gl   - WebGL コンテキスト
-     * @param opts - オプション集合
+     * ピクセルデータの行を上下反転した複製 (ピクセルデータの転送には上下反転が無い)
      */
-    private static _getParameters( gl:   WebGL2RenderingContext,
-                                   opts: Option ): TexGenParam
+    private static _flipRows( image: PixelData ): Uint8Array
     {
-        const params: TexGenParam = {
-            format:     gl.RGBA,
-            type:       gl.UNSIGNED_BYTE,
-            mag_filter: gl.LINEAR,
-            min_filter: gl.LINEAR_MIPMAP_LINEAR,
-            wrap_s:     gl.REPEAT,
-            wrap_t:     gl.REPEAT
-        };
-
-        if ( opts.usage === Texture.Usage.SIMPLETEXT ) {
-            params.format     = gl.ALPHA;
-            params.min_filter = gl.LINEAR;
-            params.wrap_s     = gl.CLAMP_TO_EDGE;
-            params.wrap_t     = gl.CLAMP_TO_EDGE;
+        cfa_assert( image.data !== null );
+        const src = new Uint8Array( image.data.buffer, image.data.byteOffset, image.width * image.height * 4 );
+        const dst = new Uint8Array( src.length );
+        const row = image.width * 4;
+        for ( let y = 0; y < image.height; ++y ) {
+            dst.set( src.subarray( y * row, ( y + 1 ) * row ), ( image.height - 1 - y ) * row );
         }
-        else if ( opts.usage === Texture.Usage.TEXT) {
-            params.min_filter = gl.LINEAR;
-            params.wrap_s     = gl.CLAMP_TO_EDGE;
-            params.wrap_t     = gl.CLAMP_TO_EDGE;
-        }
-        else if ( opts.usage === Texture.Usage.COLOR ) {
-            params.mag_filter = gl.NEAREST;
-            params.min_filter = gl.NEAREST;
-        }
-        else if ( opts.usage === Texture.Usage.ICON ) {
-            params.min_filter = gl.LINEAR;
-            params.wrap_s     = gl.CLAMP_TO_EDGE;
-            params.wrap_t     = gl.CLAMP_TO_EDGE;
-        }
-
-        // オプション指定による上書き
-        if (opts.mag_filter !== undefined) {
-            params.mag_filter = opts.mag_filter;
-        }
-        if (opts.min_filter !== undefined) {
-            params.min_filter = opts.min_filter;
-        }
-        if (opts.wrap_s !== undefined) {
-            params.wrap_s = opts.wrap_s;
-        }
-        if (opts.wrap_t !== undefined) {
-            params.wrap_t = opts.wrap_t;
-        }
-
-        return params;
+        return dst;
     }
 
 
@@ -182,72 +245,82 @@ class Texture {
 
 
     /**
-     * ミップマップを生成するか？
-     *
-     * @param gl     - WebGL コンテキスト
-     * @param params - 生成パラメータ
-     *
-     * @return ミップマップを生成するとき true, それ以外のとき false
+     * 圧縮済みミップマップデータを `texture` のミップレベルの数だけ書き、書いたバイト数を返す
      */
-    private static _generateMipmapQ( gl: WebGL2RenderingContext,
-                                     params: TexGenParam ): boolean
+    private static _writeCompressedLevels( texture: GpuTexture, image: CompressedData ): number
     {
-        const filter = params.min_filter;
+        const bytes = new Uint8Array( image.data );
+        let offset = 0;
+        let written = 0;
+        for ( let level = 0; level < image.levels; ++level ) {
+            const [ width, height ] = texture.mipLevelSize( level );
+            const size = TextureFormat.levelByteSize( texture.format, width, height );
+            if ( level < texture.mip_level_count ) {
+                texture.writeData( bytes.subarray( offset, offset + size ), { mip_level: level } );
+                written += size;
+            }
+            offset += size;
+        }
+        cfa_assert( offset === bytes.length );
+        return written;
+    }
 
-        return (filter == gl.NEAREST_MIPMAP_NEAREST)
-            || (filter == gl.LINEAR_MIPMAP_NEAREST)
-            || (filter == gl.NEAREST_MIPMAP_LINEAR)
-            || (filter == gl.LINEAR_MIPMAP_LINEAR);
+
+    private static _isCompressedData( image: SourceImage | PixelData | CompressedData | null ): image is CompressedData
+    {
+        return image !== null && "levels" in image;
+    }
+
+
+    /**
+     * 入力がピクセルデータ ({@link PixelData}) か？
+     *
+     * `SourceImage` (image / canvas / ImageBitmap) には `data` が無いので
+     * これで判別できる。
+     */
+    private static _isPixelData( image: SourceImage | PixelData | CompressedData | null ): image is PixelData
+    {
+        return image !== null && "data" in image && !( "levels" in image );
     }
 
 
     private readonly _glenv:  GLEnv;
-    private readonly _handle: WebGLTexture;
+    private readonly _handle: GpuTexture;
+
+    /** GPU 上のバイト数 (推定値)。_createTexture() で設定される */
+    private _byte_size: number = 0;
+
+    /** 圧縮テクスチャか (部分更新できない) */
+    private _compressed: boolean = false;
+
+    /** 生成時の `flip_y` ({@link updateSubImage} は false のときだけ使える) */
+    private _flip_y: boolean = true;
 
 }
 
 
 /**
- * [[Texture.constructor]] に与えるオプションの型
+ * {@link Texture.constructor} に与えるオプションの型
+ *
+ * @internal
  */
 export interface Option {
 
     /**
      * テクスチャ用途
      *
-     * @defaultValue [[Usage.GENERAL]]
+     * @defaultValue {@link Usage.GENERAL}
      */
     usage?: Texture.Usage;
 
     /**
-     * 拡大フィルタ
+     * サンプラ
      *
-     * NEAREST | LINEAR
-     */
-    mag_filter?: GLenum;
-
-    /**
-     * 縮小フィルタ
+     * ミップフィルタが {@link SamplerState.MipFilter.NONE} でなければミップマップを生成する。
      *
-     * NEAREST | LINEAR | NEAREST_MIPMAP_NEAREST |
-     * LINEAR_MIPMAP_NEAREST | NEAREST_MIPMAP_LINEAR |
-     * LINEAR_MIPMAP_LINEAR
+     * @defaultValue `usage` ごとのプリセット
      */
-    min_filter?: GLenum;
-
-    /**
-     * S Wrap
-     *
-     * CLAMP_TO_EDGE | MIRRORED_REPEAT | REPEAT
-     */
-    wrap_s?: GLenum
-
-    /**
-     * T Wrap
-     *
-     * CLAMP_TO_EDGE | MIRRORED_REPEAT | REPEAT
-     */
-    wrap_t?: GLenum;
+    sampler?: SamplerState;
 
     /**
      * 画像読み込み時に上下を反転するか？
@@ -255,6 +328,18 @@ export interface Option {
      * @defaultValue `true`
      */
     flip_y?: boolean;
+
+    /**
+     * テクセルを sRGB 色空間として格納するかどうか
+     *
+     * `true` の場合、シェーダでのサンプリング時に GPU ハードウェアによってリニア色空間へデコードされる (テクスチャフィルタリングもリニア空間で行われる)。
+     * カラーテクスチャ (ベースカラー・エミッシブなど) に指定し、法線マップやラフネスなどの非カラー (リニア) データには指定しない。
+     * 圧縮テクスチャは対応する sRGB の圧縮フォーマットで転送され、デバイスがその圧縮の sRGB に対応している必要がある。
+     * `usage=SIMPLETEXT` では無視される。
+     *
+     * @defaultValue `false`
+     */
+    srgb?: boolean;
 
     /**
      * `usage=COLOR` のときの色指定
@@ -266,28 +351,15 @@ export interface Option {
 }
 
 
-/**
- * テクスチャ生成パラメータ
- */
-interface TexGenParam {
-
-    format:     GLenum;
-    type:       GLenum;
-    mag_filter: GLenum;
-    min_filter: GLenum;
-    wrap_s:     GLenum;
-    wrap_t:     GLenum;
-
-}
-
-
 namespace Texture {
 
 /**
  * テクスチャ用途の型
  *
- * [[Texture.constructor]] で `opts.usage` パラメータに指定する値の型
+ * {@link Texture.constructor} で `opts.usage` パラメータに指定する値の型
  * である。
+ *
+ * @internal
  */
 export const enum Usage {
 
@@ -315,10 +387,19 @@ export const enum Usage {
      * アイコン
      */
     ICON = "@@_Usage.ICON",
-
 }
 
 } // namespace Texture
+
+
+/** `usage` ごとのサンプラの既定 */
+const USAGE_SAMPLERS: { readonly [usage in Texture.Usage]: SamplerState } = {
+    [Texture.Usage.GENERAL]:    SamplerState.TRILINEAR_REPEAT,
+    [Texture.Usage.COLOR]:      SamplerState.NEAREST_REPEAT,
+    [Texture.Usage.TEXT]:       SamplerState.LINEAR_CLAMP,
+    [Texture.Usage.SIMPLETEXT]: SamplerState.LINEAR_CLAMP,
+    [Texture.Usage.ICON]:       SamplerState.LINEAR_CLAMP,
+};
 
 
 export default Texture;

@@ -361,6 +361,36 @@ class Tile::Clipper : Base {
                 buffer_size += get_aligned<4>( NUM_TEXCOORD_COMPOS * sizeof( tc_elem_t ) * num_vertices_ );
             }
 
+            // CustomAttribute配列 (CA_ARRAY)
+            // Analyzer が境界検査済みでも、ここでも乗算桁あふれを拒否する
+            offset_ca_array_ = buffer_size;
+            if ( adata_.ca_array ) {
+                size_t ca_bytes = 0;
+                if ( checked_mul_size( adata_.ca_stride, num_vertices_, ca_bytes ) ) {
+                    has_ca_array_ = true;
+                    const auto stride_size = sizeof(uint32_t);
+                    offset_ca_array_ += stride_size;
+                    buffer_size += stride_size;
+                    buffer_size += get_aligned<4>( ca_bytes );
+                }
+            }
+
+            if ( adata_.load_feature_id_attribute ) {
+                offset_num_fid_entries_ = buffer_size;
+                buffer_size += sizeof(uint32_t);
+                size_t palette_bytes = 0;
+                size_t fid_idx_bytes = 0;
+                if ( adata_.num_fid_entries > 0 &&
+                     checked_mul_size( adata_.num_fid_entries, sizeof(uint32_t) * 2, palette_bytes ) &&
+                     checked_mul_size( num_triangles_, adata_.findex_size, fid_idx_bytes ) ) {
+                    has_fid_payload_ = true;
+                    offset_fid_palette_ = buffer_size;
+                    buffer_size += palette_bytes;
+                    offset_fid_indices_ = buffer_size;
+                    buffer_size += get_aligned<4>( fid_idx_bytes );
+                }
+            }
+
             // バッファを確保
             buffer_.resize( buffer_size );
         }
@@ -371,6 +401,12 @@ class Tile::Clipper : Base {
         void
         run()
         {
+            // CA_STRIDE: JS はメタデータの stride の合計と比べて食い違うタイルの CA を捨てる。
+            // タイル全体を返す経路 (Tile::clip) は元データのこの欄をそのまま渡すので、ここでも同じ値を書く
+            if ( has_ca_array_ ) {
+                *get_buffer_pointer<uint32_t>( offset_ca_array_ - sizeof( uint32_t ) ) = static_cast<uint32_t>( adata_.ca_stride );
+            }
+
             // buffer に頂点属性を設定
             set_vertices_A();
 
@@ -389,6 +425,16 @@ class Tile::Clipper : Base {
             else {
                 set_indices_A<uint32_t>();
                 set_indices_B<uint32_t>();
+            }
+
+            // fid設定
+            if ( adata_.load_feature_id_attribute ) {
+                if ( adata_.findex_size == sizeof( uint16_t ) ) {
+                    set_fid_indices<uint16_t>();
+                }
+                else {
+                    set_fid_indices<uint32_t>();
+                }
             }
 
             // 結果を返す
@@ -429,6 +475,14 @@ class Tile::Clipper : Base {
                                                                 old_index,
                                                                 offset_tc_array_,
                                                                 new_index );
+                }
+
+                // CA_ARRAY
+                if ( has_ca_array_ && adata_.load_custom_attribute ) {
+                    copy_custom_attribute_to_buffer( adata_.ca_array,
+                                                     old_index,
+                                                     offset_ca_array_,
+                                                     new_index );
                 }
             }
         }
@@ -472,6 +526,14 @@ class Tile::Clipper : Base {
                                                                            adata_.tc_array,
                                                                            offset_tc_array_,
                                                                            dst_vindex );
+                    }
+
+                    // CA_ARRAY
+                    if ( has_ca_array_ && adata_.load_custom_attribute ) {
+                        copy_custom_attribute_to_buffer( adata_.ca_array,
+                                                         triangle[0],
+                                                         offset_ca_array_,
+                                                         dst_vindex );
                     }
 
                     ++dst_vindex;
@@ -551,6 +613,20 @@ class Tile::Clipper : Base {
             }
         }
 
+        void
+        copy_custom_attribute_to_buffer( const ca_elem_t* src_array,
+                                         size_t           src_index,
+                                         size_t           dst_offset,
+                                         size_t           dst_index )
+        {
+            const auto src = src_array + adata_.ca_stride * src_index;
+            const auto dst = get_buffer_pointer<ca_elem_t>( dst_offset ) + adata_.ca_stride * dst_index;
+
+            for ( size_t ei = 0; ei < adata_.ca_stride; ++ei ) {
+                dst[ei] = src[ei];
+            }
+        }
+
 
         /** @brief 頂点属性を補間し buffer_ にコピー
          */
@@ -580,6 +656,43 @@ class Tile::Clipper : Base {
         }
 
 
+        template<typename FiType>
+        void
+        set_fid_indices()
+        {
+            auto buffer = get_buffer_pointer<uint32_t>( offset_num_fid_entries_ );
+
+            // NUM_FID_ENTRIES
+            buffer[0] = has_fid_payload_ ? adata_.num_fid_entries : 0;
+
+            if ( !has_fid_payload_ || adata_.num_fid_entries == 0 ) {
+                return;
+            }
+
+            // FID_PALETTE
+            const size_t palette_size = adata_.num_fid_entries * 2 * sizeof(uint32_t);
+            memcpy( &buffer[1], &adata_.fid_palette[0], palette_size );
+
+            auto src_fid_indices = static_cast<const FiType*>( adata_.fid_indices );
+            auto dst_fid_indices = get_buffer_pointer<FiType>( offset_fid_indices_ );
+
+            size_t num_triangle_a = clipper_.tri_indices_A_.size() / NUM_TRI_CORNERS;
+            for ( size_t tid = 0; tid < num_triangle_a; ++tid ) {
+                const size_t old_tid = clipper_.tid_map_A_.at( tid );
+                dst_fid_indices[tid] = src_fid_indices[old_tid];
+            }
+
+            size_t tid_b = num_triangle_a;
+            for ( const auto& polygon : clipper_.polygons_B_ ) {
+                const auto old_tid = polygon.tid();
+                for ( size_t i = 0; i < polygon.num_triangles(); ++i ) {
+                    dst_fid_indices[tid_b] = src_fid_indices[old_tid];
+                    ++tid_b;
+                }
+            }
+        }
+
+
       private:
         const Clipper& clipper_;
         const Analyzer&  adata_;
@@ -592,6 +705,12 @@ class Tile::Clipper : Base {
         size_t offset_triangles_;
         size_t offset_n_array_;
         size_t offset_tc_array_;
+        size_t offset_ca_array_;
+        size_t offset_num_fid_entries_;
+        size_t offset_fid_palette_;
+        size_t offset_fid_indices_;
+        bool has_ca_array_ = false;
+        bool has_fid_payload_ = false;
 
         std::vector<byte_t> buffer_;
 
@@ -628,26 +747,38 @@ class Tile::Clipper : Base {
      *
      *  @tparam ViType  旧データの頂点インデックス型
      *  @tparam TiType  旧データの三角形インデックス型
+     *
+     *  @return tblock_table の値が三角形の範囲に収まるとき true
      */
     template<typename ViType,
              typename TiType>
-    void
+    bool
     collect_polygons()
     {
         for ( const auto& bindex : bcollect_.collected_tblocks ) {
-            assert( bcollect_.num_tblocks >= 1 );
+            if ( bindex >= bcollect_.num_tblocks ) {
+                return false;
+            }
 
             const size_t b_tid = get_tblock_table_item<TiType>( bindex );
             const size_t e_tid = (bindex == bcollect_.num_tblocks - 1) ?
                                  adata_.num_triangles :
                                  get_tblock_table_item<TiType>( bindex + 1 );
 
-            assert( b_tid < e_tid );
+            // tblock_table は非減少で num_triangles 以下でなければならない。
+            // 降順の値を許すと tid != e_tid が成立し続けて triangles を読み過ぎる
+            if ( b_tid > e_tid || e_tid > adata_.num_triangles ) {
+                return false;
+            }
 
             for ( size_t tid = b_tid; tid != e_tid; ++tid ) {
-                add_triangle<ViType>( tid );
+                if ( !add_triangle<ViType>( tid ) ) {
+                    return false;
+                }
             }
         }
+
+        return true;
     }
 
 
@@ -688,15 +819,30 @@ class Tile::Clipper : Base {
      *  @tparam ViType  旧データの頂点インデックス型
      *
      *  @param tid  三角形インデックス
+     *
+     *  @return 3 頂点すべての索引が adata_.num_vertices 未満のとき true
      */
     template<typename ViType>
-    void
+    bool
     add_triangle( size_t tid )
     {
         const Triangle triangle = get_triangle<ViType>( tid );
 
+        // is_inside/is_outside は old_index のまま adata_.positions を読むため、
+        // 範囲外だと無関係なヒープを読んで出力頂点に混ぜてしまう (隣接ヒープの情報漏えい)。
+        for ( const auto& old_index : triangle.ref_corners() ) {
+            if ( old_index >= adata_.num_vertices ) {
+                return false;
+            }
+        }
+
         if ( is_inside( triangle ) ) {
             // triangle は完全に clip_rect_ の内側
+            // 読むのは feature ID を出すときだけ (set_fid_indices)。既定の設定で三角形ごとに確保しない
+            if ( adata_.load_feature_id_attribute ) {
+                tid_map_A_.push_back( tid );
+            }
+
             for ( const auto& old_index : triangle.ref_corners() ) {
                 tri_indices_A_.emplace_back( index_map_A_.new_index( old_index ) );
             }
@@ -711,6 +857,8 @@ class Tile::Clipper : Base {
                 add_clipped_polygon( triangle, tid );
             }
         }
+
+        return true;
     }
 
 
@@ -848,6 +996,7 @@ class Tile::Clipper : Base {
     // クリッピングなし部分の情報
     IndexHashMap          index_map_A_;  // 旧頂点索引 <-> 新頂点索引
     std::vector<size_t> tri_indices_A_;  // 新頂点索引による三角形リスト
+    std::vector<size_t> tid_map_A_; // 新tid -> 旧tid (新tid は tri_indices_A_ の三角形番号なので 0 から連続)
 
     // クリッピングあり部分の情報
     std::vector<Polygon> polygons_B_;  // 重心座標で表現した凸多角形

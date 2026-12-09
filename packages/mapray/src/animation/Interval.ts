@@ -229,7 +229,7 @@ class Interval
      *
      * @return 共通時刻区間
      *
-     * @see [[Interval.getIntersection]]
+     * @see {@link Interval.getIntersection}
      */
     hasIntersection( rhs: Interval ): boolean
     {
@@ -297,7 +297,7 @@ class Interval
      *
      * @return 共通時刻区間
      *
-     * @see [[Interval.hasIntersection]]
+     * @see {@link Interval.hasIntersection}
      */
     getIntersection( rhs: Interval ): Interval
     {

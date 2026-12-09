@@ -10,28 +10,42 @@
     "geospatial",
     "globe"
   ],
+  "engines": {
+    "node": ">=22.22.2"
+  },
   "scripts": {
     "build": "run-s mapray ui css doc",
     "build-devel": "run-s mapray-devel ui-devel css doc-devel",
+    "clean": "run-p mapray-clean ui-clean doc-clean doc-devel-clean",
     "mapray": "yarn workspace @mapray/mapray-js build-min",
     "mapray-devel": "yarn workspace @mapray/mapray-js build-devel",
     "mapray-watch": "yarn workspace @mapray/mapray-js build-watch",
+    "mapray-clean": "yarn workspace @mapray/mapray-js clean",
     "ui": "yarn workspace @mapray/ui build-min",
     "ui-devel": "yarn workspace @mapray/ui build-devel",
     "ui-watch": "yarn workspace @mapray/ui build-watch",
+    "ui-clean": "yarn workspace @mapray/ui clean",
     "css": "yarn workspace @mapray/ui css",
     "doc": "typedoc --validation.invalidLink --sort alphabetical --tsconfig tsconfig.json",
     "doc-watch": "typedoc --validation.invalidLink --sort alphabetical --tsconfig tsconfig.json --watch",
+    "doc-clean": "del-cli doc/typedoc",
     "doc-devel": "typedoc --validation.invalidLink --sort alphabetical --tsconfig tsconfig-devel.json",
     "doc-devel-watch": "typedoc --validation.invalidLink --sort alphabetical --tsconfig tsconfig-devel.json --watch",
+    "doc-devel-clean": "del-cli doc/typedoc-devel",
+    "doc-mk": "typedoc --validation.invalidLink --sort alphabetical --tsconfig tsconfig-api-mk.json",
+    "vendor:draco": "yarn workspace @mapray/mapray-js vendor:draco",
+    "vendor:meshopt": "yarn workspace @mapray/mapray-js vendor:meshopt",
+    "vendor:basis": "yarn workspace @mapray/mapray-js vendor:basis",
+    "doc-check": "run-s --continue-on-error doc-check:*",
+    "doc-check:legacy": "node scripts/check-legacy-links.mjs",
+    "doc-check:doc": "typedoc --sort alphabetical --tsconfig tsconfig.json --treatValidationWarningsAsErrors --validation.notExported false --emit none",
+    "doc-check:devel": "typedoc --sort alphabetical --tsconfig tsconfig-devel.json --treatValidationWarningsAsErrors --validation.notExported false --emit none",
+    "doc-check:mk": "typedoc --sort alphabetical --tsconfig tsconfig-api-mk.json --treatValidationWarningsAsErrors --validation.notExported false --emit none",
     "lint": "run-s lint-mapray lint-ui",
     "lint-mapray": "yarn workspace @mapray/mapray-js lint",
     "lint-ui": "yarn workspace @mapray/ui lint",
-    "test": "run-s test-expression test-browser",
-    "test-expression": "yarn workspace @mapray/mapray-js test",
-    "test-browser": "yarn --cwd browser-test test",
-    "test-browser-setup": "yarn --cwd browser-test install && yarn --cwd browser-test setup",
-    "test-browser-make-image": "yarn --cwd browser-test install && yarn --cwd browser-test make-image"
+    "test": "run-s test:unit",
+    "test:unit": "yarn workspace @mapray/mapray-js test"
   },
   "contributors": [
     {
@@ -56,9 +70,25 @@
     },
     {
       "name": "m-watakabe"
+    },
+    {
+      "name": "Taishin Shimada",
+      "url": "https://github.com/tsim22"
+    },
+    {
+      "name": "Yusuke Yanaka",
+      "url": "https://github.com/yanakayus"
+    },
+    {
+      "name": "Naoki Kato",
+      "url": "https://github.com/Naoki-Kato"
+    },
+    {
+      "name": "lyuantzu",
+      "url": "https://github.com/lyuantzu"
     }
   ],
-  "license": "Apache-2.0",
+  "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
     "url": "https://github.com/sony/mapray-js.git"
@@ -72,8 +102,10 @@
     "packages/*"
   ],
   "devDependencies": {
-    "npm-run-all": "^4.1.5",
+    "del-cli": "^6.0.0",
+    "npm-run-all2": "^9.0.3",
     "typedoc": "0.25.8"
   },
-  "dependencies": {}
+  "dependencies": {},
+  "packageManager": "yarn@1.22.22+sha512.a6b2f7906b721bba3d67d4aff083df04dad64c399707841b7acf00f6b133b7ac24255f2652fa22ae3534329dc6180534e98d17432037ff6fd140556e2bb3137e"
 }

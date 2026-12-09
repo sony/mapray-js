@@ -2,17 +2,21 @@ import ImageProvider from "./ImageProvider";
 import EmptyImageProvider from "./EmptyImageProvider";
 import TileTexture from "./TileTexture";
 import GeoMath, { Vector3 } from "./GeoMath";
+import GeoRegion from "./GeoRegion";
 import GLEnv from "./GLEnv";
 import Dom from "./util/Dom";
-import type { PoleInfo } from "./Viewer";
+import type * as ViewerDefs from "./ViewerDefs";
 import { GLOBE_BELT_LOWER_Y, GLOBE_BELT_UPPER_Y } from "./Globe";
 import { cfa_assert } from "./util/assertion";
+import GpuTexture from "./gpu/GpuTexture";
+import SamplerState from "./gpu/SamplerState";
+import TextureFormat from "./gpu/TextureFormat";
 
 
 /**
  * タイルテクスチャの管理
  *
- * @see [[TileTexture]]
+ * @see {@link TileTexture}
  */
 class TileTextureCache {
 
@@ -68,9 +72,11 @@ class TileTextureCache {
     private _belt_upper_y: number;
 
     /**
-     * すべての [[Belt]] インスタンス
+     * すべての {@link Belt} インスタンス
      */
     private readonly _belts: Belt[];
+
+    public readonly is_heightmap: boolean;
 
 
     /**
@@ -94,11 +100,23 @@ class TileTextureCache {
         this._belt_lower_y = pole_enabled ? GLOBE_BELT_LOWER_Y : 0;
         this._belt_upper_y = pole_enabled ? GLOBE_BELT_UPPER_Y : 0;
 
+        this.is_heightmap = options?.is_heightmap ?? false;
+
         this._belts = [];
 
         for ( let y = this._belt_lower_y; y <= this._belt_upper_y; ++y ) {
             this._belts.push( new Belt( this, y ) );
         }
+    }
+
+
+    /**
+     * 地図画像・極の画像のプロバイダのどれかが初期化中かを返す
+     * @internal
+     */
+    isInitializing(): boolean
+    {
+        return this._main_provider.isInitializing() || !!this._npole_provider?.isInitializing() || !!this._spole_provider?.isInitializing();
     }
 
 
@@ -139,7 +157,7 @@ class TileTextureCache {
      *
      * @param pole_info Pole情報
      */
-    async setPole( pole_info: PoleInfo ): Promise<void>
+    async setPole( pole_info: ViewerDefs.PoleInfo ): Promise<void>
     {
         this._npole_color = pole_info.north_color ?? DEFAULT_NPOLE_COLOR;
         this._spole_color = pole_info.south_color ?? DEFAULT_SPOLE_COLOR;
@@ -222,19 +240,20 @@ class TileTextureCache {
 
 
     /**
-     * リクエスト待ちのタイルの個数を取得
+     * レスポンス待ちのリクエスト数を取得
      *
-     * @return リクエスト待ちのタイルの個数
+     * @return  レスポンス待ちのリクエスト数
+     * @internal
      */
-    getNumWaitingRequests(): number
+    getNumRequested(): number
     {
-        let num_requests = 0;
+        let num_requested = 0;
 
         for ( const belt of this._belts ) {
-            num_requests += belt.getNumWaitingRequests();
+            num_requested += belt.getNumRequested();
         }
 
-        return num_requests;
+        return num_requested;
     }
 
 
@@ -292,7 +311,53 @@ class TileTextureCache {
         }
     }
 
+
+    /**
+     * タイル画像のサンプラーの状態
+     *
+     * 標高タイルは補間しない。画像タイルは線形でサンプリングし、異方性フィルタはミップが無くても掛ける。
+     *
+     * @param option - タイルの種類
+     *
+     * @internal
+     */
+    static samplerStateFor( option: TileTextureCache.SamplerOption ): SamplerState
+    {
+        if ( option.heightmap ) {
+            return SamplerState.NEAREST_CLAMP;
+        }
+        return new SamplerState( {
+            mag_filter:     SamplerState.Filter.LINEAR,
+            min_filter:     SamplerState.Filter.LINEAR,
+            mip_filter:     option.mipmap ? SamplerState.MipFilter.LINEAR : SamplerState.MipFilter.NONE,
+            max_anisotropy: Math.max( option.max_anisotropy, 1 ),
+        } );
+    }
+
 }
+
+
+namespace TileTextureCache {
+
+/**
+ * {@link TileTextureCache.samplerStateFor} のオプション
+ *
+ * @internal
+ */
+export interface SamplerOption {
+
+    /** 標高タイルか */
+    heightmap: boolean;
+
+    /** ミップを作るか */
+    mipmap: boolean;
+
+    /** 異方性フィルタの上限 (0 は使わない) */
+    max_anisotropy: number;
+
+}
+
+} // namespace TileTextureCache
 
 
 const DEFAULT_NPOLE_COLOR = GeoMath.createVector3( [0.8, 0.8, 0.8] );
@@ -302,16 +367,18 @@ const DEFAULT_SPOLE_COLOR = GeoMath.createVector3( [0.8, 0.8, 0.8] );
 /**
  * 生成オプションの型
  *
- * @see [[TileTextureCache.constructor]]
+ * @see {@link TileTextureCache.constructor}
  */
 export interface Option {
 
     /**
      * 極地情報
      *
-     * @defaultValue [[Viewer.PoleOption]] の既定値
+     * @defaultValue {@link Viewer.PoleOption} の既定値
      */
-    pole_info?: PoleInfo;
+    pole_info?: ViewerDefs.PoleInfo;
+
+    is_heightmap?: boolean;
 
 }
 
@@ -319,7 +386,7 @@ export interface Option {
 /**
  * 画像タイルのベルト単位の管理
  *
- * @see [[TileTextureCache]], [[TileTexture]]
+ * @see {@link TileTextureCache}, {@link TileTexture}
  */
 class Belt {
 
@@ -338,6 +405,8 @@ class Belt {
         this._min_image_z = 0;
         this._max_image_z = 0;
         this._image_zbias = 0;
+        this._bounds      = WHOLE_REGION;
+        this._is_heightmap = owner.is_heightmap;
 
         // キャッシュを初期化
         this._croot = new CacheNode();
@@ -350,22 +419,10 @@ class Belt {
         this._upper_bound   = 1.2;  // >= lower_bound
 
         // リクエスト制御変数
-        this._num_requesteds = 0;   // 現在の REQUESTED 状態のノード数
-        this._max_requesteds = 75;  // 最大 REQUESTED ノード数
-        this._new_requesteds = [];  // 新規リクエストのリスト
+        this._num_requested = 0;   // 現在の REQUESTED 状態のノード数
+        this._max_requested = 75;  // 最大 REQUESTED ノード数
+        this._new_requested = [];  // 新規リクエストのリスト
 
-        // WebGL 関連
-        const gl = glenv.context;
-
-        const aniso_ext = glenv.EXT_texture_filter_anisotropic;
-        if ( aniso_ext ) {
-            this._aniso_ext = aniso_ext;
-            this._max_aniso = gl.getParameter( aniso_ext.MAX_TEXTURE_MAX_ANISOTROPY_EXT );
-        }
-        else {
-            this._aniso_ext = null;
-            this._max_aniso = 0;
-        }
         this._use_mipmap = false;
     }
 
@@ -397,6 +454,7 @@ class Belt {
         const range = info.zoom_level_range;
         this._min_image_z = range.min;
         this._max_image_z = range.max;
+        this._bounds      = info.bounds;
         this._image_zbias = GeoMath.maprayLog2( 2 * Math.PI / info.image_size );
 
         if ( !( this._provider instanceof EmptyImageProvider ) ) {
@@ -419,9 +477,10 @@ class Belt {
     dispose(): void
     {
         new NodeCanceller( this, this._croot, true );  // リクエストを取り消す
+        this._new_requested.length = 0;
         this._croot = new CacheNode();           // 取り消したノードは使えないので、単純にすべて捨てる
         this._max_accesses = 0;
-        cfa_assert( this._num_requesteds === 0 );
+        cfa_assert( this._num_requested === 0 );
     }
 
 
@@ -433,6 +492,7 @@ class Belt {
     async setProvider( owner: TileTextureCache, provider: ImageProvider ): Promise<void>
     {
         new NodeReplacer( this, this._croot );
+        this._new_requested.length = 0;
 
         try {
             await this._setProviderInner( new EmptyImageProvider() );
@@ -467,20 +527,29 @@ class Belt {
 
 
     /**
+     * @return タイル領域
+     */
+    getBounds(): GeoRegion
+    {
+        return this._bounds;
+    }
+
+
+    /**
      * リクエスト待ちのタイルの個数を取得
      *
      * @return リクエスト待ちのタイルの個数
      */
-    getNumWaitingRequests(): number
+    getNumRequested(): number
     {
-        return this._num_requesteds;
+        return this._num_requested;
     }
 
 
     /**
      * 先祖タイルテクスチャを検索
      *
-     * 基本的に [[TileTextureCache.findNearestAncestors]] と同じ仕様で
+     * 基本的に {@link TileTextureCache.findNearestAncestors} と同じ仕様で
      * ある。
      *
      * ただしズームレベル `z` の代わりに 2 の `z` 乗である `z_pot` が
@@ -552,7 +621,7 @@ class Belt {
                     // 新規リクエスト
                     node.state     = NodeState.REQUESTED;
                     node.req_power = req_power !== -1 ? req_power : zlimit - depth;
-                    this._new_requesteds.push( [node, depth, Math.floor( x * scale ), Math.floor( y * scale )] );
+                    this._new_requested.push( [node, depth, Math.floor( x * scale ), Math.floor( y * scale )] );
                 }
                 else if ( node.state === NodeState.REQUESTED ) {
                     // 要求度を更新
@@ -588,7 +657,7 @@ class Belt {
                 // 新規リクエスト
                 node.state     = NodeState.REQUESTED;
                 node.req_power = req_power !== -1 ? req_power : zlimit - depth;
-                this._new_requesteds.push( [node, depth, Math.floor( x * scale ), Math.floor( y * scale )] );
+                this._new_requested.push( [node, depth, Math.floor( x * scale ), Math.floor( y * scale )] );
             }
             else if ( node.state === NodeState.REQUESTED ) {
                 // 要求度を更新
@@ -609,7 +678,7 @@ class Belt {
                     // 新規リクエスト
                     node.state     = NodeState.REQUESTED;
                     node.req_power = req_power !== -1 ? req_power : zlimit - depth;
-                    this._new_requesteds.push( [node, depth, Math.floor( x * scale ), Math.floor( y * scale )] );
+                    this._new_requested.push( [node, depth, Math.floor( x * scale ), Math.floor( y * scale )] );
                 }
                 else if ( node.state === NodeState.REQUESTED ) {
                     // 要求度を更新
@@ -649,9 +718,7 @@ class Belt {
         cfa_assert( tex_hi === null || (tex_hi.data instanceof TileTexture) );
         cfa_assert( tex_lo === null || (tex_lo.data instanceof TileTexture) );
 
-        // @ts-ignore - CFA で判断できない?
         result[0] = (tex_hi !== null) ? tex_hi.data : null;
-        // @ts-ignore
         result[1] = (tex_lo !== null) ? tex_lo.data : null;
 
         return result;
@@ -683,10 +750,10 @@ class Belt {
     private _performNewRequests(): void
     {
         // リクエスト数
-        const num_requests = Math.min( this._max_requesteds - this._num_requesteds, this._new_requesteds.length );
+        const num_requests = Math.min( this._max_requested - this._num_requested, this._new_requested.length );
 
         // 基準に基づき、新規リクエストを前半 (num_requests 個) と後半に分割
-        this._new_requesteds.sort( function( a, b ) {
+        this._new_requested.sort( function( a, b ) {
             const anode = a[0];
             const bnode = b[0];
             return bnode.req_power - anode.req_power;
@@ -694,19 +761,19 @@ class Belt {
 
         // リクエストを実行
         var self = this;
-        this._new_requesteds.slice( 0, num_requests ).forEach( function( req ) {
+        this._new_requested.slice( 0, num_requests ).forEach( function( req ) {
             const [node, z, x, y] = req;
             self._requestTileTexture( z, x, y, node );
         } );
 
         // リクエストしなかったノードを空に戻す
-        this._new_requesteds.slice( num_requests ).forEach( function( req ) {
+        this._new_requested.slice( num_requests ).forEach( function( req ) {
             const node = req[0];
             node.state = NodeState.NEED_REQUEST;
         } );
 
         // 新規リクエストのリストをクリア
-        this._new_requesteds.length = 0;
+        this._new_requested.length = 0;
     }
 
 
@@ -723,35 +790,56 @@ class Belt {
                                  y: number,
                                  node: CacheNode ): Promise<void>
     {
+        const bounds = this._bounds;
+        if ( !bounds.is_whole ) {
+            const pow = Math.pow( 2, 1 - z ); // @ToDo: merge
+            const lon_min = ( x         * pow - 1 ) * 180;
+            const lon_max = ( ( x + 1 ) * pow - 1 ) * 180;
+            const lat_min = GeoMath.gudermannian( ( 1 - ( y + 1 ) * pow ) * Math.PI ) * 180 / Math.PI;
+            const lat_max = GeoMath.gudermannian( ( 1 - y         * pow ) * Math.PI ) * 180 / Math.PI;
+            if ( !bounds.intersects( [lon_min, lat_min, lon_max, lat_max] ) ) {
+                node.data  = null;
+                node.state = NodeState.FAILED;
+                return;
+            }
+        }
+
         const abortController = new AbortController();
         const request = this._provider.requestTile( z, x, y, { signal: abortController.signal } );
 
         node.abort_ctl = abortController;
 
-        ++this._num_requesteds;
+        ++this._num_requested;
+
+        const current = () => node.abort_ctl === abortController;
 
         try {
             const image = await request;
 
             const error = (
                 node.state !== NodeState.REQUESTED ||
-                abortController !== node.abort_ctl ||
+                !current() ||
                 !image
             );
 
             if ( error ) throw null;
 
             if ( node.data ) {
-                node.data.dispose( this._glenv.context );
+                node.data.dispose();
             }
             node.data  = new TileTexture( z, x, y, this._createTexture( image ) );
             node.state = NodeState.LOADED;
         }
         catch ( error ) {
-            node.data  = null;
-            node.state = NodeState.FAILED;
+            if ( current() ) {
+                node.data  = null;
+                node.state = NodeState.FAILED;
+            }
         }
-        --this._num_requesteds;
+        if ( current() ) {
+            node.abort_ctl = null;
+            --this._num_requested;
+        }
     }
 
 
@@ -762,55 +850,43 @@ class Belt {
      */
     cancelTileTexture( node: CacheNode ): void
     {
-        if ( node.abort_ctl ) node.abort_ctl.abort();
-        --this._num_requesteds;
+        if ( node.abort_ctl ) {
+            node.abort_ctl.abort();
+            node.abort_ctl = null;
+            --this._num_requested;
+        }
     }
 
 
     /**
      * テクスチャを生成
      *
-     * WebGL ステートの変更
-     *
-     * - `TEXTURE_2D_BINDING`  -> `null`
-     * - `UNPACK_FLIP_Y_WEBGL` -> `false`
-     *
      * @param image - 元画像
      *
      * @return 生成されたテクスチャ
      */
-    private _createTexture( image: TexImageSource ): WebGLTexture
+    private _createTexture( image: TexImageSource ): GpuTexture
     {
-        const        gl = this._glenv.context;
-        const aniso_ext = this._aniso_ext;
-
-        const  target = gl.TEXTURE_2D;
-        const texture = gl.createTexture();
-
-        if ( texture === null ) {
-            throw new Error( "failed to gl.createTexture()" );
-        }
-
-        gl.bindTexture( target, texture );
-
-        gl.pixelStorei( gl.UNPACK_FLIP_Y_WEBGL, true );
-        gl.texImage2D( target, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image );
-        gl.pixelStorei( gl.UNPACK_FLIP_Y_WEBGL, false );
-
-        if ( this._use_mipmap ) {
-            gl.generateMipmap( target );
-        }
-
-        gl.texParameteri( target, gl.TEXTURE_MAG_FILTER, gl.LINEAR );
-        gl.texParameteri( target, gl.TEXTURE_MIN_FILTER, this._use_mipmap ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR );
-        gl.texParameteri( target, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE );
-        gl.texParameteri( target, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE );
-
-        if ( aniso_ext ) {
-            gl.texParameterf( gl.TEXTURE_2D, aniso_ext.TEXTURE_MAX_ANISOTROPY_EXT, this._max_aniso );
-        }
-
-        gl.bindTexture( target, null );
+        // WebGPU のデバイスは Viewer の構築より後に付くので、構築子ではなくここで上限を読む
+        const device  = this._glenv.device;
+        const sampler = TileTextureCache.samplerStateFor( {
+            heightmap:      this._is_heightmap,
+            mipmap:         this._use_mipmap,
+            max_anisotropy: device.limits.max_anisotropy,
+        } );
+        const [ width, height ] = GpuTexture.sizeOf( image );
+        const texture = device.createTexture( {
+            width,
+            height,
+            format:          TextureFormat.Format.RGBA8,
+            mip_level_count: this._use_mipmap ? GpuTexture.mipLevelCount( width, height ) : 1,
+            usage:           { render_target: this._use_mipmap },
+            sampler,
+        } );
+        // WebGL2 は ImageBitmap に UNPACK_FLIP_Y_WEBGL を効かせない。アプリが ImageBitmap を返したときの向きを変えない
+        const is_bitmap = typeof ImageBitmap !== "undefined" && image instanceof ImageBitmap;
+        texture.writeImage( image, { flip_y: !is_bitmap } );
+        texture.generateMipmaps();
 
         return texture;
     }
@@ -840,8 +916,6 @@ class Belt {
 
 
         // 後半のノードを削除
-        const gl = this._glenv.context;
-
         const force_keep_level = ( this._min_image_z <= 1 ) ? this._min_image_z : -1;
 
         collector.nodes.slice( num_nodes ).forEach( node => {
@@ -849,7 +923,7 @@ class Belt {
                 if ( node.data.z === force_keep_level ) {
                     return;
                 }
-                node.data.dispose( gl );
+                node.data.dispose();
             }
             node.state = NodeState.NEED_REQUEST;
             node.data  = null;
@@ -869,6 +943,7 @@ class Belt {
     private _min_image_z: number;
     private _max_image_z: number;
     private _image_zbias: number;
+    private _bounds: GeoRegion;
 
     private _croot: CacheNode;
     private _max_accesses: number;
@@ -876,18 +951,21 @@ class Belt {
     private _frame_counter: number;
     private readonly _lower_bound: number;
     private readonly _upper_bound: number;
-    private          _num_requesteds: number;
-    private readonly _max_requesteds: number;
-    private readonly _new_requesteds: NewRequest[];
+    private          _num_requested: number;
+    private readonly _max_requested: number;
+    private readonly _new_requested: NewRequest[];
 
-    private readonly _aniso_ext: EXT_texture_filter_anisotropic | null;
-    private readonly _max_aniso: number;
     private readonly _use_mipmap: boolean;
 
+    private readonly _is_heightmap: boolean;
 
     private static readonly _findNearestAncestors_result: [hi: FTile, lo: FTile] = [null, null];
 
 }
+
+
+const WHOLE_REGION = new GeoRegion();
+WHOLE_REGION.setWholeRegion();
 
 
 /**
@@ -897,7 +975,7 @@ type FTile = TileTexture | null;
 
 
 /**
- * [[TileTextureCache._new_requesteds]] の要素の型
+ * {@link TileTextureCache._new_requested} の要素の型
  */
 type NewRequest = [node: CacheNode, z: number, x: number, y: number];
 
@@ -1027,6 +1105,12 @@ class NodeCounter {
                 ++this.num_accesses;
             }
         }
+        else if ( node.state === NodeState.FAILED ) {
+            if ( isAccessed ) {
+                // we need to count here because we need to know the tile is not accessible.
+                ++this.num_accesses;
+            }
+        }
 
         if ( isAccessed ) {
             // アクセスフレームを更新
@@ -1146,7 +1230,7 @@ class NodeCanceller {
                 this._belt.cancelTileTexture( node );
             }
             if ( node.data ) {
-                node.data.dispose( this._belt._glenv.context );
+                node.data.dispose();
                 node.data = null;
             }
             node.state = NodeState.NEED_REQUEST;

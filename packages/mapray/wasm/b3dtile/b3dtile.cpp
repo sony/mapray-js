@@ -62,9 +62,11 @@ tile_clip( const Tile* tile,
            wasm_f32_t     x,
            wasm_f32_t     y,
            wasm_f32_t     z,
-           wasm_f32_t  size )
+           wasm_f32_t  size,
+           wasm_boolean_t load_custom_attribute,
+           wasm_boolean_t load_feature_id_attribute )
 {
-    tile->clip( x, y, z, size );
+    tile->clip( x, y, z, size, load_custom_attribute, load_feature_id_attribute );
 }
 
 

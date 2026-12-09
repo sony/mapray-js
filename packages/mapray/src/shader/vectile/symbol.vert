@@ -2,15 +2,15 @@
  * SymbolLayer のシンボル (頂点シェーダ)
  */
 
-attribute vec3 a_offset;      // 頂点変位 (X,Y: スクリーン座標系, Z: 深度係数)
-attribute vec2 a_texcoord;    // テクスチャ座標
+in vec3 a_offset;      // 頂点変位 (X,Y: スクリーン座標系, Z: 深度係数)
+in vec2 a_texcoord;    // テクスチャ座標
 
 uniform vec3 u_position;      // 頂点位置 (モデル座標系)
 uniform mat4 u_obj_to_view;   // モデル座標系からビュー座標系への変換
 uniform mat4 u_view_to_clip;  // ビュー座標系からクリップ座標系への変換
 uniform vec3 u_sparam;        // 画面パラメータ: {2/w, 2/h, pixel_step}
 
-varying vec2 v_texcoord;      // シンボルのテクスチャ座標
+out vec2 v_texcoord;      // シンボルのテクスチャ座標
 
 void
 main()

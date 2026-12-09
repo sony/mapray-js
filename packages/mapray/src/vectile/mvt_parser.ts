@@ -163,7 +163,7 @@ const enum Feature_FID {
  * レイヤー名が `name` のレイヤーを読み込むときは `true` を返し、
  * 読み込まないとき `false` を返す。
  *
- * この型の関数は [[parseTile]] 関数の `layer_filter` オプションに指定
+ * この型の関数は {@link parseTile} 関数の `layer_filter` オプションに指定
  * することができる。
  *
  * @param name - レイヤー名
@@ -341,7 +341,7 @@ class FeatureParser implements Feature {
     constructor( parser: ProtoParser )
     {
         // フィールドのデフォルト値を設定
-        this.id   = 0;
+        this.id   = -1;
         this.type = GeomType.UNKNOWN;
         let tags:     number[] = [];
         let geometry: number[] = [];

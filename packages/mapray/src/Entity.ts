@@ -1,16 +1,18 @@
 import AltitudeMode from "./AltitudeMode";
 import EasyBindingBlock from "./animation/EasyBindingBlock";
-import BindingBlock from "./animation/BindingBlock";
 import Scene from "./Scene";
 import ModelContainer from "./ModelContainer";
 import RenderStage from "./RenderStage";
+import type FlakeMesh from "./FlakeMesh";
 import Mesh from "./Mesh";
-import Globe from "./Globe";
 import GeoRegion from "./GeoRegion";
 import Primitive from "./Primitive";
 import EntityRegion from "./EntityRegion";
-import EntityMaterial from "./EntityMaterial";
 import { Area } from "./AreaUtil";
+import { DemSamplerProvider } from "./DemSampler";
+import { Attributions } from "./Attribution";
+import { MaprayError, LogCode, LogLevel, LogSource, describeValue } from "./MaprayError";
+import { guardRenderValue } from "./RenderValueGuard";
 
 
 /**
@@ -32,11 +34,6 @@ abstract class Entity {
     protected _altitude_mode: AltitudeMode = AltitudeMode.ABSOLUTE;
 
     /**
-     * 再生成が必要であることを示すフラグ
-     */
-    protected _need_to_create_regions: boolean = false;
-
-    /**
      * 今のところ Entity (基底クラス) 自体のアニメーション可能パラメータと
      * 子孫は存在しないので animation には何も追加しない
      */
@@ -55,7 +52,24 @@ abstract class Entity {
     /** アンカーモード */
     protected _anchor_mode: boolean = false;
 
-    
+    /** z-index (アンカーモード時の前後判定) */
+    private _z_index: number = 0;
+
+
+    protected _render_type: Entity.RenderType = Entity.RenderType.NORMAL;
+
+    protected _bake_target: Entity.BakeTarget = Entity.BakeTarget.GROUND_AND_STRUCTURE;
+
+    protected _stencil_flag: boolean = false;
+
+    /** 描画に使えない値をログに出した subject。値が描画に使えるようになったら外す */
+    private _reported_render_values?: Set<string>;
+
+    private _is_attached: boolean;
+
+    protected _attributions?: Attributions = undefined;
+
+
     /**
      * インスタンス生成後に、それを scene に追加することができる。
      *
@@ -72,6 +86,8 @@ abstract class Entity {
         if ( opts && opts.json ) {
             this._setupEntityByJson( opts.json );
         }
+
+        this._is_attached = false;
     }
 
 
@@ -94,45 +110,59 @@ abstract class Entity {
     /**
      * アンカーモード。
      *
-     * 隠面処理により本来表示されない状況であっても、何らかの描画を行い位置や角度を確認でき、マウスピック可能となるようにする描画モード。
-     * 現在は、{@link mapray.ModelEntity}のみサポートされ、隠面処理により表示されない部分が半透明で描画される。
+     * 隠面処理で本来隠れる場合でも最前面に描画し、マウスピックも可能にする描画モード。
+     * 現在は、隠面処理で本来隠れる部分を半透明で描画する。
      *
-     * このプロパティを有効にする場合は、下記の問題点に注意する必要があります。
-     * - 透明・半透明モデルに適用することは想定されていません。透明・半透明モデルに対してこのプロパティを有効にすると表示が乱れる可能性があります。
-     * - アンカーモードのエンティティどうしの前後判定はzソートにより実装されており、ピクセル単位の前後判定は行われません。
-     * @internal
+     * このプロパティを有効にする場合は、次の点に注意する必要がある。
+     * - 透明・半透明のモデルへの適用は想定していない。有効にすると表示が乱れる可能性がある。
+     * - アンカーモードのエンティティどうしの前後判定は Z ソートで行い、ピクセル単位では判定しない。
+     *
+     * 本機能は実験的な機能であり、将来のバージョンで代替手段の提供とともに削除される予定である。
+     * @experimental
      */
     get anchor_mode(): boolean { return this._anchor_mode; }
 
     /**
      * アンカーモードを設定。
+     *
+     * 本機能は実験的な機能であり、将来のバージョンで代替手段の提供とともに削除される予定である。
      * @see {@link mapray.Entity.anchor_mode}
-     * @param anchor_mode
-     * @internal
+     * @param anchor_mode  アンカーモードを有効にするかどうか
+     * @experimental
      */
     setAnchorMode( anchor_mode: boolean )
     {
         this._anchor_mode = anchor_mode;
     }
- 
+
+
+    /**
+     * Z-Index
+     * 大きいほど手前に表示される。（アンカーモード時のみ有効）
+     * @internal
+     */
+    get z_index(): number { return this._z_index; }
+
+
+    /**
+     * Z-Index を設定。
+     *
+     * 大きいほど手前に表示される。アンカーモードのときのみ有効。
+     *
+     * 本機能は実験的な機能であり、将来のバージョンで代替手段の提供とともに削除される予定である。
+     * @see {@link mapray.Entity.anchor_mode}
+     * @experimental
+     */
+    setZIndex( z_index: number ): void
+    {
+        this._z_index = z_index;
+    }
+
 
     /**
      * アニメーションパラメータ設定
      */
     get animation(): any { return this._animation; } // BindingBlock
-
-
-    /**
-     * 高度モード設定
-     */
-    set altitude_mode( value: AltitudeMode )
-    {
-        if ( this._altitude_mode !== value ) {
-            var prev_mode = this._altitude_mode;
-            this._altitude_mode = value;
-            this.onChangeAltitudeMode( prev_mode );
-        }
-    }
 
 
     /**
@@ -145,9 +175,184 @@ abstract class Entity {
 
 
     /**
+     * 高度モードを設定。
+     *
+     * @param value  高度モード。{@link AltitudeMode} の値
+     *
+     * @throws RangeError  `value` が {@link AltitudeMode} の値でない場合 (高度モードは変わらない)
+     */
+    setAltitudeMode( value: AltitudeMode ): void
+    {
+        if ( !Entity.isAltitudeMode( value ) ) {
+            throw new RangeError( "altitude_mode must be an AltitudeMode: " + describeValue( value ) );
+        }
+        if ( this._altitude_mode !== value ) {
+            const prev_mode = this._altitude_mode;
+            this._altitude_mode = value;
+            this.onChangeAltitudeMode( prev_mode );
+        }
+    }
+
+    get render_type(): Entity.RenderType { return this._render_type; }
+
+    get stencil_flag(): boolean { return this._stencil_flag; }
+
+    get bake_target(): Entity.BakeTarget { return this._bake_target; }
+
+
+    /**
+     * 描画方法を設定。
+     *
+     * @param render_type  描画方法
+     */
+    setRenderType( render_type: Entity.RenderType ): void
+    {
+        this._render_type = render_type;
+    }
+
+
+    /**
+     * {@link Entity.RenderType.BAKE} で焼き付ける先を設定。
+     *
+     * @param bake_target  焼き付け先
+     */
+    setBakeTarget( bake_target: Entity.BakeTarget ): void
+    {
+        this._bake_target = bake_target;
+    }
+
+
+    /**
+     * 陰影をシーン輝度で計算するか。
+     *
+     * true ならトーンマップ前 (HDR FBO) に描かれ、地表と同じトーンマップに乗る。
+     * false は表示色 (sRGB) なので、トーンマップ後まで遅らせる (理由は RenderStage._render)。
+     * 既定は false。
+     *
+     * @internal
+     */
+    get scene_referred(): boolean { return false; }
+
+
+    /**
+     * 描き終えた不透明シーンのカラーと深度を読んで描くか。
+     *
+     * true のエンティティの不透明プリミティブは他の不透明物の後に描かれ、その直前に
+     * `RenderStage` がシーンのスナップショットを 1 回取る (画面空間反射・屈折・
+     * 水深に使う)。既定は false。
+     *
+     * @internal
+     */
+    get needs_scene_snapshot(): boolean { return false; }
+
+
+    /**
+     * 地表の一部として描くか。
+     *
+     * `RenderType.NORMAL` で描くとき、true のエンティティのクランプ プリミティブは
+     * 深度を書き込みながら描かれ、エンティティ描画をトーンマップ後まで遅らせるフレームでも
+     * 遅らせずに描かれる。
+     * 既定は false。
+     *
+     * @internal
+     */
+    get draws_as_ground_surface(): boolean { return false; }
+
+
+    /**
+     * 地表断片のマスク画像を使って描くか。
+     *
+     * `draws_as_ground_surface` も true のエンティティについて、地表断片を
+     * ワイヤーフレームのマテリアルで描くフレームでは、`RenderStage` がこのエンティティを
+     * 描く前に地表断片のマスク画像を用意する。
+     * 既定は false。
+     *
+     * @internal
+     */
+    get needs_flake_mask(): boolean { return false; }
+
+
+    /**
+     * Attributions 取得
+     */
+    getAttributions(): Attributions | undefined
+    {
+        return this._attributions;
+    }
+
+
+    /**
+     * Attributions 設定
+     */
+    setAttributions( attributions: Attributions | undefined )
+    {
+        this._attributions = attributions;
+    }
+
+
+    /**
      * バウンディングボックスを算出
      */
     abstract getBounds(): GeoRegion;
+
+
+    /**
+     * 描画に使う数を検査する
+     *
+     * float32 で有限な数なら `subject` の印を外して `value` を返す。
+     * そうでなければ `subject` ごとに 1 回だけ warning をログに出して `fallback` を返す。
+     *
+     * @param feature   ログの `feature` (値を決める API)
+     * @param subject   ログの文で値を指す英語の名詞句。印の鍵も兼ねる
+     * @param value     描画に使う数
+     * @param fallback  `value` が使えないときに描画に使う数
+     *
+     * @internal
+     */
+    __guardRenderValue( feature: string, subject: string, value: number, fallback: number ): number
+    {
+        if ( Number.isFinite( Math.fround( value ) ) ) {
+            this._reported_render_values?.delete( subject );
+            return value;
+        }
+        return guardRenderValue( this._reported_render_values ??= new Set(), this.scene.viewer, this, feature, subject, value, fallback, LogSource.ENTITY );
+    }
+
+
+    /**
+     * 描画やアニメーションに使えない値をログに出す
+     *
+     * 同じ `subject` は {@link __clearRenderValueLog} か、値が使える {@link __guardRenderValue} の呼び出しまで 1 回だけ出す。
+     *
+     * @param feature  ログの `feature` (値を決める API)
+     * @param subject  ログの文で値を指す英語の名詞句。印の鍵も兼ねる
+     * @param level    置き換えて描くか値を読み飛ばすなら warning、描かないなら error
+     * @param code     原因
+     * @param message  何が起きて、どう続けたか
+     * @param url      ログの `url`
+     *
+     * @internal
+     */
+    __logRenderValueOnce( feature: string, subject: string, level: LogLevel, code: LogCode, message: string, url?: string ): void
+    {
+        const reported = ( this._reported_render_values ??= new Set() );
+        if ( reported.has( subject ) ) {
+            return;
+        }
+        reported.add( subject );
+        this.scene.viewer.log( new MaprayError( code, message, { level, source: LogSource.ENTITY, feature, url, target: this } ) );
+    }
+
+
+    /**
+     * `subject` の値が使えるようになったので、次に使えなくなったらまたログに出す
+     *
+     * @internal
+     */
+    __clearRenderValueLog( subject: string ): void
+    {
+        this._reported_render_values?.delete( subject );
+    }
 
 
     /**
@@ -170,6 +375,7 @@ abstract class Entity {
      * PrimitiveProducer インタフェースが実装されていなければ undefined を返す。
      * 既定の実装は undefined を返す。
      * @return PrimitiveProducer インタフェース
+     * @internal
      */
     getPrimitiveProducer(): Entity.PrimitiveProducer | undefined
     {
@@ -186,10 +392,18 @@ abstract class Entity {
      * 既定の実装は undefined を返す。
      *
      * @return FlakePrimitiveProducer インタフェース
+     * @internal
      */
     getFlakePrimitiveProducer(): Entity.FlakePrimitiveProducer | undefined
     {
         return undefined;
+    }
+
+
+
+    use_stencil(): boolean
+    {
+        return false;
     }
 
     /**
@@ -231,11 +445,46 @@ abstract class Entity {
         if ( json.visibility !== undefined ) this.setVisibility( json.visibility );
     }
 
+
+    /**
+     *  @internal
+     */
+    onAttach()
+    {
+        this._is_attached = true;
+    }
+
+
+    /**
+     *  @internal
+     */
+    onDetach()
+    {
+        this._is_attached = false;
+    }
+
+
+    isAttached(
+)    {
+        return this._is_attached;
+    }
+
 }
 
 
 
 namespace Entity {
+
+
+/**
+ * {@link AltitudeMode} の値か
+ *
+ * @internal
+ */
+export function isAltitudeMode( value: unknown ): value is AltitudeMode
+{
+    return typeof value === "number" && typeof AltitudeMode[value] === "string";
+}
 
 
 
@@ -323,7 +572,7 @@ export abstract class PrimitiveProducer {
      *
      * @return 領域を変更する必要があるとき true, それ以外のとき false
      *
-     * @see {@link mapray.EntityPrimitiveProducer.needToCreateRegions}
+     * @see {@link needToCreateRegions}
      */
     checkToCreateRegions()
     {
@@ -449,11 +698,12 @@ export abstract class FlakePrimitiveProducer {
      *
      * @param area  メッシュの領域
      * @param dpows  領域の分割指数
-     * @param dem  DEM バイナリ
+     * @param dem_sampler_provider  DEM Sampler Provider
+     * @param height_range  地表メッシュの標高範囲
      *
      * @virtual
      */
-    createMesh( area: Area, dpows: number[], dem: any ): Mesh | null // DemBinary
+    createMesh( area: Area, dpows: number[], dem_sampler_provider: DemSamplerProvider, height_range: FlakeMesh.HeightRange ): Mesh | null
     {
         return null;
     }
@@ -466,6 +716,17 @@ export abstract class FlakePrimitiveProducer {
      * @return マテリアル及びプロパティ
      */
     abstract getMaterialAndProperties( stage: RenderStage ): { material: any, properties: any }; // PropSet
+
+
+    /**
+     * 地表断片のマスク画像にメッシュの領域と AnnotationArea を描き込むか
+     *
+     * @virtual
+     */
+    contributesToFlakeMask(): boolean
+    {
+        return false;
+    }
 
 
     /**
@@ -513,7 +774,99 @@ export enum AreaStatus {
 
 }
 
+
+export enum RenderType {
+    NORMAL,
+    BAKE
+}
+
+export enum BakeTarget {
+    GROUND_AND_STRUCTURE,
+    GROUND,
+    STRUCTURE,
+}
+
+
 } // namespace Entity
+
+
+
+/**
+ * 生成情報のキーに値が与えられているか
+ *
+ * 値が `null` なら、その項目を使わずに warning でログに出して `false` を返す。
+ *
+ * `null` だけを扱うのは、setter に渡すと中でコピーするときに例外になり、生成と読み込みの全体が失敗するため。
+ * 型が違う値 (`font_size` の文字列など) は検査せずに `true` を返す (型は実行時に検査しない)。
+ *
+ * @param entity    生成情報を処理するエンティティ (ログの target)
+ * @param feature   キーの名前 (ログの feature)
+ * @param value     キーの値
+ * @param expected  キーが取る値の種類 (ログの文に入れる。`"an array"` など)
+ *
+ * @internal
+ */
+export function isJsonValueGiven<T>( entity: Entity, feature: string, value: T | null | undefined, expected: string ): value is T
+{
+    if ( value === null ) {
+        const message = feature + " null in json is not " + expected + "; it is ignored";
+        entity.scene.log( new MaprayError( LogCode.INVALID_VALUE, message, { level: LogLevel.WARNING, feature, target: entity } ), LogSource.ENTITY );
+        return false;
+    }
+    return value !== undefined;
+}
+
+
+/**
+ * 生成情報の entry の必須キーに値が与えられているか
+ *
+ * 値が `undefined` なら、`consequence` になることを warning でログに出して `false` を返す。
+ * `null` は {@link isJsonValueGiven} と同じに扱う。
+ *
+ * @param entity       生成情報を処理するエンティティ (ログの target)
+ * @param feature      キーの名前 (ログの feature)
+ * @param value        キーの値
+ * @param expected     キーが取る値の種類 (ログの文に入れる。`"an array"` など)
+ * @param consequence  値が無いときの結果 (ログの文に入れる。`"the entity is not drawn"` など)
+ *
+ * @internal
+ */
+export function isRequiredJsonEntryValueGiven<T>( entity: Entity, feature: string, value: T | null | undefined, expected: string, consequence: string ): value is T
+{
+    if ( value === undefined ) {
+        const message = feature + " undefined of the entry is not " + expected + "; " + consequence;
+        entity.scene.log( new MaprayError( LogCode.INVALID_VALUE, message, { level: LogLevel.WARNING, feature, target: entity } ), LogSource.ENTITY );
+        return false;
+    }
+    return isJsonValueGiven( entity, feature, value, expected );
+}
+
+
+/**
+ * 最後の entry だけを使う生成情報の entries から、その entry を取り出す
+ *
+ * entries が空でない配列でなければ `undefined` を返す。
+ * 最後の entry がオブジェクトでなければ、warning でログに出して `undefined` を返す。
+ *
+ * @param entity   生成情報を処理するエンティティ (ログの target)
+ * @param entries  生成情報の entries
+ *
+ * @internal
+ */
+export function getLastJsonEntry<T extends object>( entity: Entity, entries: unknown ): T | undefined
+{
+    if ( !Array.isArray( entries ) || entries.length === 0 ) {
+        return undefined;
+    }
+    const index = entries.length - 1;
+    const entry: unknown = entries[index];
+    if ( typeof entry !== "object" || entry === null ) {
+        const message = "entries[" + index + "] " + describeValue( entry ) + " in json is not an object; it is ignored";
+        entity.scene.log( new MaprayError( LogCode.INVALID_VALUE, message, { level: LogLevel.WARNING, feature: "entries", target: entity } ), LogSource.ENTITY );
+        return undefined;
+    }
+    return entry as T;
+}
 
 
 

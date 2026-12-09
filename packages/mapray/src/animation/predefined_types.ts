@@ -72,7 +72,7 @@ class BooleanType extends Type
  *
  * | 登録名 | "number" |
  * | 実装型 | number |
- * | 次の型へ変換可能 | [[BooleanType]] |
+ * | 次の型へ変換可能 | {@link BooleanType} |
  */
 class NumberType extends Type
 {
@@ -188,7 +188,7 @@ class StringType extends Type
  * 2 次ベクトル型
  *
  * | 登録名 | "vector2" |
- * | 実装型 | [[Vector2]] |
+ * | 実装型 | {@link Vector2} |
  */
 class Vector2Type extends Type
 {
@@ -240,7 +240,7 @@ class Vector2Type extends Type
  * 3 次ベクトル型
  *
  * | 登録名 | "vector3" |
- * | 実装型 | [[Vector3]] |
+ * | 実装型 | {@link Vector3} |
  */
 class Vector3Type extends Type
 {
@@ -344,7 +344,7 @@ class Vector4Type extends Type
  * 行列型
  *
  * | 登録名 | "matrix" |
- * | 実装型 | [[Matrix]] |
+ * | 実装型 | {@link Matrix} |
  */
 class MatrixType extends Type
 {

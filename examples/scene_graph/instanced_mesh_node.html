@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Draw thousands of meshes with InstancedMeshNode</title>
+  <meta property="og:description" content="Place 2,000 instances under an anchor, move all of them every frame with one bulk update, and switch the mesh by distance" />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body {margin: 0; padding: 0;}
+    html, body, div#mapray-container { height: 100%; }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+</body>
+</html>
+
+<script>
+const cloudApi = new mapray.cloud.CloudApiV2({
+    tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+    token: "<your access token here>"
+});
+
+const COUNT = 2000;
+
+// One matrix (16 floats, column-major) per instance. Reused every frame; no allocation.
+const transforms = new Float32Array( COUNT * 16 );
+let boxes = null;
+let elapsed = 0;
+
+// Move every box around the anchor (20 rings of 100 boxes) and hand the whole
+// array to the node in one call.
+function updateTransforms( dt ) {
+    elapsed += dt;
+    for ( let i = 0; i < COUNT; ++i ) {
+        const ring = Math.floor( i / 100 );
+        const radius = 40 + ring * 6;
+        const angle = ( i % 100 ) / 100 * Math.PI * 2 + elapsed * ( 0.1 + 0.02 * ring );
+        const c = Math.cos( angle );
+        const s = Math.sin( angle );
+        const o = i * 16;
+        // Rotation about the local Z (up) axis, then translation in meters.
+        transforms[o]      = c;   transforms[o + 1]  = s;
+        transforms[o + 4]  = -s;  transforms[o + 5]  = c;
+        transforms[o + 12] = radius * c;
+        transforms[o + 13] = radius * s;
+        transforms[o + 14] = 1 + 3 * ( 1 + Math.sin( elapsed * 2 + i * 0.2 ) );
+    }
+    boxes.setInstanceTransforms( 0, transforms );
+}
+
+// The StandardUIView in the ui package includes mouse-based camera manipulation.
+class InstancedViewer extends maprayui.StandardUIViewer {
+    onUpdateFrame( delta_time ) {
+        super.onUpdateFrame( delta_time );
+        if ( boxes ) updateTransforms( delta_time );
+    }
+}
+
+const uiviewer = new InstancedViewer("mapray-container", {
+    dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() )
+} );
+
+const scene = uiviewer.viewer.scene;
+
+// Fix a local frame (x = east, y = north, z = up, in meters) to a geographic point.
+const anchor = new mapray.GeospatialAnchor();
+anchor.setPosition( new mapray.GeoPoint( 139.69685, 35.689777, 0 ) );
+anchor.setAltitudeMode( mapray.AltitudeMode.CLAMP );
+scene.addNode( anchor );
+
+// COUNT instances drawn with one instanced draw call per level (see the levels below).
+const material = new mapray.PbrMaterial( { base_color: [0.9, 0.9, 0.9, 1.0], metallic: 0.0, roughness: 0.5 } );
+// Each instance draws one level, chosen by screen-space error: a level with geometric_error δ (m)
+// is used once δ · K / D is within 1 pixel, D being the distance to the instance and K the camera
+// focal length in pixels (about 1000 for a 1080-pixel-high canvas, so beyond about 1000 · δ m).
+// With that K: a smooth sphere up to about 450 m, a coarse sphere up to 520 m, the box beyond that,
+// and the level without parts draws nothing beyond 600 m.
+boxes = new mapray.InstancedMeshNode( COUNT, { levels: [
+    { geometric_error: 0,    parts: [ { mesh: scene.createSphereMesh( { radius: 1.2, width_segments: 32, height_segments: 16 } ), material } ] },
+    { geometric_error: 0.45, parts: [ { mesh: scene.createSphereMesh( { radius: 1.2, width_segments: 8, height_segments: 4 } ), material } ] },
+    { geometric_error: 0.52, parts: [ { mesh: scene.createBoxMesh( { width: 2, height: 2, depth: 2 } ), material } ] },
+    { geometric_error: 0.6,  parts: [] },
+] } );
+for ( let i = 0; i < COUNT; ++i ) {
+    // Constant part of each matrix (last row of the 3x4 is scale 1 on Z).
+    transforms[i * 16 + 10] = 1;
+    transforms[i * 16 + 15] = 1;
+    // Color rings from blue to red; multiplied into the material base color.
+    const t = Math.floor( i / 100 ) / 19;
+    boxes.setInstanceColor( i, [ t, 0.3, 1 - t, 1 ] );
+}
+boxes.setCount( COUNT );
+anchor.addChild( boxes );
+
+uiviewer.setCameraPosition({
+    longitude: 139.6985,
+    latitude: 35.6862,
+    height: 260
+});
+
+uiviewer.setLookAtPosition({
+    longitude: 139.69685,
+    latitude: 35.689777,
+    height: 0
+});
+</script>

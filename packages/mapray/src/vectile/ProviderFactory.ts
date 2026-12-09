@@ -4,10 +4,10 @@ import { SpriteProvider } from "./SpriteProvider";
 
 
 /**
- * ベクトル地図スタイル用の [[TileProvider]] と [[SpriteProvider]] の
+ * ベクトル地図スタイル用の {@link TileProvider} と {@link SpriteProvider} の
  * インスタンスを生成するための抽象クラスである。
  *
- * @see [[StyleManager.constructor]]
+ * @see {@link StyleManager.create}
  */
 export abstract class ProviderFactory {
 
@@ -29,7 +29,7 @@ export abstract class ProviderFactory {
      * `json_source.type` の値は常に `"vector"` であるが、その他のプロ
      * パティはオプションである。
      *
-     * 実装はこれらのパラメータの情報を参照し、適切な [[TileProvider]]
+     * 実装はこれらのパラメータの情報を参照し、適切な {@link TileProvider}
      * インスタンスを返さなければならない。ただしそのようなプロバイダ
      * を判断できない、または生成できないときは `null` を返してもよい。
      *
@@ -50,7 +50,7 @@ export abstract class ProviderFactory {
      * ただし、スタイルに `sprite` プロパティが存在しない場合、`location`
      * パラメータが省略されて呼び出される。
      *
-     * 実装は `location` を参照し、適切な [[SpriteProvider]] インスタンスを
+     * 実装は `location` を参照し、適切な {@link SpriteProvider} インスタンスを
      * 返さなければならない。ただしそのようなプロバイダを判断できない、または
      * 生成できないときは `null` を返してもよい。
      *

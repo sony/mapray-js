@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Start with WebGPU and draw a GpuLayer</title>
+  <link rel="icon" href="data:," />
+  <meta property="og:description" content="Checks whether WebGPU is available, starts the viewer with WebGPU (or WebGL2 when it is not), and draws one plate on the ground with a minimal GpuLayer. GpuLayer is an experimental API." />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body {margin: 0; padding: 0;}
+    html, body, div#mapray-container { height: 100%; }
+    #message {
+      position: absolute; top: 8px; left: 8px; max-width: 420px; padding: 6px 10px;
+      font: 13px/1.4 sans-serif; color: #fff; background: rgba(0, 0, 0, 0.6); border-radius: 4px;
+    }
+    #message.error { background: rgba(160, 0, 0, 0.85); }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+<div id="message">Checking the backend...</div>
+</body>
+</html>
+
+<script>
+    // GpuLayer は試験的な API です。今後、互換性のない変更が入る場合があります。
+
+    const message = document.getElementById( "message" );
+    function showError( text ) {
+        message.textContent = text;
+        message.className = "error";
+    }
+
+    // 板の中心を ENU 座標の原点とし、半幅をメートルで指定する。
+    const ORIGIN = new mapray.GeoPoint( 139.7671, 35.6812, 60 );
+    const HALF_SIZE = 150;
+
+    const PLATE_WGSL = `
+        struct Frame { local_to_clip : mat4x4<f32>, params : vec4<f32> };
+        @group(0) @binding(0) var<uniform> frame : Frame;
+
+        struct VsOut {
+            @builtin(position) pos : vec4<f32>,
+            @location(0) uv : vec2<f32>,
+        };
+
+        @vertex fn vs( @builtin(vertex_index) vi : u32 ) -> VsOut {
+            var corners = array<vec2<f32>, 6>(
+                vec2<f32>( -1.0, -1.0 ), vec2<f32>( 1.0, -1.0 ), vec2<f32>( 1.0, 1.0 ),
+                vec2<f32>( -1.0, -1.0 ), vec2<f32>( 1.0, 1.0 ), vec2<f32>( -1.0, 1.0 ) );
+            let c = corners[ vi ];
+            let clip = frame.local_to_clip * vec4<f32>( c * frame.params.x, 0.0, 1.0 );
+            var out : VsOut;
+            // GL clip z in [-1, 1] -> WebGPU z in [0, 1]; without this the depth does not match the scene
+            out.pos = vec4<f32>( clip.xy, ( clip.z + clip.w ) * 0.5, clip.w );
+            out.uv = c * 0.5 + 0.5;
+            return out;
+        }
+
+        // display color (sRGB) -> value for the target: as it is when ldr_output is true,
+        // otherwise linearized with pow( c, 2.2 ) and scaled by display_to_scene to cancel the tone map exposure
+        fn display_to_target( c : vec3<f32> ) -> vec3<f32> {
+            return select( pow( c, vec3<f32>( 2.2 ) ) * frame.params.y, c, frame.params.z > 0.5 );
+        }
+
+        @fragment fn fs( in : VsOut ) -> @location(0) vec4<f32> {
+            let cell = vec2<i32>( floor( in.uv * 8.0 ) );
+            let color = select( vec3<f32>( 1.0, 0.55, 0.1 ), vec3<f32>( 0.15, 0.35, 0.9 ), ( ( cell.x + cell.y ) & 1 ) == 0 );
+            return vec4<f32>( display_to_target( color ), 1.0 );
+        }`;
+
+
+    class PlateLayer {
+
+        constructor( origin ) {
+            this.pipelines = new Map();
+            this.mlocs_to_gocs = mapray.GeoMath.createMatrix();
+            origin.getMlocsToGocsMatrix( this.mlocs_to_gocs );
+            this.local_to_clip = mapray.GeoMath.createMatrix();
+            this.data = new Float32Array( 16 + 4 );
+        }
+
+        // デバイスの準備ができてから、GPU リソースを確保する。
+        onAttach( { device } ) {
+            this.device = device;
+            this.uniform = device.createBuffer( { size: this.data.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST } );
+            this.module = device.createShaderModule( { code: PLATE_WGSL } );
+        }
+
+        // シーンのレンダーパス内で、描画済みの色と深度を引き継ぐ。
+        onDraw( frame, pass ) {
+            const entry = this.pipelineFor( frame );
+
+            // GOCS 座標を含む変換の精度を保つため、行列を f64 で合成してから f32 に変換する。
+            // gocs_to_clip は射影変換を含むため、一般の行列積を使う。
+            mapray.GeoMath.mul_GA( frame.gocs_to_clip, this.mlocs_to_gocs, this.local_to_clip );
+            this.data.set( this.local_to_clip, 0 );
+            this.data[16] = HALF_SIZE;
+            this.data[17] = frame.display_to_scene;
+            this.data[18] = frame.ldr_output ? 1 : 0;
+            this.device.queue.writeBuffer( this.uniform, 0, this.data );
+
+            pass.setPipeline( entry.pipeline );
+            pass.setBindGroup( 0, entry.bind_group );
+            pass.draw( 6 );
+        }
+
+        // レイヤーの取り外し時に、レイヤーが確保した GPU リソースを解放する。
+        onDetach() {
+            this.uniform.destroy();
+            this.pipelines.clear();
+        }
+
+        // HDR や MSAA の設定で描画先が変わるため、target.key ごとにパイプラインを用意する。
+        pipelineFor( frame ) {
+            const target = frame.target;
+            let entry = this.pipelines.get( target.key );
+            if ( entry ) return entry;
+
+            const pipeline = this.device.createRenderPipeline( {
+                layout: "auto",
+                vertex: { module: this.module, entryPoint: "vs" },
+                fragment: {
+                    module: this.module, entryPoint: "fs",
+                    targets: target.color_formats.map( format => ( { format } ) ),
+                },
+                primitive: { topology: "triangle-list", cullMode: "none" },
+                // 不透明な板と地形・建物が互いに隠れるよう、深度テストと深度書き込みを有効にする。
+                depthStencil: target.depth_stencil_format === null ? undefined : {
+                    format: target.depth_stencil_format, depthWriteEnabled: true, depthCompare: "less-equal",
+                },
+                multisample: { count: target.sample_count },
+            } );
+            const bind_group = this.device.createBindGroup( {
+                layout: pipeline.getBindGroupLayout( 0 ),
+                entries: [ { binding: 0, resource: { buffer: this.uniform } } ],
+            } );
+            entry = { pipeline, bind_group };
+            this.pipelines.set( target.key, entry );
+            return entry;
+        }
+    }
+
+
+    async function start() {
+        // 描画バックエンドは Viewer の生成時に決まるため、利用可否を先に確認する。
+        const webgpu = await mapray.Viewer.isBackendSupported( mapray.Viewer.Backend.WEBGPU );
+        const backend = webgpu ? mapray.Viewer.Backend.WEBGPU : mapray.Viewer.Backend.WEBGL2;
+
+        const cloudApi = new mapray.cloud.CloudApiV2( {
+            tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+            token: "<your access token here>"
+        } );
+
+        // backend オプションは StandardUIViewer から mapray.Viewer に渡される。
+        const uiviewer = new maprayui.StandardUIViewer( "mapray-container", {
+            dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() ),
+            backend
+        } );
+        const viewer = uiviewer.viewer;
+
+        if ( viewer.backend === mapray.Viewer.Backend.WEBGPU ) {
+            message.textContent = "Backend: WebGPU. The checkered plate near Tokyo Station is drawn by a GpuLayer.";
+            viewer.addGpuLayer( new PlateLayer( ORIGIN ) );
+        }
+        else {
+            message.textContent = "Backend: WebGL2 (WebGPU is not available in this browser). GpuLayer needs WebGPU, so no plate is drawn.";
+        }
+        viewer.init_promise.catch( error => showError( "Failed to start " + viewer.backend + ": " + error.message ) );
+
+        uiviewer.setCameraPosition( {
+            longitude: 139.7671,
+            latitude: 35.6745,
+            height: 700
+        } );
+
+        uiviewer.setLookAtPosition( {
+            longitude: 139.7671,
+            latitude: 35.6812,
+            height: 60
+        } );
+    }
+
+    start().catch( error => showError( "Failed to start: " + error.message ) );
+</script>

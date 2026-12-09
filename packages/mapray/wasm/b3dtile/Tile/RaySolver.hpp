@@ -54,7 +54,8 @@ class Tile::RaySolver : Base {
           lrect_{ lrect },
           lrect_lower_dist_{ std::numeric_limits<ray_elem_t>::lowest() },
           lrect_upper_dist_{ std::numeric_limits<ray_elem_t>::max()    },
-          crossed_triangle_{ 0 }
+          crossed_triangle_{ 0 },
+          tile_ok_{ true }
     {
         setup_lrect_distance_bounds( ray_pos, ray_dir, lrect );
     }
@@ -69,12 +70,18 @@ class Tile::RaySolver : Base {
 
         if ( adata_.root_node ) {
             // 三角形ツリーあり
-            const TriNode root_node{ adata_.root_node };
+            const TriNode root_node{ adata_.root_node, adata_.root_node_size };
 
             if ( adata_.bindex_size == sizeof( uint16_t ) )
-                distance = find_ray_distance_for_branch<uint16_t>( root_node, TILE_RECT );
+                distance = find_ray_distance_for_branch<uint16_t>( root_node, TILE_RECT, 0 );
             else
-                distance = find_ray_distance_for_branch<uint32_t>( root_node, TILE_RECT );
+                distance = find_ray_distance_for_branch<uint32_t>( root_node, TILE_RECT, 0 );
+
+            if ( !tile_ok_ ) {
+                // 三角形ツリーが不正なタイルは交差なしとして返す
+                ray_result_( static_cast<wasm_f64_t>( limit_ ), 0, 0 );
+                return;
+            }
         }
         else {
             // 三角形ツリーなし
@@ -153,18 +160,32 @@ class Tile::RaySolver : Base {
      *
      *  @tparam BiType  三角形ブロックインデックスの型
      *
+     *  @param depth  root_node からの深さ
+     *
      *  交差した三角形を見つけたときは crossed_triangle_ に設定する。
+     *  タイルが不正なときは tile_ok_ を false にして limit_ を返す。
      */
     template<typename BiType>
     ray_elem_t
     find_ray_distance_for_branch( const TriNode& tri_node,
-                                  const rect_t& node_rect )
+                                  const rect_t& node_rect,
+                                  size_t            depth )
     {
         assert( tri_node.is_branch_type() );
+
+        if ( depth > MAX_TRI_TREE_DEPTH ) {
+            tile_ok_ = false;
+            return limit_;
+        }
 
         for ( const auto& cindex : children_in_crossing_order<BiType>( tri_node, node_rect ) ) {
 
             const auto child_node = tri_node.get_child<BiType>( cindex );
+
+            if ( !child_node.is_valid() ) {
+                tile_ok_ = false;
+                return limit_;
+            }
 
             // 交点までの距離 (limit のときは交差なし)
             ray_elem_t distance;
@@ -172,12 +193,16 @@ class Tile::RaySolver : Base {
             if ( child_node.is_branch_type() ) {
                 // 枝ノード
                 const auto child_rect = get_child_rect( node_rect, cindex );
-                distance = find_ray_distance_for_branch<BiType>( child_node, child_rect );
+                distance = find_ray_distance_for_branch<BiType>( child_node, child_rect, depth + 1 );
             }
             else {
                 // 葉ノード
                 assert( child_node.is_leaf_type() );
                 distance = find_ray_distance_for_leaf<BiType>( child_node );
+            }
+
+            if ( !tile_ok_ ) {
+                return limit_;
             }
 
             if ( distance != limit_ ) {
@@ -200,14 +225,26 @@ class Tile::RaySolver : Base {
     {
         assert( tri_node.is_leaf_type() );
 
-        const size_t         num_tblocks = tri_node.num_tblocks();
-        const BiType* const leaf_tblocks = tri_node.get_tblock_indices<BiType>();
+        TriLeaf leaf;
+
+        if ( !tri_node.get_tblocks<BiType>( leaf ) ) {
+            tile_ok_ = false;
+            return limit_;
+        }
+
+        const BiType* const leaf_tblocks = get_pointer<BiType>( leaf.bindices );
 
         std::vector<size_t> tblock_indices;
-        tblock_indices.reserve( num_tblocks );
+        tblock_indices.reserve( leaf.num_blocks );
 
         // tblock_indices に三角形ブロックを収集
-        for ( size_t i = 0; i < num_tblocks; ++i ) {
+        for ( size_t i = 0; i < leaf.num_blocks; ++i ) {
+            if ( leaf_tblocks[i] >= adata_.num_tblocks ) {
+                // tblock_table に存在しないブロック
+                tile_ok_ = false;
+                return limit_;
+            }
+
             const size_t bindex = check_and_register_tblock_index( leaf_tblocks[i] );
 
             if ( bindex != ALREADY_REGISTERED_TBLOCK_INDEX ) {
@@ -252,6 +289,12 @@ class Tile::RaySolver : Base {
             const size_t e_tid = (bindex == adata_.num_tblocks - 1) ?
                                  adata_.num_triangles :
                                  tblock_table[bindex + 1];
+
+            // tblock_table は非減少で num_triangles 以下でなければならない
+            if ( b_tid > e_tid || e_tid > adata_.num_triangles ) {
+                tile_ok_ = false;
+                return limit_;
+            }
 
             min_limit = find_ray_distance_for_triangles<ViType>( b_tid, e_tid, min_limit );
         }
@@ -369,11 +412,13 @@ class Tile::RaySolver : Base {
      *
      *  線分 [ray, limit] と交差する tri_node の子ノードのインデックスを、交点が
      *  近い順に得る反復子可能オブジェクトを返す。
+     *
+     *  タイルが不正なときは tile_ok_ を false にして空を返す。
      */
     template<typename BiType>
     std::vector<size_t>
     children_in_crossing_order( const TriNode& tri_node,
-                                const rect_t& node_rect ) const
+                                const rect_t& node_rect )
     {
         assert( tri_node.is_branch_type() );
 
@@ -389,6 +434,10 @@ class Tile::RaySolver : Base {
         for ( size_t cindex = 0; cindex < (1u << DIM); ++cindex ) {
             // 子ノードを取得
             const auto child_node = tri_node.get_child<BiType>( cindex );
+            if ( !child_node.is_valid() ) {
+                tile_ok_ = false;
+                return {};
+            }
             if ( child_node.is_none() ) {
                 // { u, v, w } に子ノードはないので無視
                 continue;
@@ -540,6 +589,8 @@ class Tile::RaySolver : Base {
     ray_elem_t lrect_upper_dist_;
 
     size_t crossed_triangle_;  // 最も近い位置で交差する三角形のインデックス
+
+    bool tile_ok_;  // 三角形ツリーの境界検査に失敗したとき false
 
     HashSet tblock_manager_;
 

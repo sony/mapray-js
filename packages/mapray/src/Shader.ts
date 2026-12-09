@@ -1,4 +1,6 @@
 import type GLEnv from "./GLEnv";
+import Device from "./gpu/Device";
+import { insertShaderConstantsPreamble } from "./ShaderConstants";
 
 
 /**
@@ -52,6 +54,9 @@ class Shader {
      */
     dispose(): void
     {
+        // GLSL のシェーダは WebGL2 でしか作られない
+        if ( this._glenv.backend === Device.Backend.WEBGPU ) return;
+
         const gl = this._glenv.context;
 
         gl.deleteShader( this.vs_object );
@@ -84,11 +89,38 @@ class Shader {
             throw new Error( `Failed to create ${type} object` );
         }
         try {
-            gl.shaderSource( shader, source );
+            gl.shaderSource( shader, insertShaderConstantsPreamble( source ) );
             gl.compileShader( shader );
             if ( !gl.getShaderParameter( shader, gl.COMPILE_STATUS ) ) {
                 // コンパイルエラー
                 const log = gl.getShaderInfoLog( shader );
+                DEBUG: {
+                    if ( log ) {
+                        const m = log.match(new RegExp("ERROR:\\s+(\\d+):(\\d+):"));
+                        if ( m ) {
+                            const col = parseInt(m[1]);
+                            const targetLineNumber = parseInt(m[2]);
+                            const spaces: string[] = [];
+                            for ( let i=0; i<6; i++ ) spaces[5-i] = i ? spaces[6-i] + " " : "";
+                            // プリアンブルの直後に #line ディレクティブを挿入し、コンパイルエラーの行番号を元の source に合わせる
+                            let anotatedCode = source.split("\n").map((line, index)=>{
+                                    const lineNumber = index + 1;
+                                    const lineNumberText = lineNumber.toString();
+                                    const top = lineNumber === targetLineNumber ? "> " : "  ";
+                                    let text = `${top}${spaces[lineNumberText.length]}${lineNumberText}: ${line}`;
+                                    if ( lineNumber === targetLineNumber ) {
+                                        text += "\n"
+                                        for ( let i=0; i<9+col; i++ ) {
+                                            text += " ";
+                                        }
+                                        text += "^";
+                                    }
+                                    return text;
+                            }).join("\n");
+                            console.log(anotatedCode);
+                        }
+                    }
+                }
                 throw new Error( `${type} compilation failed: ${log ?? "unknown error"}` );
             }
         }

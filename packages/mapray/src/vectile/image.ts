@@ -4,6 +4,9 @@ import type { RequestResult, CancelHelper } from "../RequestResult";
 import type GLEnv from "../GLEnv";
 import { Vector2 } from "../GeoMath";
 import { cfa_assert } from "../util/assertion";
+import GpuTexture from "../gpu/GpuTexture";
+import SamplerState from "../gpu/SamplerState";
+import TextureFormat from "../gpu/TextureFormat";
 
 
 type LayoutItem = SpriteProvider.LayoutItem;
@@ -12,7 +15,7 @@ type LayoutItem = SpriteProvider.LayoutItem;
 /**
  * 追加可能な画像の型
  */
-type ImageSource = TexImageSource & CanvasImageSource;
+type ImageSource = (ImageBitmap | ImageData | HTMLImageElement | HTMLCanvasElement | HTMLVideoElement | OffscreenCanvas) & CanvasImageSource; // @ToDo: TexImageSource
 
 
 /**
@@ -56,7 +59,7 @@ export class ImageManager {
         this.sdf_image_cache = new IconImageCache( glenv, this );
         this._already_rendered = false;
 
-        let sheet_texture: WebGLTexture | undefined;
+        let sheet_texture: GpuTexture | undefined;
 
         for ( const [id, item] of create_layout_dictionary( layout ) ) {
             if ( item.sdf && !( sheet instanceof ImageData ) ) {
@@ -105,7 +108,7 @@ export class ImageManager {
 
 
     /**
-     * @see [[_already_rendered]]
+     * @see {@link _already_rendered}
      */
     private _checkAlreadyRendered(): void
     {
@@ -234,7 +237,7 @@ export abstract class ColorImage extends ImageBase {
     /**
      * RGBA 画像データを持っているテクスチャ
      */
-    readonly texture: WebGLTexture;
+    readonly texture: GpuTexture;
 
 
     /**
@@ -259,7 +262,7 @@ export abstract class ColorImage extends ImageBase {
      * 初期化
      */
     protected constructor( id: string,
-                           texture: WebGLTexture,
+                           texture: GpuTexture,
                            texture_size: [number, number],
                            image_lower: Vector2,
                            image_upper: Vector2 )
@@ -282,7 +285,7 @@ class IconImage extends ColorImage {
 
     constructor( id: string,
                  item: LayoutItem,
-                 sheet_texture: WebGLTexture,
+                 sheet_texture: GpuTexture,
                  sheet_size: [number, number] )
     {
         const texture_height = sheet_size[1];
@@ -304,7 +307,7 @@ class IsolatedImage extends ColorImage {
 
     constructor( glenv: GLEnv,
                  id: string,
-                 image: TexImageSource )
+                 image: ImageBitmap | ImageData | HTMLImageElement | HTMLCanvasElement | HTMLVideoElement | OffscreenCanvas ) // @ToDo: Support TexImageSource
     {
         const image_lower: Vector2 = [0, 0];
         const image_upper: Vector2 = [image.width, image.height];
@@ -399,6 +402,10 @@ function create_layout_dictionary( layout: SpriteProvider.Layout ): Map<string, 
 }
 
 
+/** スプライトの画像のサンプラ。2D では効かない R の折り返しも、GL の既定 (REPEAT) のままにして状態を前と揃える */
+const SHEET_SAMPLER = new SamplerState( { address_w: SamplerState.AddressMode.REPEAT } );
+
+
 /**
  * RGBA 画像からテクスチャを生成する。
  *
@@ -407,29 +414,19 @@ function create_layout_dictionary( layout: SpriteProvider.Layout ): Map<string, 
  * スプライトシートのテクスチャは `IconImage` インスタンスから共有される。
  */
 function create_sheet_from_image( glenv: GLEnv,
-                                  image: TexImageSource ): WebGLTexture
+                                  image: TexImageSource ): GpuTexture
 {
-    const      gl = glenv.context;
-    const  target = gl.TEXTURE_2D;
-    const texture = gl.createTexture();
+    const [ width, height ] = GpuTexture.sizeOf( image );
 
-    if ( texture === null ) {
-        throw new Error( "Failed to create texture" );
-    }
+    const texture = glenv.device.createTexture( {
+        width, height,
+        format:  TextureFormat.Format.RGBA8,
+        sampler: SHEET_SAMPLER,
+    } );
 
-    gl.bindTexture( target, texture );
-
-    gl.pixelStorei( gl.UNPACK_FLIP_Y_WEBGL, true );
-    gl.texImage2D( target, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image );
-    gl.pixelStorei( gl.UNPACK_FLIP_Y_WEBGL, false );
-
-    gl.texParameteri( target, gl.TEXTURE_MAG_FILTER, gl.LINEAR );
-    gl.texParameteri( target, gl.TEXTURE_MIN_FILTER, gl.LINEAR );
-
-    gl.texParameteri( target, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE );
-    gl.texParameteri( target, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE );
-
-    gl.bindTexture( target, null );
+    // WebGL2 は UNPACK_FLIP_Y_WEBGL を ImageBitmap に対して無視するので、ImageBitmap だけ反転させない
+    const is_bitmap = typeof ImageBitmap !== "undefined" && image instanceof ImageBitmap;
+    texture.writeImage( image, { flip_y: !is_bitmap } );
 
     return texture;
 }

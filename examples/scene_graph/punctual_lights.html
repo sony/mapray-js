@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PointLight vs SpotLight at night</title>
+  <meta property="og:description" content="A PointLight and a SpotLight side by side at night, each lighting its own box and casting a sun shadow, with a panel to change color, intensity, range and (for the spot) cone angle" />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body { margin: 0; padding: 0; font-family: sans-serif; }
+    html, body { height: 100%; }
+    div#mapray-container { position: relative; height: calc(100% - 104px); }
+    div#panel {
+        display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px;
+        background-color: #E0E0E0; border-top: solid 1px #000000; padding: 8px;
+        font-size: 13px;
+    }
+    div#panel label { display: inline-flex; align-items: center; gap: 4px; }
+    div#panel .group { display: flex; align-items: center; gap: 10px; flex-basis: 100%; }
+    div#panel .group span.title { width: 80px; font-weight: bold; }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+
+<div id="panel">
+  <div class="group">
+    <span class="title">PointLight</span>
+    <label>Color <input id="point_color" type="color" value="#ffaa55"></label>
+    <label>cd <input id="point_cd" type="range" min="0" max="400000" step="10000" value="200000"></label>
+    <label>Range (m) <input id="point_range" type="range" min="5" max="80" step="1" value="30"></label>
+  </div>
+  <div class="group">
+    <span class="title">SpotLight</span>
+    <label>Color <input id="spot_color" type="color" value="#55aaff"></label>
+    <label>cd <input id="spot_cd" type="range" min="0" max="1000000" step="10000" value="500000"></label>
+    <label>Range (m) <input id="spot_range" type="range" min="5" max="80" step="1" value="30"></label>
+    <label>Cone angle (deg) <input id="spot_angle" type="range" min="5" max="80" step="1" value="25"></label>
+  </div>
+</div>
+</body>
+</html>
+
+<script>
+const cloudApi = new mapray.cloud.CloudApiV2({
+    tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+    token: "<your access token here>"
+});
+
+// Atmosphere enables physically based lighting (sun + sky IBL); without it
+// the sun and the punctual lights do not drive PBR shading at all.
+const uiviewer = new maprayui.StandardUIViewer("mapray-container", {
+    dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() ),
+    atmosphere: new mapray.Atmosphere()
+} );
+
+// Candela-scale punctual lights need the HDR pipeline to keep their highlights graded.
+uiviewer.viewer.render_effects.setHDRMode( mapray.RenderEffects.HDRMode.ON );
+
+// Almost no sunlight (night), but a sliver is kept so the CSM shadow map (which
+// only the sun, not the point/spot lights below, can feed) still has something to cast.
+uiviewer.viewer.sun.setIlluminance( 0.02 );
+uiviewer.viewer.sun.setSunDirection([-0.987645227247879, 0.07816643435601757, -0.13581941552867946]);
+
+uiviewer.viewer.init_promise.then( () => {
+    const light_shadow = uiviewer.viewer.light_shadow;
+    if ( light_shadow ) light_shadow.setEnabled( true );
+} );
+
+const SITE = new mapray.GeoPoint( 139.69685, 35.689777, 0 );
+const scene = uiviewer.viewer.scene;
+
+const anchor = new mapray.GeospatialAnchor();
+anchor.setPosition( SITE );
+anchor.setAltitudeMode( mapray.AltitudeMode.CLAMP );
+scene.addNode( anchor );
+
+const DEG = Math.PI / 180;
+const M_PER_DEG_LAT = mapray.GeoMath.EARTH_RADIUS * DEG;
+const M_PER_DEG_LON = M_PER_DEG_LAT * Math.cos( SITE.latitude * DEG );
+
+function localToGeo( east, north, height )
+{
+    return { longitude: SITE.longitude + east / M_PER_DEG_LON, latitude: SITE.latitude + north / M_PER_DEG_LAT, height };
+}
+
+const box_material = new mapray.PbrMaterial( { base_color: [0.8, 0.8, 0.8, 1.0], metallic: 0.0, roughness: 0.5 } );
+const box_mesh = scene.createBoxMesh( { width: 8, height: 8, depth: 8 } );
+
+// A floor mesh shows the shape of each light; 1 m up so the uneven terrain does not poke through it.
+const floor = new mapray.MeshNode(
+    scene.createPlaneMesh( { width: 80, height: 50 } ),
+    new mapray.PbrMaterial( { base_color: [0.6, 0.6, 0.6, 1.0], metallic: 0.0, roughness: 0.8 } )
+);
+floor.setLocalPosition( [0, -10, 1] );
+anchor.addChild( floor );
+
+// West box: lit by the PointLight hovering beside it.
+const point_box = new mapray.MeshNode( box_mesh, box_material );
+point_box.setLocalPosition( [-16, 0, 5] );
+anchor.addChild( point_box );
+
+// East box: lit by the SpotLight hovering above it.
+const spot_box = new mapray.MeshNode( box_mesh, box_material );
+spot_box.setLocalPosition( [16, 0, 5] );
+anchor.addChild( spot_box );
+
+// A point light radiates in every direction: a soft round pool on the floor that also lights the box face.
+const point_light = new mapray.PointLight();
+point_light.setLocalPosition( [-16, -10, 5] );
+anchor.addChild( point_light );
+
+// A spot light points down its -Z axis and lights only inside its cone: a sharp-edged disc on the floor.
+const spot_light = new mapray.SpotLight();
+spot_light.setLocalPosition( [16, 0, 15] );
+anchor.addChild( spot_light );
+
+function hexToLinear( hex )
+{
+    // The color input is sRGB but light colors are linear (IEC 61966-2-1).
+    const srgbToLinear = c => c <= 0.04045 ? c / 12.92 : Math.pow( ( c + 0.055 ) / 1.055, 2.4 );
+    return [1, 3, 5].map( i => srgbToLinear( parseInt( hex.slice( i, i + 2 ), 16 ) / 255 ) );
+}
+
+const ui = {
+    point_color: document.getElementById( "point_color" ),
+    point_cd:    document.getElementById( "point_cd" ),
+    point_range: document.getElementById( "point_range" ),
+    spot_color:  document.getElementById( "spot_color" ),
+    spot_cd:     document.getElementById( "spot_cd" ),
+    spot_range:  document.getElementById( "spot_range" ),
+    spot_angle:  document.getElementById( "spot_angle" ),
+};
+
+function applyPointLight()
+{
+    point_light.setColor( hexToLinear( ui.point_color.value ) );
+    point_light.setLuminousIntensity( Number( ui.point_cd.value ) );
+    point_light.setRange( Number( ui.point_range.value ) );
+}
+
+function applySpotLight()
+{
+    spot_light.setColor( hexToLinear( ui.spot_color.value ) );
+    spot_light.setLuminousIntensity( Number( ui.spot_cd.value ) );
+    spot_light.setRange( Number( ui.spot_range.value ) );
+    spot_light.setOuterConeAngle( Number( ui.spot_angle.value ) );
+}
+
+[ui.point_color, ui.point_cd, ui.point_range].forEach( e => e.addEventListener( "input", applyPointLight ) );
+[ui.spot_color, ui.spot_cd, ui.spot_range, ui.spot_angle].forEach( e => e.addEventListener( "input", applySpotLight ) );
+
+applyPointLight();
+applySpotLight();
+
+// getElevation() is far off until the finer DEM arrives, so place the camera once with the settled ground height (m).
+// The UI viewer's ground limit uses the coarse DEM and would push the camera up, so lift it.
+const SITE_ELEVATION = 41.38;
+uiviewer.setCameraAltitudeRange( -1000 );
+
+// Lights fade beyond 0.85 of Scene.punctual_distance (200 m by default), so keep the camera closer.
+const camera_pos = localToGeo( 0, -55, SITE_ELEVATION + 22 );
+uiviewer.setCameraPosition({ longitude: camera_pos.longitude, latitude: camera_pos.latitude, height: camera_pos.height });
+const target_pos = localToGeo( 0, 0, SITE_ELEVATION + 3 );
+uiviewer.setLookAtPosition({ longitude: target_pos.longitude, latitude: target_pos.latitude, height: target_pos.height });
+</script>

@@ -1,10 +1,11 @@
 import type { Area } from "./AreaUtil";
+import type GpuTexture from "./gpu/GpuTexture";
 
 
 /**
  * タイルテクスチャ
  *
- * @see [[TileTextureCache]]
+ * @see {@link TileTextureCache}
  */
 class TileTexture implements Area {
 
@@ -25,21 +26,21 @@ class TileTexture implements Area {
 
 
     /**
-     * テクスチャオブジェクト
+     * テクスチャ
      */
-    readonly texture: WebGLTexture;
+    readonly texture: GpuTexture;
 
 
     /**
      * @param z       - 地図ズームレベル
      * @param x       - X タイル座標
      * @param y       - Y タイル座標
-     * @param texture - テクスチャオブジェクト
+     * @param texture - テクスチャ
      */
     constructor( z: number,
                  x: number,
                  y: number,
-                 texture: WebGLTexture )
+                 texture: GpuTexture )
     {
         this.z = z;
         this.x = x;
@@ -50,14 +51,10 @@ class TileTexture implements Area {
 
     /**
      * リソースを破棄
-     *
-     * @param gl - WebGL レンダリングコンテキスト
      */
-    dispose( gl: WebGL2RenderingContext ): void
+    dispose(): void
     {
-        gl.deleteTexture( this.texture );
-        // @ts-ignore - これ以降は参照されないので OK
-        this.texture = null;
+        this.texture.destroy();
     }
 
 }

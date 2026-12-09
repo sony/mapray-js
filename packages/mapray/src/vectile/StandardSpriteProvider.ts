@@ -7,12 +7,12 @@ import CredentialMode, { convertCredentialModeToString } from "../CredentialMode
 /**
  * スプライトデータのための汎用的なプロバイダ実装である。
  *
- * [[requestLayout]]`()` は次の URL のオブジェクトを要求する。
+ * {@link requestLayout}`()` は次の URL のオブジェクトを要求する。
  * ```
  * prefix + options.layout_suffix
  * ```
  *
- * [[requestSheet]]`()` は次の URL のオブジェクトを要求する。
+ * {@link requestSheet}`()` は次の URL のオブジェクトを要求する。
  * ```
  * prefix + options.sheet_suffix
  * ```
@@ -20,7 +20,7 @@ import CredentialMode, { convertCredentialModeToString } from "../CredentialMode
  * `prefix` は一般的に `"http://"` または `"https://"` で始まる
  * 文字列を指定する。
  *
- * @see [[constructor]], [[Option]]
+ * @see {@link constructor}, {@link Option}
  */
 class StandardSpriteProvider extends SpriteProvider {
 
@@ -37,10 +37,10 @@ class StandardSpriteProvider extends SpriteProvider {
         this._layout_suffix = options?.layout_suffix ?? ".json";
         this._sheet_suffix  = options?.sheet_suffix  ?? ".png";
 
-        this._layout_credentials = convertCredentialModeToString( options?.layout_credentials ?? CredentialMode.OMIT );
+        this._layout_credentials = convertCredentialModeToString( options?.layout_credentials ?? CredentialMode.SAME_ORIGIN );
         this._layout_headers     = Object.assign( {}, options?.layout_headers );
 
-        this._sheet_credentials = convertCredentialModeToString( options?.sheet_credentials ?? CredentialMode.OMIT );
+        this._sheet_credentials = convertCredentialModeToString( options?.sheet_credentials ?? CredentialMode.SAME_ORIGIN );
         this._sheet_headers     = Object.assign( {}, options?.sheet_headers );
     }
 
@@ -184,7 +184,7 @@ function create_image_element( image_blob: Blob ): Promise<HTMLImageElement>
 namespace StandardSpriteProvider {
 
 /**
- * [[StandardSpriteProvider.constructor]] に与えるオプションの型である。
+ * {@link StandardSpriteProvider.constructor} に与えるオプションの型である。
  */
 export interface Option {
 
@@ -207,7 +207,7 @@ export interface Option {
     /**
      * レイアウトデータ用のクレデンシャルモード
      *
-     * @defaultValue [[CredentialMode.OMIT]]
+     * @defaultValue {@link CredentialMode.SAME_ORIGIN}
      */
     layout_credentials?: CredentialMode;
 
@@ -223,7 +223,7 @@ export interface Option {
     /**
      * 画像データ用のクレデンシャルモード
      *
-     * @defaultValue [[CredentialMode.OMIT]]
+     * @defaultValue {@link CredentialMode.SAME_ORIGIN}
      */
     sheet_credentials?: CredentialMode;
 
@@ -241,7 +241,7 @@ export interface Option {
 /**
  * リクエストに追加するヘッダーの辞書
  *
- * @see [[Option.layout_headers]], [[Option.sheet_headers]]
+ * @see {@link Option.layout_headers}, {@link Option.sheet_headers}
  */
 export interface Headers {
 

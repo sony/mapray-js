@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Custom shader effects on a glTF model</title>
+  <meta property="og:description" content="Three custom shaders written as MaterialHook functions on a glTF model: a hologram, a burning dissolve and an iridescent liquid metal" />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body { margin: 0; padding: 0; font-family: sans-serif; }
+    html, body { height: 100%; }
+    div#mapray-container { height: calc(100% - 300px); }
+    div#panel {
+        display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px;
+        background-color: #E0E0E0; border-top: solid 1px #000000; padding: 8px;
+        font-size: 13px; height: 284px; box-sizing: border-box; overflow-y: auto;
+    }
+    div#panel label { display: inline-flex; align-items: center; gap: 4px; }
+    div#about { flex: 1; min-width: 300px; }
+    pre#code {
+        flex-basis: 100%; margin: 0; padding: 6px 8px; background-color: #202020; color: #E0F0C0;
+        font-size: 12px; line-height: 1.4; border-radius: 3px; overflow-x: auto;
+    }
+    div#status { flex-basis: 100%; font-family: monospace; font-size: 12px; }
+    div#credit { flex-basis: 100%; font-size: 11px; color: #404040; }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+
+<div id="panel">
+  <label>Effect <select id="effect"></select></label>
+  <label><input id="spin" type="checkbox" checked> Rotate</label>
+  <div id="about"></div>
+  <pre id="code"></pre>
+  <div id="status">loading the model...</div>
+  <div id="credit">
+    Model: SciFiHelmet by Michael Pavlovic, converted by Norbert Nopper, from
+    <a href="https://github.com/KhronosGroup/glTF-Sample-Assets">Khronos glTF Sample Assets</a> (CC0 1.0), fetched from GitHub at run time.
+  </div>
+</div>
+
+<script>
+const ACCESS_TOKEN = "<your access token here>";
+
+const MODEL_URL = "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/8f492390ddc7a2ae221a1369ef560589cf8c70fb/Models/SciFiHelmet/glTF/SciFiHelmet.gltf";
+
+// glTF の座標系 (+Y 上・+Z 前) をアンカーのローカル系 (+Z 上) へ回す
+const GLTF_TO_ANCHOR = [ 0, Math.SQRT1_2, Math.SQRT1_2, 0 ];
+const MODEL_SCALE = 0.8;
+// glTF 座標系の最下点 (台座に載せるため)
+const MODEL_BASE = -1.4587;
+const PEDESTAL_TOP = 1;
+
+const SITE = new mapray.GeoPoint( 139.7570, 35.6802, 0 );
+
+const DEG = Math.PI / 180;
+const M_PER_DEG_LAT = mapray.GeoMath.EARTH_RADIUS * DEG;
+const M_PER_DEG_LON = M_PER_DEG_LAT * Math.cos( SITE.latitude * DEG );
+
+// 3 つのフックが共有する GLSL。法線 (GOCS) をカメラの向き (ビュー空間) へ回して、縁ほど 1 に近づく値を返す。
+// view_x / view_y / view_z はビュー空間の各軸を GOCS で表したもので、ページが毎フレーム渡す
+const RIM = `
+float rimOf( vec3 normal, vec3 position ) {
+    vec3 n = vec3( dot( normal, view_x ), dot( normal, view_y ), dot( normal, view_z ) );
+    return 1.0 - max( dot( normalize( n ), normalize( -position ) ), 0.0 );
+}`;
+
+// 格子点の乱数を三重線形補間するだけの値ノイズ (0〜1)
+const NOISE = `
+float hash3( vec3 p ) {
+    return fract( sin( dot( p, vec3( 12.9898, 78.233, 37.719 ) ) ) * 43758.5453 );
+}
+float noise3( vec3 p ) {
+    vec3 i = floor( p );
+    vec3 f = fract( p );
+    f = f * f * ( 3.0 - 2.0 * f );
+    float x00 = mix( hash3( i ),                       hash3( i + vec3( 1, 0, 0 ) ), f.x );
+    float x10 = mix( hash3( i + vec3( 0, 1, 0 ) ),     hash3( i + vec3( 1, 1, 0 ) ), f.x );
+    float x01 = mix( hash3( i + vec3( 0, 0, 1 ) ),     hash3( i + vec3( 1, 0, 1 ) ), f.x );
+    float x11 = mix( hash3( i + vec3( 0, 1, 1 ) ),     hash3( i + vec3( 1, 1, 1 ) ), f.x );
+    return mix( mix( x00, x10, f.y ), mix( x01, x11, f.y ), f.z );
+}`;
+
+const RIM_WGSL = `
+fn rimOf( normal : vec3<f32>, position : vec3<f32> ) -> f32 {
+    let n = vec3<f32>( dot( normal, u_hook.view_x ), dot( normal, u_hook.view_y ), dot( normal, u_hook.view_z ) );
+    return 1.0 - max( dot( normalize( n ), normalize( -position ) ), 0.0 );
+}`;
+
+const NOISE_WGSL = `
+fn hash3( p : vec3<f32> ) -> f32 {
+    return fract( sin( dot( p, vec3<f32>( 12.9898, 78.233, 37.719 ) ) ) * 43758.5453 );
+}
+fn noise3( p : vec3<f32> ) -> f32 {
+    let i = floor( p );
+    var f = fract( p );
+    f = f * f * ( 3.0 - 2.0 * f );
+    let x00 = mix( hash3( i ),                                 hash3( i + vec3<f32>( 1.0, 0.0, 0.0 ) ), f.x );
+    let x10 = mix( hash3( i + vec3<f32>( 0.0, 1.0, 0.0 ) ),     hash3( i + vec3<f32>( 1.0, 1.0, 0.0 ) ), f.x );
+    let x01 = mix( hash3( i + vec3<f32>( 0.0, 0.0, 1.0 ) ),     hash3( i + vec3<f32>( 1.0, 0.0, 1.0 ) ), f.x );
+    let x11 = mix( hash3( i + vec3<f32>( 0.0, 1.0, 1.0 ) ),     hash3( i + vec3<f32>( 1.0, 1.0, 1.0 ) ), f.x );
+    return mix( mix( x00, x10, f.y ), mix( x01, x11, f.y ), f.z );
+}`;
+
+const EFFECTS = [
+    {
+        label: "(none)",
+        about: "The model as its glTF materials draw it.",
+    },
+    {
+        label: "Hologram",
+        about: "Vertex: thin slices of the model jump sideways now and then, like a broken signal. "
+             + "Fragment: the textures go dark and only a cyan rim and rising scan lines glow; "
+             + "materialFinal() drops every third pixel row and flickers the result.",
+        vertex_glsl: `
+void materialVertex( inout VertexInputs v ) {
+    float slice = floor( v.position.y * 12.0 );
+    float tick = floor( time * 8.0 );
+    float glitch = step( 0.93, fract( sin( slice * 91.7 + tick * 13.1 ) * 437.5 ) );
+    v.position.x += glitch * 0.08 * sin( tick );
+}`,
+        fragment_glsl: RIM + `
+void material( inout MaterialInputs m ) {
+    float rim = pow( rimOf( m.normal, m.position ), 3.0 );
+    float scan = 0.5 + 0.5 * sin( m.altitude * 40.0 - time * 6.0 );
+    m.baseColor.rgb *= 0.05;
+    m.metallic = 0.0;
+    m.emissive = vec3( 0.1, 0.8, 1.0 ) * ( rim * 2.0 + scan * 0.25 );
+}
+void materialFinal( inout FinalInputs f ) {
+    if ( mod( f.frag_coord.y, 3.0 ) < 1.0 ) discard;
+    f.color *= 0.85 + 0.15 * sin( time * 50.0 );
+}`,
+        vertex_wgsl: `
+fn materialVertex( v : ptr<function, VertexInputs> ) {
+    let slice = floor( (*v).position.y * 12.0 );
+    let tick = floor( u_hook.time * 8.0 );
+    let glitch = step( 0.93, fract( sin( slice * 91.7 + tick * 13.1 ) * 437.5 ) );
+    (*v).position.x += glitch * 0.08 * sin( tick );
+}`,
+        fragment_wgsl: RIM_WGSL + `
+fn material( m : ptr<function, MaterialInputs> ) {
+    let rim = pow( rimOf( (*m).normal, (*m).position ), 3.0 );
+    let scan = 0.5 + 0.5 * sin( (*m).altitude * 40.0 - u_hook.time * 6.0 );
+    (*m).baseColor = vec4<f32>( (*m).baseColor.rgb * 0.05, (*m).baseColor.a );
+    (*m).metallic = 0.0;
+    (*m).emissive = vec3<f32>( 0.1, 0.8, 1.0 ) * ( rim * 2.0 + scan * 0.25 );
+}
+fn materialFinal( f : ptr<function, FinalInputs> ) {
+    if ( (*f).frag_coord.y % 3.0 < 1.0 ) { discard; }
+    (*f).color *= 0.85 + 0.15 * sin( u_hook.time * 50.0 );
+}`,
+        margin: 0.1,
+    },
+    {
+        label: "Burning dissolve",
+        about: "Vertex: each vertex hands its model-space position to the fragment hook through custom0. "
+             + "Fragment: 3D noise on that position decides which pixels burn away (discard); the edge "
+             + "next to the hole glows orange. The shadow keeps the whole model: the shadow pass does not run fragment hooks.",
+        vertex_glsl: `
+void materialVertex( inout VertexInputs v ) {
+    v.custom0.xyz = v.position;
+}`,
+        fragment_glsl: NOISE + `
+void material( inout MaterialInputs m ) {
+    float n = noise3( m.custom0.xyz * 4.0 ) * 0.7 + noise3( m.custom0.xyz * 11.0 ) * 0.3;
+    float threshold = 0.15 + 0.7 * ( 0.5 - 0.5 * cos( time * 0.8 ) );
+    if ( n < threshold ) discard;
+    float edge = 1.0 - smoothstep( 0.0, 0.06, n - threshold );
+    m.baseColor.rgb = mix( m.baseColor.rgb, vec3( 0.05 ), edge );
+    m.emissive += vec3( 3.0, 0.9, 0.1 ) * edge * 4.0;
+}`,
+        vertex_wgsl: `
+fn materialVertex( v : ptr<function, VertexInputs> ) {
+    (*v).custom0 = vec4<f32>( (*v).position, (*v).custom0.w );
+}`,
+        fragment_wgsl: NOISE_WGSL + `
+fn material( m : ptr<function, MaterialInputs> ) {
+    let n = noise3( (*m).custom0.xyz * 4.0 ) * 0.7 + noise3( (*m).custom0.xyz * 11.0 ) * 0.3;
+    let threshold = 0.15 + 0.7 * ( 0.5 - 0.5 * cos( u_hook.time * 0.8 ) );
+    if ( n < threshold ) { discard; }
+    let edge = 1.0 - smoothstep( 0.0, 0.06, n - threshold );
+    (*m).baseColor = vec4<f32>( mix( (*m).baseColor.rgb, vec3<f32>( 0.05 ), edge ), (*m).baseColor.a );
+    (*m).emissive += vec3<f32>( 3.0, 0.9, 0.1 ) * edge * 4.0;
+}`,
+    },
+    {
+        label: "Iridescent liquid metal",
+        about: "Vertex: the surface ripples along its normals with overlapping sine waves. "
+             + "Fragment: a fully metallic, glossy surface whose color shifts with the viewing angle, like a soap film.",
+        vertex_glsl: `
+void materialVertex( inout VertexInputs v ) {
+    vec3 p = v.position * 3.0;
+    float wave = sin( p.x + time * 1.7 ) * sin( p.y * 1.3 + time * 1.1 ) * sin( p.z * 0.7 - time * 1.3 );
+    v.position += v.normal * 0.04 * wave;
+}`,
+        fragment_glsl: RIM + `
+void material( inout MaterialInputs m ) {
+    float angle = rimOf( m.normal, m.position );
+    vec3 film = 0.5 + 0.5 * cos( 6.2832 * ( angle * 1.5 + time * 0.1 + vec3( 0.0, 0.33, 0.67 ) ) );
+    m.baseColor.rgb = film;
+    m.metallic = 1.0;
+    m.roughness = 0.12;
+}`,
+        vertex_wgsl: `
+fn materialVertex( v : ptr<function, VertexInputs> ) {
+    let p = (*v).position * 3.0;
+    let wave = sin( p.x + u_hook.time * 1.7 ) * sin( p.y * 1.3 + u_hook.time * 1.1 ) * sin( p.z * 0.7 - u_hook.time * 1.3 );
+    (*v).position += (*v).normal * 0.04 * wave;
+}`,
+        fragment_wgsl: RIM_WGSL + `
+fn material( m : ptr<function, MaterialInputs> ) {
+    let angle = rimOf( (*m).normal, (*m).position );
+    let film = 0.5 + 0.5 * cos( 6.2832 * ( angle * 1.5 + u_hook.time * 0.1 + vec3<f32>( 0.0, 0.33, 0.67 ) ) );
+    (*m).baseColor = vec4<f32>( film, (*m).baseColor.a );
+    (*m).metallic = 1.0;
+    (*m).roughness = 0.12;
+}`,
+        margin: 0.04,
+    },
+];
+
+// URL に ?backend=webgpu を付けると、同じフックの WGSL 版を使って描画する。
+const BACKEND = new URLSearchParams( location.search ).get( "backend" ) === "webgpu" ? mapray.Viewer.Backend.WEBGPU : mapray.Viewer.Backend.WEBGL2;
+
+const cloudApi = new mapray.cloud.CloudApiV2({
+    tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+    token: ACCESS_TOKEN,
+});
+
+const ui = {
+    effect: document.getElementById( "effect" ),
+    spin:   document.getElementById( "spin" ),
+    about:  document.getElementById( "about" ),
+    code:   document.getElementById( "code" ),
+    status: document.getElementById( "status" ),
+};
+
+const view_x = mapray.GeoMath.createVector3();
+const view_y = mapray.GeoMath.createVector3();
+const view_z = mapray.GeoMath.createVector3();
+
+
+class EffectViewer extends maprayui.StandardUIViewer {
+
+    constructor( container )
+    {
+        // Atmosphere が無いと太陽と PBR のライティングが効かない
+        super( container, {
+            dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() ),
+            backend: BACKEND,
+            atmosphere: new mapray.Atmosphere(),
+        } );
+        this.time = 0;
+        this.angle = 0;
+    }
+
+    onUpdateFrame( delta_time )
+    {
+        super.onUpdateFrame( delta_time );
+        this.time += delta_time;
+        if ( ui.spin.checked ) {
+            this.angle += delta_time * 0.4;
+            spin.setLocalQuaternion( [ 0, 0, Math.sin( this.angle / 2 ), Math.cos( this.angle / 2 ) ] );
+        }
+        // フックは時刻もカメラも知らないので、毎フレーム uniform で渡す
+        const m = this.viewer.camera.view_to_gocs;
+        mapray.GeoMath.normalize3( [ m[0], m[1], m[2] ], view_x );
+        mapray.GeoMath.normalize3( [ m[4], m[5], m[6] ], view_y );
+        mapray.GeoMath.normalize3( [ m[8], m[9], m[10] ], view_z );
+        for ( const effect of EFFECTS ) {
+            if ( !effect.hook ) continue;
+            effect.hook.setFloat( "time", this.time );
+            effect.hook.setVector3( "view_x", view_x );
+            effect.hook.setVector3( "view_y", view_y );
+            effect.hook.setVector3( "view_z", view_z );
+        }
+    }
+}
+
+const viewer = new EffectViewer( "mapray-container" );
+const scene = viewer.viewer.scene;
+
+const anchor = new mapray.GeospatialAnchor();
+anchor.setPosition( SITE );
+anchor.setAltitudeMode( mapray.AltitudeMode.CLAMP );
+scene.addNode( anchor );
+
+const spin = new mapray.Node();
+spin.setLocalPosition( [ 0, 0, PEDESTAL_TOP ] );
+anchor.addChild( spin );
+
+const model_nodes = [];
+
+
+for ( const effect of EFFECTS ) {
+    if ( !effect.fragment_glsl && !effect.vertex_glsl ) continue;
+    effect.hook = new mapray.MaterialHook( { fragment_glsl: effect.fragment_glsl, vertex_glsl: effect.vertex_glsl,
+                                             fragment_wgsl: effect.fragment_wgsl, vertex_wgsl: effect.vertex_wgsl } );
+}
+
+
+/** node 配下の全 MeshNode を集める (glTF のノード階層の中のメッシュにフックを付けるため) */
+function collectMeshNodes( node, out )
+{
+    if ( node instanceof mapray.MeshNode ) out.push( node );
+    for ( const child of node.children ) collectMeshNodes( child, out );
+}
+
+
+function codeOf( effect )
+{
+    if ( !effect.hook ) {
+        return "for ( const mesh_node of meshes_in_the_model ) mesh_node.setMaterialHook( null );";
+    }
+    const lines = [ "const hook = new mapray.MaterialHook( {" ];
+    if ( effect.vertex_glsl ) lines.push( "    vertex_glsl: `" + effect.vertex_glsl.trim() + "`," );
+    if ( effect.fragment_glsl ) lines.push( "    fragment_glsl: `" + effect.fragment_glsl.trim() + "`," );
+    if ( effect.vertex_wgsl ) lines.push( "    vertex_wgsl: `" + effect.vertex_wgsl.trim() + "`," );
+    if ( effect.fragment_wgsl ) lines.push( "    fragment_wgsl: `" + effect.fragment_wgsl.trim() + "`," );
+    lines.push( "} );" );
+    lines.push( "// every frame: hook.setFloat( \"time\", seconds ); hook.setVector3( \"view_x\", camera_x_axis_in_gocs ); ..." );
+    lines.push( "for ( const mesh_node of meshes_in_the_model ) {" );
+    lines.push( "    mesh_node.setMaterialHook( hook );" );
+    if ( effect.margin ) lines.push( "    mesh_node.setBoundsMargin( " + effect.margin + " );" );
+    lines.push( "}" );
+    return lines.join( "\n" );
+}
+
+
+function applyEffect()
+{
+    const effect = EFFECTS[Number( ui.effect.value )];
+    for ( const node of model_nodes ) {
+        node.setMaterialHook( effect.hook ?? null );
+        node.setBoundsMargin( effect.margin ?? 0 );
+    }
+    ui.about.textContent = effect.about;
+    ui.code.textContent = codeOf( effect );
+    // 溶ける効果を毎回燃え始めから見せる
+    viewer.time = 0;
+}
+
+
+function localToGeo( east, north )
+{
+    return { longitude: SITE.longitude + east / M_PER_DEG_LON, latitude: SITE.latitude + north / M_PER_DEG_LAT };
+}
+
+
+// DEM は粗い段から順に届いて getElevation の値が動くので、落ち着くまでの間はカメラを置き直す
+const camera_settle_until = performance.now() + 8000;
+
+function placeCamera()
+{
+    const elevation = viewer.viewer.getElevation( SITE );
+    const eye = localToGeo( 0, -7 );
+    viewer.setCameraPosition( { longitude: eye.longitude, latitude: eye.latitude, height: elevation + 3.2 } );
+    viewer.setLookAtPosition( { longitude: SITE.longitude, latitude: SITE.latitude, height: elevation + 2.1 } );
+    if ( performance.now() < camera_settle_until ) setTimeout( placeCamera, 400 );
+}
+
+
+viewer.viewer.sun.setSunDirection( ( () => {
+    const phi = SITE.latitude * DEG;
+    const lambda = SITE.longitude * DEG;
+    const up    = [ Math.cos( phi ) * Math.cos( lambda ), Math.cos( phi ) * Math.sin( lambda ), Math.sin( phi ) ];
+    const east  = [ -Math.sin( lambda ), Math.cos( lambda ), 0 ];
+    const north = [ -Math.sin( phi ) * Math.cos( lambda ), -Math.sin( phi ) * Math.sin( lambda ), Math.cos( phi ) ];
+    // 仰角 35 度・方位 150 度 (南南東) の太陽
+    const dir = mapray.GeoMath.createVector3();
+    for ( let i = 0; i < 3; ++i ) {
+        dir[i] = Math.cos( 35 * DEG ) * Math.sin( 150 * DEG ) * east[i]
+               + Math.cos( 35 * DEG ) * Math.cos( 150 * DEG ) * north[i]
+               + Math.sin( 35 * DEG ) * up[i];
+    }
+    return mapray.GeoMath.normalize3( dir, dir );
+} )() );
+
+EFFECTS.forEach( ( effect, index ) => {
+    const option = document.createElement( "option" );
+    option.value = String( index );
+    option.textContent = effect.label;
+    ui.effect.appendChild( option );
+} );
+ui.effect.value = "1";
+ui.effect.addEventListener( "change", applyEffect );
+applyEffect();
+placeCamera();
+
+
+// WebGPU のデバイスが使えるようになってから、シーンのリソースを作る。
+viewer.viewer.init_promise.then( async () => {
+    viewer.viewer.light_shadow?.setEnabled( true );
+    const pedestal = new mapray.MeshNode( scene.createBoxMesh( { width: 3.6, height: 3.6, depth: PEDESTAL_TOP } ),
+                                          new mapray.PbrMaterial( { base_color: [ 0.25, 0.25, 0.28, 1.0 ], roughness: 0.6 } ) );
+    pedestal.setLocalPosition( [ 0, 0, PEDESTAL_TOP / 2 ] );
+    anchor.addChild( pedestal );
+
+    const asset = new mapray.ModelAsset( scene, MODEL_URL );
+    await asset.load();
+    const fit = new mapray.Node();
+    fit.setLocalQuaternion( GLTF_TO_ANCHOR );
+    fit.setLocalScale( [ MODEL_SCALE, MODEL_SCALE, MODEL_SCALE ] );
+    fit.setLocalPosition( [ 0, 0, -MODEL_BASE * MODEL_SCALE ] );
+    const instance = asset.createInstance();
+    fit.addChild( instance );
+    spin.addChild( fit );
+    collectMeshNodes( instance, model_nodes );
+    ui.status.textContent = `loaded: ${model_nodes.length} mesh node(s) get the hook`;
+    applyEffect();
+} ).catch( error => {
+    ui.status.textContent = `load failed: ${error.message}`;
+} );
+</script>
+</body>
+</html>

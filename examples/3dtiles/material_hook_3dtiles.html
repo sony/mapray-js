@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Material hooks on 3D Tiles</title>
+  <meta property="og:description" content="MaterialHook fragment functions on PLATEAU 3D Tiles, switched from a list: a repaint with a glow, and a height ramp from MaterialInputs.altitude, both driven by user uniforms." />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body {margin: 0; padding: 0;}
+    html, body, div#mapray-container { height: 100%; }
+    .map-overlay {
+        font: 12px/20px "Robot", sans-serif;
+        position: absolute;
+        width: 300px;
+        top: 0;
+        left: 0;
+        padding: 10px;
+    }
+    .map-overlay .map-overlay-inner {
+        background-color: #fff;
+        color: #000;
+        box-shadow: 0 1px 2px rgba(0,0,0,0.1);
+        border-radius: 3px;
+        padding: 10px;
+        margin-bottom: 10px;
+    }
+    .map-overlay-inner fieldset {
+        border: none;
+        padding: 0;
+        margin: 0 0 10px;
+    }
+    .map-overlay-inner fieldset:last-child {
+        margin: 0;
+    }
+    .map-overlay-inner label {
+        display: block;
+        font-weight: bold;
+        margin: 0 0 5px;
+    }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+<div class="map-overlay top">
+    <div class="map-overlay-inner">
+        <fieldset>
+            <label>Hook</label>
+            <select id="hook">
+                <option value="paint" selected>Repaint and glow</option>
+                <option value="height">Height ramp</option>
+                <option value="none">(none)</option>
+            </select>
+        </fieldset>
+        <div id="paint_controls">
+            <fieldset>
+                <label>Paint color</label>
+                <input id="paint_color" type="color" value="#ffffff">
+            </fieldset>
+            <fieldset>
+                <label>Paint blend</label>
+                <input id="paint_blend" type="range" min="0" max="1" step="0.05" value="1">
+            </fieldset>
+            <fieldset>
+                <label>Glow</label>
+                <input id="glow" type="range" min="0" max="2" step="0.05" value="0">
+            </fieldset>
+        </div>
+        <div id="height_controls" hidden>
+            <fieldset>
+                <label>Ramp bottom <span id="low_value">0</span> m</label>
+                <input id="low" type="range" min="0" max="100" step="5" value="0">
+            </fieldset>
+            <fieldset>
+                <label>Ramp top <span id="high_value">150</span> m</label>
+                <input id="high" type="range" min="50" max="400" step="10" value="150">
+            </fieldset>
+        </div>
+    </div>
+</div>
+</body>
+</html>
+
+<script>
+  // Ellipsoidal height to elevation (geoid undulation around Tokyo).
+  const GEOID_OFFSET = -37;
+
+  // The site the height ramp is measured against. MaterialInputs.altitude approximates the
+  // ellipsoidal height as length(GOCS) - earth radius, so the site base is computed
+  // with the same formula and passed as a uniform. vertical_offset already shifts
+  // the drawn building bases down to geodetic 0, so the reference altitude is 0.
+  const SITE = new mapray.GeoPoint( 139.7454, 35.6586, 0 );
+
+  // Purple -> gold -> yellow, in the spirit of the PLATEAU VIEW height map.
+  const RAMP_LOW = [0x4c / 255, 0x39 / 255, 0x69 / 255];
+  const RAMP_MID = [0xd9 / 255, 0x97 / 255, 0x3c / 255];
+  const RAMP_HIGH = [0xf8 / 255, 0xfc / 255, 0x4e / 255];
+
+  const site_gocs = SITE.getAsGocs( mapray.GeoMath.createVector3() );
+  const site_base = Math.sqrt( site_gocs[0] * site_gocs[0] + site_gocs[1] * site_gocs[1]
+                               + site_gocs[2] * site_gocs[2] ) - mapray.GeoMath.EARTH_RADIUS;
+
+  // The paint hook replaces the sampled base color and adds a glow before the standard
+  // lighting runs, so the repainted buildings still receive sun and atmosphere.
+  // Uniform declarations are generated from the set* registrations below.
+  const paint_hook = new mapray.MaterialHook({
+    fragment_glsl: `
+      void material( inout MaterialInputs m ) {
+          m.baseColor.rgb = mix( m.baseColor.rgb, paint_color, paint_blend );
+          m.emissive += paint_color * glow;
+      }`,
+    fragment_wgsl: `
+      fn material( m : ptr<function, MaterialInputs> ) {
+          (*m).baseColor = vec4<f32>( mix( (*m).baseColor.rgb, u_hook.paint_color, u_hook.paint_blend ), (*m).baseColor.a );
+          (*m).emissive += u_hook.paint_color * u_hook.glow;
+      }`
+  });
+  paint_hook.setVector3( "paint_color", [1, 1, 1] );
+  paint_hook.setFloat( "paint_blend", 1.0 );
+  paint_hook.setFloat( "glow", 0.0 );
+
+  // The height hook only replaces the sampled base color; the standard sun and atmosphere
+  // lighting still shade the ramp.
+  const height_hook = new mapray.MaterialHook({
+    fragment_glsl: `
+      void material( inout MaterialInputs m ) {
+          float t = clamp( ( m.altitude - ramp_low_alt ) / max( ramp_high_alt - ramp_low_alt, 1.0 ), 0.0, 1.0 );
+          vec3 color = t < 0.5 ?
+              mix( ramp_low, ramp_mid, t * 2.0 ) :
+              mix( ramp_mid, ramp_high, t * 2.0 - 1.0 );
+          m.baseColor.rgb = color;
+      }`,
+    fragment_wgsl: `
+      fn material( m : ptr<function, MaterialInputs> ) {
+          let t = clamp( ( (*m).altitude - u_hook.ramp_low_alt ) / max( u_hook.ramp_high_alt - u_hook.ramp_low_alt, 1.0 ), 0.0, 1.0 );
+          let color = select(
+              mix( u_hook.ramp_mid, u_hook.ramp_high, t * 2.0 - 1.0 ),
+              mix( u_hook.ramp_low, u_hook.ramp_mid, t * 2.0 ),
+              t < 0.5 );
+          (*m).baseColor = vec4<f32>( color, (*m).baseColor.a );
+      }`
+  });
+  height_hook.setVector3( "ramp_low", RAMP_LOW );
+  height_hook.setVector3( "ramp_mid", RAMP_MID );
+  height_hook.setVector3( "ramp_high", RAMP_HIGH );
+
+  function applyRange( low, high ) {
+      height_hook.setFloat( "ramp_low_alt", site_base + low );
+      height_hook.setFloat( "ramp_high_alt", site_base + high );
+  }
+  applyRange( 0, 150 );
+
+  // URL に ?backend=webgpu を付けると、同じフックの WGSL 版を使って描画する。
+  const BACKEND = new URLSearchParams( location.search ).get( "backend" ) === "webgpu" ? mapray.Viewer.Backend.WEBGPU : mapray.Viewer.Backend.WEBGL2;
+
+  const cloudApi = new mapray.cloud.CloudApiV2({
+    tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+    token: "<your access token here>"
+  });
+
+  const uiviewer = new maprayui.StandardUIViewer( "mapray-container", {
+    dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() ),
+    backend: BACKEND,
+    atmosphere: new mapray.Atmosphere()
+  } );
+
+  // Around Shibakoen in Tokyo JP
+  uiviewer.setCameraPosition({ longitude: 139.751, latitude: 35.651, height: 600 });
+  uiviewer.setLookAtPosition({ longitude: 139.7454, latitude: 35.6586, height: 150 });
+
+  // PLATEAU Minato-ku buildings (OGC 3D Tiles)
+  const provider = new mapray.StandardTiles3DProvider({
+    url: "https://assets.cms.plateau.reearth.io/assets/3e/bb7d3c-04dc-48d0-a44e-998c8162f93e/13103_minato-ku_pref_2023_citygml_1_op_bldg_3dtiles_13103_minato-ku_lod3_no_texture/tileset.json"
+  });
+  let scene = null;
+
+  const hook_select = document.getElementById( "hook" );
+  const color_input = document.getElementById( "paint_color" );
+  const blend_input = document.getElementById( "paint_blend" );
+  const glow_input = document.getElementById( "glow" );
+  const low_input = document.getElementById( "low" );
+  const high_input = document.getElementById( "high" );
+
+  color_input.addEventListener( "input", () => {
+      const hex = parseInt( color_input.value.slice( 1 ), 16 );
+      paint_hook.setVector3( "paint_color", [ ( hex >> 16 & 0xFF ) / 0xFF, ( hex >> 8 & 0xFF ) / 0xFF, ( hex & 0xFF ) / 0xFF ] );
+  } );
+  blend_input.addEventListener( "input", () => { paint_hook.setFloat( "paint_blend", Number( blend_input.value ) ); } );
+  glow_input.addEventListener( "input", () => { paint_hook.setFloat( "glow", Number( glow_input.value ) ); } );
+  low_input.addEventListener( "input", () => {
+      document.getElementById( "low_value" ).textContent = low_input.value;
+      applyRange( Number( low_input.value ), Number( high_input.value ) );
+  } );
+  high_input.addEventListener( "input", () => {
+      document.getElementById( "high_value" ).textContent = high_input.value;
+      applyRange( Number( low_input.value ), Number( high_input.value ) );
+  } );
+
+  // One hook is set on the whole 3D Tiles scene at a time. Passing null releases the hook
+  // and brings back the standard look.
+  function applyHook() {
+      const value = hook_select.value;
+      scene.setMaterialHook( value === "paint" ? paint_hook : value === "height" ? height_hook : null );
+      document.getElementById( "paint_controls" ).hidden = value !== "paint";
+      document.getElementById( "height_controls" ).hidden = value !== "height";
+  }
+  // WebGPU のデバイスが使えるようになってから、シーンのリソースを作る。
+  uiviewer.viewer.init_promise.then( () => {
+    scene = uiviewer.viewer.b3d_collection.createTiles3DScene(provider, {
+      show_attributions: true,
+      vertical_offset: GEOID_OFFSET
+    });
+    hook_select.addEventListener( "change", applyHook );
+    applyHook();
+  } );
+</script>

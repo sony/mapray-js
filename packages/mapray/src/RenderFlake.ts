@@ -9,7 +9,7 @@ import FlakeRenderObject from "./FlakeRenderObject";
  * インスタンスを得ることができる。
  *
  * `RenderFlake` インスタンスの生成と各 LOD プロパティの設定は
- * [[FlakeCollector]] クラスが行う。
+ * {@link FlakeCollector} クラスが行う。
  */
 class RenderFlake {
 
@@ -50,6 +50,16 @@ class RenderFlake {
 
 
     /**
+     * カメラからの距離
+     */
+    distance_from_camera!: number;
+    distance_00!: number;
+    distance_10!: number;
+    distance_01!: number;
+    distance_11!: number;
+
+
+    /**
      * @param flake  地表断片
      */
     constructor( flake: Globe.Flake )
@@ -61,9 +71,9 @@ class RenderFlake {
     /**
      * レンダリングオブジェクトを検索
      */
-    getRenderObject( requireBboxMesh: boolean ): FlakeRenderObject
+    getRenderObject(): FlakeRenderObject
     {
-        return this.flake.getRenderObject( this.lod, requireBboxMesh );
+        return this.flake.getRenderObject( this.lod );
     }
 
 }

@@ -10,8 +10,8 @@ import TypeMismatchError from "./TypeMismatchError";
  *
  * パラメータ、Curve インスタンス、Updater インスンタンスを結合する。
  *
- * @see [[Curve]]
- * @see [[Updater]]
+ * @see {@link Curve}
+ * @see {@link Updater}
  */
 class Binder
 {
@@ -37,7 +37,7 @@ class Binder
      * @param type  パラメータ値の型
      * @param setter  パラメータ設定関数
      *
-     * @throws [[TypeMismatchError]] curve が type 型をサポートしていないとき
+     * @throws {@link TypeMismatchError} curve が type 型をサポートしていないとき
      */
     constructor( updater: Updater, curve: Curve, type: Type, setter: Binder.Setter )
     {
@@ -70,7 +70,7 @@ class Binder
     /**
      * パラメータ値の型
      *
-     * @see [[Binder.Setter]]
+     * @see {@link Binder.Setter}
      */
     get type(): Type { return this._type; }
 
@@ -130,9 +130,9 @@ namespace Binder {
  *
  * @param value  type 型のオブジェクト
  *
- * @see [[mapray.animation.Binder]]
- * @see [[mapray.animation.Binder.setter]]
- * @see [[mapray.animation.Binder.type]]
+ * @see {@link mapray.animation.Binder}
+ * @see {@link mapray.animation.Binder.setter}
+ * @see {@link mapray.animation.Binder.type}
  */
 export type Setter = (value: any) => void;
 

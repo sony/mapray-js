@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Control 3D Tiles quality, memory and environment</title>
+  <meta property="og:description" content="Tuning the level of detail, the drawing distance, the texture size and compression and the cache limit of OGC 3D Tiles (PLATEAU Ikeda), showing the GPU memory they use, and fitting the tiles to the terrain with the sun and the atmosphere lighting mode." />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body {margin: 0; padding: 0;}
+    html, body, div#mapray-container { height: 100%; }
+    .map-overlay {
+        font: 12px/20px "Robot", sans-serif;
+        position: absolute;
+        width: 300px;
+        top: 0;
+        left: 0;
+        padding: 10px;
+    }
+    .map-overlay .map-overlay-inner {
+        background-color: #fff;
+        color: #000;
+        box-shadow: 0 1px 2px rgba(0,0,0,0.1);
+        border-radius: 3px;
+        padding: 10px;
+        margin-bottom: 10px;
+    }
+    .map-overlay-inner fieldset {
+        border: none;
+        padding: 0;
+        margin: 0 0 10px;
+    }
+    .map-overlay-inner fieldset:last-child {
+        margin: 0;
+    }
+    .map-overlay-inner label {
+        display: block;
+        font-weight: bold;
+        margin: 0 0 5px;
+    }
+    .map-overlay-inner input[type=range] {
+        width: 100%;
+    }
+  </style>
+</head>
+<body>
+<div id="mapray-container"></div>
+<div class="map-overlay top">
+    <div class="map-overlay-inner">
+        <fieldset>
+            <label>Screen space error threshold: <span id="sse_value"></span></label>
+            <input id="sse_slider" type="range" min="1" max="128" step="1" value="19">
+        </fieldset>
+        <fieldset>
+            <label>Maximum distance: <span id="distance_value"></span></label>
+            <input id="distance_slider" type="range" min="1000" max="10000" step="500" value="10000">
+        </fieldset>
+        <fieldset>
+            <label>Cache limit</label>
+            <select id="cache_select">
+                <option value="Infinity" selected>Unlimited</option>
+                <option value="536870912">512 MiB</option>
+                <option value="134217728">128 MiB</option>
+            </select>
+        </fieldset>
+        <fieldset>
+            <label>Applied when tiles are loaded</label>
+            Max texture size
+            <select id="texture_size_select">
+                <option value="0" selected>Unlimited</option>
+                <option value="1024">1024 px</option>
+                <option value="256">256 px</option>
+            </select><br>
+            <input id="compression_check" type="checkbox" checked> Texture compression<br>
+            <button id="reload_button" type="button">Reload the tiles</button>
+        </fieldset>
+        <fieldset>
+            <label>GPU memory of loaded tiles</label>
+            <span id="gpu_info">-</span>
+        </fieldset>
+        <fieldset>
+            <label>Textures in the data</label>
+            <span id="texture_info">-</span>
+        </fieldset>
+        <fieldset>
+            <label>Vertical offset: <span id="offset_value"></span></label>
+            <input id="offset_slider" type="range" min="-60" max="20" step="1" value="-37">
+            The geoid height around Ikeda is about 37 m.
+        </fieldset>
+        <fieldset>
+            <label>Solar time: <span id="time_value"></span></label>
+            <input id="time_slider" type="range" min="6" max="18" step="0.25" value="10">
+        </fieldset>
+        <fieldset>
+            <label>Atmosphere lighting mode</label>
+            <select id="mode_select">
+                <option value="INHERIT" selected>INHERIT (follow the atmosphere)</option>
+                <option value="PHYSICAL">PHYSICAL</option>
+                <option value="SIMPLE">SIMPLE</option>
+                <option value="OFF">OFF (independent of the time)</option>
+            </select>
+        </fieldset>
+        <fieldset>
+            <label><input id="visible_check" type="checkbox" checked> Show the 3D Tiles</label>
+        </fieldset>
+    </div>
+</div>
+</body>
+</html>
+<script>
+  const MIB = 1024 * 1024;
+  // Ikeda Station, used as the center for the sun direction
+  const CENTER = { longitude: 135.4282, latitude: 34.8215 };
+
+  const cloudApi = new mapray.cloud.CloudApiV2({
+        tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+        token: "<your access token here>"
+    });
+    // The StandardUIView in the ui package includes mouse-based camera manipulation.
+    const uiviewer = new maprayui.StandardUIViewer( "mapray-container", {
+        dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() ),
+        atmosphere: new mapray.Atmosphere(),
+        sun_visualizer: new mapray.SunVisualizer( 32 )
+    } );
+  // West of Ikeda Station in Osaka JP
+  uiviewer.setCameraPosition({
+    longitude: 135.4200,
+    latitude: 34.8180,
+    height: 500
+  });
+  // Ikeda Station
+  uiviewer.setLookAtPosition({
+    longitude: 135.4282,
+    latitude: 34.8215,
+    height: 40
+  });
+
+  const sse_slider = document.getElementById( 'sse_slider' );
+  const distance_slider = document.getElementById( 'distance_slider' );
+  const cache_select = document.getElementById( 'cache_select' );
+  const texture_size_select = document.getElementById( 'texture_size_select' );
+  const compression_check = document.getElementById( 'compression_check' );
+  const offset_slider = document.getElementById( 'offset_slider' );
+  const time_slider = document.getElementById( 'time_slider' );
+
+  let scene = null;
+
+  // Texture size and compression take effect only for tiles loaded afterwards, so the scene is created again to apply them.
+  function createScene() {
+      if ( scene ) {
+          uiviewer.viewer.b3d_collection.removeScene( scene );
+      }
+      // PLATEAU Ikeda-shi buildings, LOD2 with textures (OGC 3D Tiles 1.1)
+      const provider = new mapray.StandardTiles3DProvider({
+        url: "https://assets.cms.plateau.reearth.io/assets/fc/727d0a-d7f1-4b37-b0a5-dbb5caddcb98/27204_ikeda-shi_city_2025_citygml_1_op_bldg_3dtiles_lod2/tileset.json"
+      }, {
+        // PLATEAU tiles carry no copyright string, so credit the dataset as the PLATEAU terms of use require (Public Data License 1.0, compatible with CC BY 4.0).
+        attributions: [ "出典：「3D都市モデル（Project PLATEAU）池田市（2025年度）」（国土交通省）" ]
+      });
+      scene = uiviewer.viewer.b3d_collection.createTiles3DScene( provider, {
+          show_attributions: true,
+          vertical_offset: Number( offset_slider.value ),
+          texture_compression: compression_check.checked
+      } );
+      scene.setMaxTextureSize( Number( texture_size_select.value ) );
+      applyRuntimeSettings();
+  }
+
+  // These settings take effect immediately on the tiles already loaded.
+  function applyRuntimeSettings() {
+      // A larger threshold stops the subdivision at coarser tiles.
+      scene.setSseThreshold( Number( sse_slider.value ) );
+      const max_distance = Number( distance_slider.value );
+      scene.setDistanceRange( 0, max_distance >= Number( distance_slider.max ) ? Number.POSITIVE_INFINITY : max_distance );
+      // Over the limit, tiles that have not been drawn for a while are released and fetched again when needed.
+      scene.setMaxCacheBytes( Number( cache_select.value ) );
+
+      document.getElementById( 'sse_value' ).textContent = sse_slider.value;
+      document.getElementById( 'distance_value' ).textContent =
+          max_distance >= Number( distance_slider.max ) ? "unlimited" : ( max_distance / 1000 ) + " km";
+  }
+
+  function showStatistics() {
+      // getGpuResourceInfo() walks the tile tree, so it is polled instead of being called every frame.
+      const gpu = scene.getGpuResourceInfo();
+      document.getElementById( 'gpu_info' ).textContent =
+          "textures " + ( gpu.texture_bytes / MIB ).toFixed( 1 ) + " MiB (" + gpu.texture_count + "), " +
+          "buffers " + ( gpu.buffer_bytes / MIB ).toFixed( 1 ) + " MiB, meshes " + gpu.mesh_count +
+          ", requesting " + scene.getNumRequested();
+      // Only the tiles loaded so far are known; the sizes are those before downscaling.
+      const textures = scene.getTextureSizeInfo();
+      const image_count = textures.sizes.reduce( ( sum, entry ) => sum + entry.count, 0 );
+      document.getElementById( 'texture_info' ).textContent = image_count === 0 ? "none loaded yet" :
+          image_count + " images, longest side " + textures.longest_side + " px, downscaled " + textures.downscaled_count;
+  }
+
+  // Sun direction at an equinox (declination 0), from the solar time at the center of the view.
+  function sunDirection( solar_hour ) {
+      const hour_angle = ( solar_hour - 12 ) * 15 * Math.PI / 180;
+      const latitude = CENTER.latitude * Math.PI / 180;
+      // East, north and up at the center
+      const east  = -Math.sin( hour_angle );
+      const north = -Math.cos( hour_angle ) * Math.sin( latitude );
+      const up    =  Math.cos( hour_angle ) * Math.cos( latitude );
+      // MLOCS of a GeoPoint has its x axis to the east, y to the north and z up.
+      const mlocs_to_gocs = new mapray.GeoPoint( CENTER.longitude, CENTER.latitude, 0 ).getMlocsToGocsMatrix( mapray.GeoMath.createMatrix() );
+      const m = mlocs_to_gocs;
+      return [ m[0] * east + m[4] * north + m[8]  * up,
+               m[1] * east + m[5] * north + m[9]  * up,
+               m[2] * east + m[6] * north + m[10] * up ];
+  }
+
+  function applyTime() {
+      const hour = Number( time_slider.value );
+      uiviewer.viewer.sun.setSunDirection( sunDirection( hour ) );
+      const minutes = Math.round( ( hour % 1 ) * 60 );
+      document.getElementById( 'time_value' ).textContent = Math.floor( hour ) + ":" + String( minutes ).padStart( 2, "0" );
+  }
+
+  function applyOffset() {
+      scene.setVerticalOffset( Number( offset_slider.value ) );
+      document.getElementById( 'offset_value' ).textContent = offset_slider.value + " m";
+  }
+
+  sse_slider.addEventListener( 'input', applyRuntimeSettings );
+  distance_slider.addEventListener( 'input', applyRuntimeSettings );
+  cache_select.addEventListener( 'change', applyRuntimeSettings );
+  document.getElementById( 'reload_button' ).addEventListener( 'click', createScene );
+  time_slider.addEventListener( 'input', applyTime );
+  offset_slider.addEventListener( 'input', applyOffset );
+  document.getElementById( 'mode_select' ).addEventListener( 'change', event => {
+      scene.setAtmosphereLightingMode( mapray.AtmosphereLightingMode[event.target.value] );
+  } );
+  document.getElementById( 'visible_check' ).addEventListener( 'change', event => {
+      // Visibility by category hides every 3D Tiles scene of the viewer at once.
+      uiviewer.viewer.setVisibility( mapray.Viewer.Category.TILES_3D, event.target.checked );
+  } );
+
+  createScene();
+  applyTime();
+  applyOffset();
+  setInterval( showStatistics, 1000 );
+</script>

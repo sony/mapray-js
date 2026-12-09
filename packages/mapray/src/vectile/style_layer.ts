@@ -8,7 +8,7 @@ import { Property } from "./property";
 import type { TileLayer, Feature } from "./tile_layer";
 import type { Vector4 } from "../GeoMath";
 import type Primitive from "../Primitive";
-import type { OJson } from "../util/json_type";
+import type { Json, OJson } from "../util/json_type";
 import { isObject as json_isObject } from "../util/json_type";
 import { cfa_assert } from "../util/assertion";
 
@@ -16,12 +16,12 @@ import { cfa_assert } from "../util/assertion";
 /**
  * ベクトル地図スタイルのレイヤーを表現する。
  *
- * このクラスのインスタンスは [[StyleManager]] インスタンスが保有する。
+ * このクラスのインスタンスは {@link StyleManager} インスタンスが保有する。
  *
  * @privateRemarks
  *
- * 各スタイルレイヤー型の実装では [[StyleLayer]], [[LayerFlake]],
- * [[LayerFeature]] の具象クラスをセットで定義する。
+ * 各スタイルレイヤー型の実装では {@link StyleLayer}, {@link LayerFlake},
+ * {@link LayerFeature} の具象クラスをセットで定義する。
  *
  * これらインスタンス間の動的関係は `vectile.asta` のシーケンス図
  * "LayerFlake 初期評価" と "LayerFlake 再評価" を参照のこと。
@@ -29,7 +29,7 @@ import { cfa_assert } from "../util/assertion";
 export abstract class StyleLayer {
 
     /**
-     * このレイヤーの起源である [[StyleManager]] インスタンス
+     * このレイヤーの起源である {@link StyleManager} インスタンス
      */
     public readonly style_manager: StyleManager;
 
@@ -115,6 +115,14 @@ export abstract class StyleLayer {
 
 
     /**
+     * フックプロパティに関するデータ
+     *
+     * @internal
+     */
+    public readonly __hook_property_data: HookPropertyData;
+
+
+    /**
      * インスタンスの初期化する。
      *
      * @internal
@@ -147,8 +155,6 @@ export abstract class StyleLayer {
         if ( !json_isObject( json_paint ) ) {
             throw new SyntaxError( "Layer's 'paint' property is invalid type." );
         }
-
-        const visibility = json_layout['visibility'] || 'visible';
 
         const filter_pspec: PropSpec = {
             name:         'filter',
@@ -199,6 +205,12 @@ export abstract class StyleLayer {
             cached_paint_properties:  [],
             cached_layout_properties: [],
         }
+
+        const hook_property_data: HookPropertyData = {
+            cached_properties:        new Map<string, Property>(),
+            cached_paint_properties:  [],
+            cached_layout_properties: [],
+        };
 
         for ( const prop_spec of prop_specs ) {
             // layout または paint からプロパティ値を取得
@@ -262,36 +274,19 @@ export abstract class StyleLayer {
         this.__maxzoom      = maxzoom;
         this.__flake_property_data   = flake_property_data;
         this.__feature_property_data = feature_property_data;
+        this.__hook_property_data = hook_property_data;
         this._evaluated_value_cache  = evaluated_value_cache;
 
-        this._visibility = (visibility === 'visible');
         this._properties = properties;
-    }
-
-
-    /**
-     * レイヤーの可視性
-     */
-    get visibility(): boolean { return this._visibility; }
-
-
-    /**
-     * レイヤーの可視性
-     */
-    set visibility( value: boolean )
-    {
-        this._visibility = value;
     }
 
 
     /**
      * `id` が示すプロパティを取得する。
      *
-     * [[StyleLayer]] のサブクラスの実装者が呼び出す。
-     *
-     * @internal
+     * {@link StyleLayer} のサブクラスの実装者が呼び出す。
      */
-    public __getProperty( id: string ): Property
+    public getProperty( id: string ): Property
     {
         const item = this._properties.get( id );
 
@@ -306,10 +301,8 @@ export abstract class StyleLayer {
 
     /**
      * すべてのプロパティを取得する。
-     *
-     * @internal
      */
-    public __getProperties(): IterableIterator<Property>
+    public getProperties(): IterableIterator<Property>
     {
         return this._properties.values();
     }
@@ -331,7 +324,7 @@ export abstract class StyleLayer {
 
 
     /**
-     * 引数に対応する [[LayerFlake]] インスタンスを生成する。
+     * 引数に対応する {@link LayerFlake} インスタンスを生成する。
      *
      * style フレームワークが呼び出す。
      *
@@ -358,11 +351,161 @@ export abstract class StyleLayer {
 
 
     /**
-     * レイヤーの可視性
+     * {@link PropSpec} の取得
      *
-     * 初期値は `visibility` プロパティの値になる。
+     * @param property_name - プロパティ名
+     * @returns 成功時 {@link PropSpec}, 失敗時 `undefined`
+     *
+     * @internal
      */
-    private _visibility: boolean;
+    public abstract getPropSpec( property_name: string ): PropSpec | undefined
+
+
+    /**
+     * hook expression の設定
+     *
+     * @param property_name - プロパティ名
+     * @param expression - Mapbox GL expression
+     * @returns 成功時 `true`, 失敗時 `false`, プロパティ未定義時 `undefined`
+     */
+    setHookExpression( property_name: string, expression: Json ): boolean | undefined
+    {
+        const prop_spec = this.getPropSpec( property_name );
+        if ( !prop_spec ) {
+            return undefined;
+        }
+
+        const property = this.getProperty( property_name );
+        if ( !property ) {
+            return undefined;
+        }
+
+        const global_context: GlobalContext = {
+            zoom: 0, // この時点でズームは決定できない
+            image_names: this.style_manager.__image_manager.getImageNames(),
+        };
+
+        try {
+            property.setHookEvaluator( global_context, prop_spec, expression );
+        }
+        catch ( e ) {
+            if ( e instanceof Error ) {
+                console.error( e.message );
+            }
+            else {
+                console.error( e );
+            }
+            return false;
+        }
+
+        const is_layout = property.isLayoutType();
+
+        const prev_property = this.__hook_property_data.cached_properties.get( property_name );
+        if ( !prev_property ) {
+            this.__hook_property_data.cached_properties.set( property_name, property );
+            if ( is_layout ) {
+                this.__hook_property_data.cached_layout_properties.push( property );
+            }
+            else {
+                this.__hook_property_data.cached_paint_properties.push( property );
+            }
+        }
+
+        return true;
+    }
+
+
+    /**
+     * hook expression の削除
+     *
+     * @param property_name - プロパティ名
+     * @returns 削除時 `true`, 非削除時 `false`, プロパティ未定義時 `undefined`
+     */
+    clearHookExpression( property_name: string ): boolean | undefined
+    {
+        const property = this.getProperty( property_name );
+        if ( !property ) {
+            return undefined;
+        }
+
+        property.clearHookEvaluator();
+
+        const is_layout = property.isLayoutType();
+
+        const prev_property = this.__hook_property_data.cached_properties.get( property_name );
+        if ( !prev_property ) {
+            return false;
+        }
+
+        this.__hook_property_data.cached_properties.delete( property_name );
+        if ( is_layout ) {
+            const idx = this.__hook_property_data.cached_layout_properties.indexOf( property );
+            if ( idx === -1 ) {
+                return false;
+            }
+            this.__hook_property_data.cached_layout_properties.splice( idx, 1 );
+        }
+        else {
+            const idx = this.__hook_property_data.cached_paint_properties.indexOf( property );
+            if ( idx === -1 ) {
+                return false;
+            }
+            this.__hook_property_data.cached_paint_properties.splice( idx, 1 );
+        }
+
+        return true;
+    }
+
+
+    /**
+     * hook expression の設定有無の確認
+     *
+     * @param property_name - プロパティ名
+     * @returns 設定時 `true`, 非設定時 `false`, プロパティ未定義時 `undefined`
+     */
+    hasHookExpression( property_name: string ): boolean | undefined
+    {
+        const property = this.getProperty( property_name );
+        if ( !property ) {
+            return undefined;
+        }
+
+        return property.hasHookEvaluator();
+    }
+
+
+    /**
+     * expression の取得
+     *
+     * @param property_name - プロパティ名
+     * @returns 成功時 expression, プロパティ未定義時 `undefined`
+     */
+    getExpression( property_name: string ): Json | undefined
+    {
+        const property = this.getProperty( property_name );
+        if ( !property ) {
+            return undefined;
+        }
+
+        return property.getExpression();
+    }
+
+
+    /**
+     * hook expression の取得
+     *
+     * @param property_name - プロパティ名
+     * @returns 成功時 hook expression 非設定時 null, プロパティ未定義時 `undefined`
+     */
+    getHookExpression( property_name: string ): Json | null | undefined
+    {
+        const property = this.getProperty( property_name );
+        if ( !property ) {
+            return undefined;
+        }
+
+        return property.getHookExpression();
+    }
 
 
     /**
@@ -388,12 +531,12 @@ export abstract class StyleLayer {
 /**
  * Flake インスタンス内のベクトル地図の特定レイヤー部分を表現する。
  *
- * [[StyleLayer.__createLayerFlake]] メソッドによりサブクラスのインス
+ * {@link StyleLayer.__createLayerFlake} メソッドによりサブクラスのインス
  * タンスが生成される。
  *
- * このクラスは [[StyleLayer]] のサブクラスの実装者が使用する。
+ * このクラスは {@link StyleLayer} のサブクラスの実装者が使用する。
  *
- * @typeParam StyleLayerT - 生成元のインスタンスの [[StyleLayer]] サブクラス
+ * @typeParam StyleLayerT - 生成元のインスタンスの {@link StyleLayer} サブクラス
  *
  * @internal
  */
@@ -424,7 +567,7 @@ export abstract class LayerFlake<StyleLayerT extends StyleLayer = StyleLayer> {
     /**
      * LayerFlake サブクラスから呼び出して初期化する。
      *
-     * 実際には初期化はフレームワークが [[completeInitialization]] を
+     * 実際には初期化はフレームワークが {@link completeInitialization} を
      * 呼び出した後に完了する。
      */
     protected constructor( style_layer: StyleLayerT,
@@ -486,7 +629,9 @@ export abstract class LayerFlake<StyleLayerT extends StyleLayer = StyleLayer> {
                 for ( const feature of tile_features ) {
                     if ( filter.evaluate( flake_ctx, feature ) as boolean ) {
                         const layer_feature = this.createLayerFeature( feature, flake_ctx );
-                        this._layer_features.set( feature, layer_feature );
+                        if ( layer_feature ) {
+                            this._layer_features.set( feature, layer_feature );
+                        }
                     }
                 }
             }
@@ -495,7 +640,9 @@ export abstract class LayerFlake<StyleLayerT extends StyleLayer = StyleLayer> {
                 if ( filter.evaluate( flake_ctx ) as boolean ) {
                     for ( const feature of tile_features ) {
                         const layer_feature = this.createLayerFeature( feature, flake_ctx );
-                        this._layer_features.set( feature, layer_feature );
+                        if ( layer_feature ) {
+                            this._layer_features.set( feature, layer_feature );
+                        }
                     }
                 }
             }
@@ -516,16 +663,19 @@ export abstract class LayerFlake<StyleLayerT extends StyleLayer = StyleLayer> {
 
 
     /**
-     * [[LayerFeature]] の具象クラスのインスタンスを生成する。
+     * {@link LayerFeature} の具象クラスのインスタンスを生成する。
      *
      * style フレームワークから呼び出される。
+     *
+     * SymbolFeature の座標が Flake 外の場合 DemSampler が Error を返すため undefined とする。
      *
      * @param feature     - 基となるフィーチャ
      * @param layer_flake - 生成されるインスタンスの所有者
      * @param flake_ctx   - コンテキスト
+     * @returns 通常時 {@link LayerFeature},  非適正 Feature 時 `undefined`
      */
     public abstract createLayerFeature( feature:   Feature,
-                                        flake_ctx: FlakeContext ): LayerFeature;
+                                        flake_ctx: FlakeContext ): LayerFeature | undefined;
 
 
     /**
@@ -562,7 +712,10 @@ export abstract class LayerFlake<StyleLayerT extends StyleLayer = StyleLayer> {
 
         // LayerFeature 単位の評価
         for ( const layer_feature of this._layer_features.values() ) {
-            layer_feature.__updateEvaluatedValueCache( flake_ctx, summary );
+            if ( layer_feature.__needUpdateEvaluatedValueCacheByVisibility( flake_ctx ) ) {
+                layer_feature.__syncAndEvaluatedHookPropertyValueCache( flake_ctx, summary );
+                layer_feature.__updateEvaluatedValueCache( flake_ctx, summary );
+            }
         }
 
         if ( this._layer_features.size === 0 ) {
@@ -595,7 +748,7 @@ export abstract class LayerFlake<StyleLayerT extends StyleLayer = StyleLayer> {
      *
      * 評価が終了したときに、戻り値の関数が呼び出される。
      *
-     * @see [[EvaluationSummary]]
+     * @see {@link EvaluationSummary}
      */
     public abstract startEvaluation( flake_ctx: FlakeContext ): EvaluationListener;
 
@@ -605,7 +758,7 @@ export abstract class LayerFlake<StyleLayerT extends StyleLayer = StyleLayer> {
      *
      * style フレームワークが呼び出される。
      *
-     * @see [[StyleFlake.getPrimitives]]
+     * @see {@link StyleFlake.getPrimitives}
      */
     public abstract getPrimitives( flake_ctx: FlakeContext ): Primitive[];
 
@@ -627,7 +780,7 @@ export abstract class LayerFlake<StyleLayerT extends StyleLayer = StyleLayer> {
      * プロパティ `_evaluated_value_cache` を更新して、結果を `summary`
      * に記録する。
      *
-     * @see [[__evaluateFeatures]]
+     * @see {@link __evaluateFeatures}
      */
     private update_evaluated_value_cache( flake_ctx: FlakeContext,
                                           summary:   EvaluationSummary ): void
@@ -664,7 +817,7 @@ export abstract class LayerFlake<StyleLayerT extends StyleLayer = StyleLayer> {
      * `this._layer_features` に表示されるフィーチャに対応したインスタ
      * ンスが設定される。
      *
-     * @see [[createInitailFeatures]]
+     * @see {@link createInitailFeatures}
      */
     private filterFeatures( flake_ctx: FlakeContext,
                             summary:   EvaluationSummary ): void
@@ -699,6 +852,9 @@ export abstract class LayerFlake<StyleLayerT extends StyleLayer = StyleLayer> {
                         if ( layer_feature === undefined ) {
                             // feature は不合格から合格に変わった
                             const new_feature = this.createLayerFeature( tile_feature, flake_ctx );
+                            if ( !new_feature ) {
+                                continue;
+                            }
                             summary.added_features.add( new_feature );
                         }
                     }
@@ -717,6 +873,9 @@ export abstract class LayerFlake<StyleLayerT extends StyleLayer = StyleLayer> {
                         if ( !layer_feature_map.has( tile_feature ) ) {
                             // feature は不合格から合格に変わった
                             const new_feature = this.createLayerFeature( tile_feature, flake_ctx );
+                            if ( !new_feature ) {
+                                continue;
+                            }
                             summary.added_features.add( new_feature );
                         }
                     }
@@ -750,6 +909,29 @@ export abstract class LayerFlake<StyleLayerT extends StyleLayer = StyleLayer> {
 
 
     /**
+     * LayerFeature 原点から描画位置までの最大オフセット量の取得
+     * @returns [ x 方向のオフセット最大値, y 方向のオフセット最大値 ] default. [0, 0]
+     * @internal
+     */
+    getLayerFeatureOffsetMax(): number[]
+    {
+        const ret = [0, 0];
+
+        for ( const layer_feature of this._layer_features.values() ) {
+            const offset_max = layer_feature.getLayerFeatureOffsetMax();
+            if ( ret[0] < offset_max[0] ) {
+                ret[0] = offset_max[0];
+            }
+            if ( ret[1] < offset_max[1] ) {
+                ret[1] = offset_max[1];
+            }
+        }
+
+        return ret;
+    }
+
+
+    /**
      * this に対応するタイルのレイヤー
      */
     private readonly _tile_layer: TileLayer;
@@ -769,10 +951,10 @@ export abstract class LayerFlake<StyleLayerT extends StyleLayer = StyleLayer> {
 /**
  * フィルター済みのフィーチャを表現する。
  *
- * このクラスは [[StyleLayer]] のサブクラスの実装者が使用する。
+ * このクラスは {@link StyleLayer} のサブクラスの実装者が使用する。
  *
- * @typeParam LayerFlakeT - インスタンスを生成する [[LayerFlake]] クラス
- * @typeParam FeatureT    - インスタンスに対応する [[Feature]] クラス
+ * @typeParam LayerFlakeT - インスタンスを生成する {@link LayerFlake} クラス
+ * @typeParam FeatureT    - インスタンスに対応する {@link Feature} クラス
  *
  * @internal
  */
@@ -780,16 +962,38 @@ export abstract class LayerFeature<LayerFlakeT extends LayerFlake = LayerFlake,
                                       FeatureT extends Feature    = Feature> {
 
     /**
-     * `this` に対応する [[TileLayer]] インスタンス内の [[Feature]]
+     * `this` に対応する {@link TileLayer} インスタンス内の {@link Feature}
      * インスタンス
      */
     public readonly feature: FeatureT;
 
 
     /**
-     * `this` を保有する [[LayerFlake]] インスタンス
+     * `this` を保有する {@link LayerFlake} インスタンス
      */
     public readonly layer_flake: LayerFlakeT;
+
+
+    /**
+     * visiblity Propery インスタンス
+     */
+    private readonly _prop_visibility: Property | undefined;
+
+
+    /**
+     * "visibility" は Feature プロパティか (zoom 式以外の変数式があるか) ？
+     * Feature プロパティであれば this._evaluated_value_cache に評価値が存在する。
+     */
+    private readonly _is_visibility_feature_property: boolean;
+
+
+    /**
+     * 前回の "visibility" 評価値
+     * 現在の "visibility" 評価値
+     * invisible から visible に変更になった場合は zoom 値の変化にかかわらず評価を行う
+     */
+    private _previous_evaluated_visibility: boolean;
+    private _current_evaluated_visibility: boolean;
 
 
     /**
@@ -810,13 +1014,43 @@ export abstract class LayerFeature<LayerFlakeT extends LayerFlake = LayerFlake,
         this.feature                = feature;
         this.layer_flake            = layer_flake;
         this._evaluated_value_cache = new Map();
+        this._hook_evaluated_value_cache = new Map<Property, unknown>();
 
         const style_layer   = layer_flake.style_layer;
         const style_manager = style_layer.style_manager;
         const prop_data     = style_layer.__feature_property_data;
 
+        // "visibility" プロパティは Feature Property か？
+        let is_visibility_feature_property = false;
+
         // 最初にすべてのデータ式のプロパティを評価
         for ( const property of prop_data.cached_properties ) {
+            let expr_fstate: ExprFeatureState | undefined;
+
+            // property が feature-state 演算を含み、feature の
+            // FeatureState インスタンスが存在すれば expr_fstate に設
+            // 定する
+            if ( property.hasFState() ) {
+                expr_fstate = style_manager.__findExprFeatureState( feature.id );
+            }
+
+            const value = property.evaluate( flake_ctx, feature, expr_fstate );
+            this._evaluated_value_cache.set( property, value );
+
+            if ( property.name === "visibility" ) {
+                is_visibility_feature_property = true;
+            }
+        }
+
+        this._prop_visibility = style_layer.getProperty( "visibility" );
+        this._is_visibility_feature_property = is_visibility_feature_property;
+        this._previous_evaluated_visibility = true;
+        this._current_evaluated_visibility = true;
+
+        const hook_prop_data     = style_layer.__feature_property_data;
+
+        // 最初にすべてのデータ式のプロパティを評価
+        for ( const property of hook_prop_data.cached_properties.values() ) {
             let expr_fstate: ExprFeatureState | undefined;
 
             // property が feature-state 演算を含み、feature の
@@ -853,6 +1087,11 @@ export abstract class LayerFeature<LayerFlakeT extends LayerFlake = LayerFlake,
      */
     public getEvaluatedValue( property: Property ): unknown
     {
+        const hook_value = this._hook_evaluated_value_cache.get( property );
+        if ( hook_value !== undefined ) {
+            return hook_value;
+        }
+
         const own_value = this._evaluated_value_cache.get( property );
         if ( own_value !== undefined ) {
             return own_value;
@@ -904,7 +1143,173 @@ export abstract class LayerFeature<LayerFlakeT extends LayerFlake = LayerFlake,
 
 
     /**
-     * このフィーチャの [[_evaluated_value_cache]] の内容を更新
+     * このフィーチャの {@link visibility} の評価値を取得し、後続の評価の要不要を決定
+     *
+     * style フレームワークから呼び出される。
+     *
+     * @returns 他プロパティ評価必要 `true`, 他プロパティ評価不要 `false`
+     *
+     * @internal
+     */
+    public __needUpdateEvaluatedValueCacheByVisibility( flake_ctx: FlakeContext ): boolean
+    {
+        const layer_flake   = this.layer_flake;
+        const style_layer   = layer_flake.style_layer;
+
+        // visibility プロパティが存在しない場合はデフォルトで "visible" 扱いとします。
+        if ( this._prop_visibility === undefined ) {
+
+            // "none" -> "visible" の検知を行う
+            this._previous_evaluated_visibility = this._current_evaluated_visibility;
+            this._current_evaluated_visibility = true;
+
+            return true;
+        }
+
+        const hook_prop_data     = style_layer.__hook_property_data;
+        // visibility プロパティの hook expression の値を cache から除去する
+        if ( !hook_prop_data.cached_properties.has( "visibility" ) ) {
+            this._hook_evaluated_value_cache.delete( this._prop_visibility );
+        }
+
+        // feature visibility の更新を行います。
+        // feature visibility は layout プロパティですが、
+        // paint プロパティの様に振舞うため毎フレーム更新チェックを行います。
+        if ( this._is_visibility_feature_property
+        // hook visibility 設定時は hook 値が優先して使用されるため評価は不要です。
+            && this._prop_visibility.hasHookEvaluator() === false
+        // FeatureProperty なので isConstant() === true はありえないですが
+        // hook expression と対称なコードにするため入れておきます。
+        // expression の値が定数値かつ設定済みの場合は再評価は不要です。
+            && ( !this._prop_visibility.isConstant()
+                || !this._evaluated_value_cache.has( this._prop_visibility ) ) ) {
+
+            const value = this._prop_visibility.evaluate( flake_ctx, this.feature );
+            this._evaluated_value_cache.set( this._prop_visibility, value );
+        }
+
+        // hook visibility の更新を行います。
+        if ( this._prop_visibility.hasHookEvaluator()
+        // hook expression の値が定数値かつ設定済みの場合は再評価は不要です。
+             && ( !this._prop_visibility.isHookConstant()
+                 || !this._hook_evaluated_value_cache.has( this._prop_visibility ) ) ) {
+
+            const value = this._prop_visibility.hookEvaluate( flake_ctx, this.feature );
+            this._hook_evaluated_value_cache.set( this._prop_visibility, value );
+        }
+
+        const visibility_value = this.getEvaluatedValue( this._prop_visibility );
+        if ( visibility_value === "visible"
+            // visibility が存在しない場合はデフォルトで "visible" 扱いとします。
+            || visibility_value === undefined
+            // visibility が "none" 以外もデフォルトで "visible" 扱いとします。
+            || visibility_value !== "none" ) {
+
+            // "none" -> "visible" の検知を行う
+            this._previous_evaluated_visibility = this._current_evaluated_visibility;
+            this._current_evaluated_visibility = true;
+
+            return true;
+        }
+
+        // "none" -> "visible" の検知を行う
+        this._previous_evaluated_visibility = this._current_evaluated_visibility;
+        this._current_evaluated_visibility = false;
+
+        return false;
+    }
+
+
+    /**
+     * このフィーチャの {@link _hook_evaluated_value_cache} の内容を同期して更新
+     *
+     * hook プロパティを同期して評価、評価値キャッシュを更新する。
+     *
+     * style フレームワークから呼び出される。
+     *
+     * @internal
+     */
+    public __syncAndEvaluatedHookPropertyValueCache( flake_ctx: FlakeContext, summary: EvaluationSummary ): void
+    {
+        const layer_flake   = this.layer_flake;
+        const style_layer   = layer_flake.style_layer;
+        const style_manager = style_layer.style_manager;
+        const hook_prop_data     = style_layer.__hook_property_data;
+
+        // 削除された hook expression の値を cache から除去する
+        for ( const property of this._hook_evaluated_value_cache.keys() ) {
+            const property_name = property.name;
+
+            // visibility プロパティの削除チェックは既に終えている
+            if ( property_name === "visibility" ) {
+                continue;
+            }
+
+            if ( !hook_prop_data.cached_properties.has( property_name ) ) {
+                this._hook_evaluated_value_cache.delete( property );
+
+                // layout プロパティの hook expression が削除された場合は再生成が必要
+                if ( property.isLayoutType() ) {
+                    summary.evaluated_properties.add( property );
+                }
+            }
+        }
+
+        // hook expression の値を評価して cache に保持する
+        for ( const property of hook_prop_data.cached_paint_properties ) {
+            // hook expression は定数式で すでに値が設定されている。
+            if ( property.isHookConstant()
+                && this._hook_evaluated_value_cache.has( property ) ) {
+                continue;
+            }
+
+            // fstate=1 or (fdata=1, zoom=1)
+            if ( property.hasFState() ) {
+                // fdata=?, fstate=1
+                const expr_fstate = style_manager.__findExprFeatureState( this.feature.id );
+                const value = property.hookEvaluate( flake_ctx, this.feature, expr_fstate );
+                this._hook_evaluated_value_cache.set( property, value );
+            }
+            else {
+                // fstate=0 or (fdata=1, zoom=1)
+                const value = property.hookEvaluate( flake_ctx, this.feature );
+                this._hook_evaluated_value_cache.set( property, value );
+            }
+        }
+
+        // zoom 値に関係なく layout プロパティの評価を行う
+
+        for ( const property of hook_prop_data.cached_layout_properties ) {
+            // visibility プロパティの評価は既に終えている
+            if ( property === this._prop_visibility ) {
+                continue;
+            }
+
+            // hook expression は定数式で既に値が設定されている。
+            if ( property.isHookConstant()
+                && this._hook_evaluated_value_cache.has( property ) ) {
+                continue;
+            }
+
+            // fstate=0 or (fdata=1, zoom=1)
+            const value = property.hookEvaluate( flake_ctx, this.feature );
+            const prev_value = this._hook_evaluated_value_cache.get( property );
+            this._hook_evaluated_value_cache.set( property, value );
+
+            // Feature の作り直しを要求する
+            // 新規に値を設定
+            if ( prev_value === undefined
+            // 既存値に変化が有る
+                || ( prev_value !== undefined && prev_value !== value ) ) {
+                // TODO: 重複設定
+                summary.evaluated_properties.add( property );
+            }
+        }
+    }
+
+
+    /**
+     * このフィーチャの {@link _evaluated_value_cache} の内容を更新
      *
      * 評価値が変化する可能性があるプロパティのみを評価して、評価値キャッ
      * シュを更新する。
@@ -924,6 +1329,15 @@ export abstract class LayerFeature<LayerFlakeT extends LayerFlake = LayerFlake,
 
         // paint プロパティ
         for ( const property of prop_data.cached_paint_properties ) {
+
+            // paint プロパティは常時評価されますが、
+            // hook 設定時は hook 値が優先して使用されるため評価は不要です。
+            // layout プロパティは zoom 値変更時のみ評価されるので
+            // hook 設定時も評価が必要です。
+            if ( property.hasHookEvaluator() ) {
+                continue;
+            }
+
             // fstate=1 or (fdata=1, zoom=1)
 
             if ( property.hasFState() ) {
@@ -941,16 +1355,27 @@ export abstract class LayerFeature<LayerFlakeT extends LayerFlake = LayerFlake,
             }
         }
 
+        // visibility が "none" から "visible" に変化した場合
+        // 強制的に全ての layout プロパティの再評価を行う
+        const forced_evaluate =
+            ( this._previous_evaluated_visibility === false
+                && this._current_evaluated_visibility === true ) ? true : false;
+
         // layout プロパティ
         const mods_izoom = (Math.round( flake_ctx.zoom ) !== Math.round( layer_flake.__last_zoom ));
 
-        if ( !mods_izoom ) {
+        if ( !mods_izoom && !forced_evaluate ) {
             // 整数 zoom が変化しないときは layout プロパティの評価値
             // は変化しない
             return;
         }
 
         for ( const property of prop_data.cached_layout_properties ) {
+            // visibility プロパティの評価は既に終えている
+            if ( property === this._prop_visibility ) {
+                continue;
+            }
+
             // fdata=1, fstate=0, zoom=1
             const value = property.evaluate( flake_ctx, this.feature );
             this._evaluated_value_cache.set( property, value );
@@ -962,12 +1387,57 @@ export abstract class LayerFeature<LayerFlakeT extends LayerFlake = LayerFlake,
 
 
     /**
+     * このフィーチャの {@link visibility} の評価値を取得し、描画の要不要を決定
+     *
+     * @returns 描画必要 `true`, 描画不要 `false`
+     *
+     * @internal
+     */
+    public getVisibility(): boolean
+    {
+        // visibility が存在しない場合はデフォルトで "visible" 扱いとします。
+        if ( this._prop_visibility === undefined ) {
+            return true;
+        }
+
+        const visibility_value = this.getEvaluatedValue( this._prop_visibility );
+        if ( visibility_value === "visible"
+            // visibility が存在しない場合はデフォルトで "visible" 扱いとします。
+            || visibility_value === undefined
+            // visibility が "none" 以外もデフォルトで "visible" 扱いとします。
+            || visibility_value !== "none" ) {
+            return true;
+        }
+
+        return false;
+    }
+
+
+    /**
+     * LayerFeature 原点から描画位置までの最大オフセット量の取得
+     * @returns [ x 方向のオフセット最大値, y 方向のオフセット最大値 ] default. [0, 0]
+     * @internal
+     */
+    getLayerFeatureOffsetMax(): number[]
+    {
+        return [0, 0];
+    }
+
+
+    /**
      * プロパティの評価値キャッシュ
      *
      * フィーチャ単位で違う値に評価される可能性があるプロパティの評価
      * 値はここにキャッシュされる。
      */
     private readonly _evaluated_value_cache: Map<Property, unknown>;
+
+    /**
+     * フックプロパティの評価値キャッシュ
+     *
+     * フックプロパティの評価値はここにキャッシュされる。
+     */
+    private readonly _hook_evaluated_value_cache: Map<Property, unknown>;
 
 }
 
@@ -998,11 +1468,18 @@ export class UnsupportedLayer extends StyleLayer {
         return false;
     }
 
+
+    // from StyleLayer
+    public getPropSpec( property_name: string ): PropSpec | undefined    // eslint-disable-line
+    {
+        return undefined;
+    }
+
 }
 
 
 /**
- * [[UnsupportedLayer]] 用の [[LayerFlake]] 実装クラスである。
+ * {@link UnsupportedLayer} 用の {@link LayerFlake} 実装クラスである。
  */
 class UnsupportedFlake extends LayerFlake<UnsupportedLayer> {
 
@@ -1016,7 +1493,7 @@ class UnsupportedFlake extends LayerFlake<UnsupportedLayer> {
 
     // from LayerFlake
     override createLayerFeature( _feature:   Feature,
-                                 _flake_ctx: FlakeContext ): LayerFeature
+                                 _flake_ctx: FlakeContext ): LayerFeature | undefined
     {
         // どの GeomType にも対応していないので呼び出されることはない
         throw new Error( "Unexcepted createLayerFeature call" );
@@ -1046,7 +1523,7 @@ class UnsupportedFlake extends LayerFlake<UnsupportedLayer> {
 
 
 /**
- * [[LayerFlake]] インスタンス単位で変化するプロパティに関するデータ
+ * {@link LayerFlake} インスタンス単位で変化するプロパティに関するデータ
  */
 interface FlakePropertyData {
 
@@ -1073,7 +1550,7 @@ interface FlakePropertyData {
 
 
 /**
- * [[LayerFeature]] インスタンス単位で変化するプロパティに関するデータ
+ * {@link LayerFeature} インスタンス単位で変化するプロパティに関するデータ
  */
 interface FeaturePropertyData {
 
@@ -1110,12 +1587,41 @@ interface FeaturePropertyData {
 
 
 /**
- * [[LayerFlake]] での評価の概要を知らせるためのインタフェース
+ * {@link LayerFeature} インスタンス単位で変化するフックプロパティに関するデータ
+ */
+interface HookPropertyData {
+
+    /**
+     * すべてのプロパティ
+     */
+    readonly cached_properties: Map<string, Property>;
+
+
+    /**
+     * paint カテゴリのプロパティ
+     *
+     * `cached_properties` に含まれ layout=0 のもの、
+     */
+    readonly cached_paint_properties: Array<Property>;
+
+
+    /**
+     * layout カテゴリのプロパティ
+     *
+     * `cached_properties` に含まれ layout=1 のもの、
+     */
+    readonly cached_layout_properties: Array<Property>;
+
+}
+
+
+/**
+ * {@link LayerFlake} での評価の概要を知らせるためのインタフェース
  *
- * [[LayerFlake.startEvaluation]] が返した [[EvaluationListener]] 型の
+ * {@link LayerFlake.startEvaluation} が返した {@link EvaluationListener} 型の
  * 関数の引数に与えられるオブジェクトの形式である。
  *
- * このインタフェースは [[StyleLayer]] のサブクラスの実装者が使用する。
+ * このインタフェースは {@link StyleLayer} のサブクラスの実装者が使用する。
  *
  * @internal
  */
@@ -1124,8 +1630,8 @@ export interface EvaluationSummary {
     /**
      * フィルターで追加されたフィーチャの集合
      *
-     * [[EvaluationListener]] 関数が呼び出された時点では、これらの追加
-     * されたフィーチャは [[LayerFlake._layer_features]] に存在しない。
+     * {@link EvaluationListener} 関数が呼び出された時点では、これらの追加
+     * されたフィーチャは {@link LayerFlake._layer_features} に存在しない。
      */
     added_features: Set<LayerFeature>;
 
@@ -1133,8 +1639,8 @@ export interface EvaluationSummary {
     /**
      * フィルターで削除されたフィーチャの集合
      *
-     * [[EvaluationListener]] 関数が呼び出された時点では、これらの削除
-     * されたフィーチャは [[LayerFlake._layer_features]] に存在しない。
+     * {@link EvaluationListener} 関数が呼び出された時点では、これらの削除
+     * されたフィーチャは {@link LayerFlake._layer_features} に存在しない。
      */
     deleted_features: Set<LayerFeature>;
 
@@ -1142,8 +1648,8 @@ export interface EvaluationSummary {
     /**
      * 評価値が変化した可能性のある layout プロパティの集合
      *
-     * [[EvaluationListener]] 関数が呼び出された時点の
-     * [[LayerFlake._layer_features]] に存在するフィーチャは、これらの
+     * {@link EvaluationListener} 関数が呼び出された時点の
+     * {@link LayerFlake._layer_features} に存在するフィーチャは、これらの
      * プロパティの評価値が変化した可能性のある。
      *
      * @remarks
@@ -1160,9 +1666,9 @@ export interface EvaluationSummary {
 /**
  * 評価の終了時に呼び出される関数の型
  *
- * この関数型は [[StyleLayer]] のサブクラスの実装者が使用する。
+ * この関数型は {@link StyleLayer} のサブクラスの実装者が使用する。
  *
- * @see [[LayerFlake.startEvaluation]]
+ * @see {@link LayerFlake.startEvaluation}
  *
  * @internal
  */

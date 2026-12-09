@@ -104,6 +104,28 @@ abstract class Layer {
 
 
     /**
+     * プロバイダの初期化中かを取得
+     * @internal
+     */
+    isInitializing(): boolean
+    {
+        return false;
+    }
+
+
+    /**
+     * レスポンス待ちのリクエスト数を取得
+     *
+     * @return  レスポンス待ちのリクエスト数
+     * @internal
+     */
+    getNumRequested(): number
+    {
+        return 0;
+    }
+
+
+    /**
      * フレームの最後の処理
      * 継承クラスによって実装される。
      * @internal

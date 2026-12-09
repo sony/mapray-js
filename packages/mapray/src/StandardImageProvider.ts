@@ -1,6 +1,9 @@
 import ImageProvider from "./ImageProvider";
 import Resource, { URLResource } from "./Resource";
 import CredentialMode from "./CredentialMode";
+import GeoRegion from "./GeoRegion";
+import { Attributions, dropLogoDisplay } from "./Attribution";
+import { cfa_assert } from "./util/assertion";
 
 
 
@@ -49,11 +52,17 @@ export class Hook implements ImageProvider.Hook {
 
     private _max_level!: number;
 
+    private _bounds!: GeoRegion;
+
     private _coords_part!: OrderCoords;
 
-    private _pixel_format!: ImageProvider.ColorPixelFormat;
+    private _pixel_format!: ImageProvider.ColorPixelFormat | ImageProvider.HeightmapPixelFormat;
 
     private _initialized: boolean;
+
+    private _tileRangeMap = new Map<number, TileRange>();
+
+    private _attributions?: Attributions.Json = [];
 
 
     /**
@@ -86,6 +95,10 @@ export class Hook implements ImageProvider.Hook {
             this._size      = data.size ?? 256;
             this._min_level = data.min_level;
             this._max_level = data.max_level;
+            this._bounds = new GeoRegion();
+            if ( data.bounds ) this._bounds.setRegion( data.bounds );
+            else this._bounds.setWholeRegion();
+            this._attributions = data.attributions;
 
             // タイル座標を並び替える関数
             let orderCoords: OrderCoords | null = null;
@@ -120,7 +133,7 @@ export class Hook implements ImageProvider.Hook {
             // 座標部分の URL を取得する関数
             this._coords_part = convCoords;
 
-            this._pixel_format = data?.pixel_format ?? { type: "color" };
+            this._pixel_format = data.pixel_format ?? { type: "color" };
             this._initialized = true;
         }
     }
@@ -128,7 +141,9 @@ export class Hook implements ImageProvider.Hook {
 
     async init(): Promise<ImageProvider.Info> {
         if ( !this._initialized ) {
-            const info = await this._resource.loadAsJson() as CloudInfoJson | ImageInfoJson;
+            const info = await this._resource.loadAsJson() as CloudInfoJson | ImageInfoJson | HeightmapInfoJson;
+            // logo_display は Mapray Cloud から読んだときだけ使う
+            this._attributions = this._resource.isFromMaprayCloud() ? info.attributions : dropLogoDisplay( info.attributions );
             if ( isCloudInfoJson( info ) ) {
                 const availableTypes = info.statuses.reduce( ( flags, item ) => {
                     if ( item.status === "ready" ) {
@@ -140,18 +155,49 @@ export class Hook implements ImageProvider.Hook {
                     this._resource = this._resource.resolveResource( info.url + ( info.url.endsWith( "/" ) ? "" : "/" ) + "image/" );
                     this._loadAsImage( info.image as ImageInfoJson );
                 }
+                else if ( availableTypes.heightmap ) {
+                    this._resource = this._resource.resolveResource( info.url + ( info.url.endsWith( "/" ) ? "" : "/" ) + "heightmap/" );
+                    this._loadAsHeightmap( info.heightmap as HeightmapInfoJson );
+                }
                 else {
                     console.log( "couldn't find available type", info.statuses );
                 }
+            }
+            else if ( isHeightmapInfoJson( info ) ) {
+                this._loadAsHeightmap( info );
             }
             else {
                 this._loadAsImage( info );
             }
         }
+
+        for ( let level = this._min_level; level <= this._max_level; level++ ) {
+            const tileRange = this._calcTileCoordinatesRange( this._bounds, level );
+            this._tileRangeMap.set( level, tileRange );
+        }
+
         return {
             image_size: this._size,
             zoom_level_range: new ImageProvider.Range( this._min_level, this._max_level ),
             pixel_format: this._pixel_format,
+            bounds: this._bounds,
+            attributions: this._attributions
+        };
+    }
+
+
+    private _calcTileCoordinatesRange( region: GeoRegion, level: number ): TileRange
+    {
+        const minPos = region.getPoint( 0, 0 );
+        const maxPos = region.getPoint( 1, 1 );
+        cfa_assert( minPos !== null );
+        cfa_assert( maxPos !== null );
+        const n = Math.pow( 2, level );
+        return {
+            xMin: Math.floor( n * ( ( minPos.longitude + 180 ) / 360 ) ),
+            xMax: Math.floor( n * ( ( maxPos.longitude + 180 ) / 360 ) ),
+            yMin: Math.floor( n * ( 1 - ( Math.log( Math.tan( maxPos.latitude * Math.PI / 180 ) + 1 / Math.cos( maxPos.latitude * Math.PI / 180 ) ) / Math.PI ) ) / 2 ),
+            yMax: Math.floor( n * ( 1 - ( Math.log( Math.tan( minPos.latitude * Math.PI / 180 ) + 1 / Math.cos( minPos.latitude * Math.PI / 180 ) ) / Math.PI ) ) / 2 ),
         };
     }
 
@@ -159,6 +205,8 @@ export class Hook implements ImageProvider.Hook {
     private _loadAsImage( info: ImageInfoJson ) {
         this._coords_part = ( z: number, x: number, y: number ) => { return z + "/" + x + "/" + y; };
         this._format = info.format;
+        this._bounds = new GeoRegion();
+        this._bounds.setRegion( info.bounds );
         this._min_level = info.minzoom;
         this._max_level = info.maxzoom;
         this._size = 256;
@@ -166,9 +214,34 @@ export class Hook implements ImageProvider.Hook {
     }
 
 
+    private _loadAsHeightmap( info: HeightmapInfoJson ) {
+        this._coords_part = ( z: number, x: number, y: number ) => { return z + "/" + x + "/" + y; };
+        this._format = "png";
+        this._bounds = new GeoRegion();
+        this._bounds.setRegion( info.bounds );
+        this._min_level = info.minzoom;
+        this._max_level = info.maxzoom;
+        this._size = 256;
+        const bands = info.info.bands[0];
+        this._pixel_format = {
+            type: "height",
+            offset: info.offset,
+            resolution: info.resolution,
+            no_data: bands.noDataValue,
+            min_value: bands.metadata[""].STATISTICS_MINIMUM,
+            max_value: bands.metadata[""].STATISTICS_MAXIMUM,
+        };
+    }
+
+
     /** @inheritDoc */
     async requestTile( z: number, x: number, y: number ): Promise<ImageProvider.SupportedImageTypes>
     {
+        const tileRange = this._tileRangeMap.get( z );
+        if ( !tileRange || x < tileRange.xMin || tileRange.xMax < x || y < tileRange.yMin || tileRange.yMax < y ) {
+            return Promise.resolve( null );
+        }
+
         const path = this._makePath( z, x, y );
         return await this._resource.loadSubResourceAsImage( path );
     }
@@ -189,9 +262,15 @@ export class Hook implements ImageProvider.Hook {
 
 
     /** @inheritDoc */
-    getPixelFormat(): ImageProvider.ColorPixelFormat
+    getPixelFormat(): ImageProvider.ColorPixelFormat | ImageProvider.HeightmapPixelFormat
     {
         return this._pixel_format;
+    }
+
+
+    getBounds(): GeoRegion
+    {
+        return this._bounds;
     }
 
 
@@ -203,6 +282,18 @@ export class Hook implements ImageProvider.Hook {
         return this._coords_part( z, x, y ) + "." + this._format;
     }
 
+}
+
+
+
+/**
+ * @internal
+ */
+interface TileRange {
+    xMin: number;
+    xMax: number;
+    yMin: number;
+    yMax: number;
 }
 
 
@@ -247,6 +338,11 @@ export interface ResourceInfo {
     max_level: number;
 
     /**
+     * バウンディングボックス
+     */
+    bounds?: GeoRegion.RegionData2D;
+
+    /**
      * URL の座標順序
      */
     coord_order?: StandardImageProvider.CoordOrder;
@@ -261,7 +357,14 @@ export interface ResourceInfo {
      * ピクセルフォーマット
      * @default ImageProvider.ColorPixelFormat
      */
-    pixel_format?: ImageProvider.ColorPixelFormat;
+    pixel_format?: ImageProvider.ColorPixelFormat | ImageProvider.HeightmapPixelFormat;
+
+
+    /**
+     * Attribution
+     */
+    attributions?: Attributions.Json;
+
 }
 
 
@@ -323,11 +426,36 @@ type OrderCoords = ( a: number, b: number, c: number ) => string;
 
 
 
+interface Band {
+    metadata: {
+        "": {
+            STATISTICS_MINIMUM: number;
+            STATISTICS_MAXIMUM: number;
+        };
+    };
+    noDataValue: number;
+}
+
+interface GdalInfo {
+    bands: Band[];
+}
+
+interface HeightmapInfoJson {
+    bounds: [ west: number, south: number, east: number, north: number ];
+    minzoom: number;
+    maxzoom: number;
+    offset: number;
+    resolution: number;
+    info: GdalInfo;
+    attributions?: Attributions.Json;
+}
+
 interface ImageInfoJson {
     bounds: [ west: number, south: number, east: number, north: number ];
     minzoom: number;
     maxzoom: number;
     format: "png" | "webp";
+    attributions?: Attributions.Json;
 }
 
 interface StatusJson {
@@ -339,12 +467,19 @@ interface StatusJson {
 interface CloudInfoJson {
     url: string;
     statuses: StatusJson[];
+    heightmap?: HeightmapInfoJson;
     image?: ImageInfoJson;
+    attributions?: Attributions.Json;
 }
 
-function isCloudInfoJson( info: CloudInfoJson | ImageInfoJson ): info is CloudInfoJson
+function isCloudInfoJson( info: CloudInfoJson | ImageInfoJson | HeightmapInfoJson ): info is CloudInfoJson
 {
     return "url" in info;
+}
+
+function isHeightmapInfoJson( info: ImageInfoJson | HeightmapInfoJson ): info is HeightmapInfoJson
+{
+    return "offset" in info && "resolution" in info;
 }
 
 export default StandardImageProvider;

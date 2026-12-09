@@ -38,19 +38,19 @@ class ComboVectorCurve extends Curve
      * type 型のベクトル関数を生成する。ベクトルの各要素の値は子関数の値になる。
      *
      * children を省略したときは、ベクトルの全要素が 0 となる定数関数と同等になる。children の形式に関しては
-     *    [[ComboVectorCurve.setChildren setChildren()]] を参照のこと。
+     *    {@link ComboVectorCurve.setChildren setChildren()} を参照のこと。
      *
      * @param type     関数値の型 (ベクトル型)
      * @param children  初期の全子関数
      *
-     * @throws [[TypeMismatchError]]  type または children に非対応の型が存在するとき
+     * @throws {@link TypeMismatchError}  type または children に非対応の型が存在するとき
      */
     constructor( type: Type, children?: Curve[] )
     {
         super();
 
         const dimension = AnimUtil.getDimension( type );
-        if ( dimension < 2 && dimension > 4 ) {
+        if ( dimension < 2 || dimension > 4 ) {
             // type はベクトル型ではない
             throw new TypeMismatchError( "unexpected type" );
         }
@@ -77,7 +77,7 @@ class ComboVectorCurve extends Curve
      * @param index  要素インデックス
      * @param curve  子関数
      *
-     * @throws [[TypeMismatchError]]  curve が非対応の型のとき
+     * @throws {@link TypeMismatchError}  curve が非対応の型のとき
      */
     setChild( index: number, curve: Curve )
     {
@@ -95,7 +95,7 @@ class ComboVectorCurve extends Curve
      *
      * @param curves  全子関数
      *
-     * @throws [[TypeMismatchError]]  curves に非対応の型が存在するとき
+     * @throws {@link TypeMismatchError}  curves に非対応の型が存在するとき
      */
     setChildren( curves: Curve[] )
     {
@@ -155,7 +155,7 @@ class ComboVectorCurve extends Curve
      * @param index
      * @param curve
      *
-     * @throws [[TypeMismatchError]]
+     * @throws {@link TypeMismatchError}
      */
     private _setChildCommon( index: number, curve: Curve )
     {

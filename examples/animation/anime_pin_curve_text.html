@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Text animation</title>
+    <meta property="og:description" content="Using animation to update text" />
+    <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+    <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+    <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+    <style>
+        body {margin: 0; padding: 0;}
+        html, body, div#mapray-container { height: 100%; }
+    </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+</body>
+</html>
+
+<script>
+    class CurveText extends mapray.animation.Curve
+    {
+        constructor( type, keyframes )
+        {
+            super();
+
+            if ( type != mapray.animation.Type.find("string") ) {
+                throw mapray.animation.AnimationError( "unsupported type" );
+            }
+
+            this._value_type = type;
+        }
+
+        /**
+         * @override
+         */
+        isTypeSupported( type )
+        {
+            let from_type = this._value_type;
+            return type.isConvertible( from_type );
+        }
+
+        /**
+         * @override
+         */
+        getValue( time, type )
+        {
+            let from_type  = this._value_type;
+            let from_value = this._getInterpolatedValue( time );
+            return type.convertValue( from_type, from_value );
+        }
+
+
+        /**
+         * @override
+         */
+        getInvariance( interval )
+        {
+            return new mapray.animation.Invariance();
+        }
+
+        _getInterpolatedValue( time )
+        {
+            const val = Math.floor(time.toNumber());
+            return val.toString(10);
+        }
+    }
+
+    class AnimationView extends maprayui.StandardUIViewer {
+        constructor(container, options) {
+        super(container, options);
+
+            this.updater = new mapray.animation.Updater();
+            this.is_animation_start = false;
+            this.total_time = 0;
+
+            this.createCurve();
+
+            const point = new mapray.GeoPoint(139.699985, 35.690777, 20);
+            this.AddPin(point);
+        }
+
+        onUpdateFrame(delta_time) {
+            super.onUpdateFrame(delta_time);
+
+            if (this.is_animation_start) {
+                // 経過時間の更新
+                this.total_time += delta_time;
+
+                // Updaterに時間を投げる
+                this.updater.update(mapray.animation.Time.fromNumber(this.total_time));
+            }
+        }
+
+        AddPin(geo_point) {
+            // ピンのエンティティを作成
+            var pin_entity = new mapray.TextPinEntity(this.viewer.scene);
+
+            // ピンを追加
+            pin_entity.setSize([40, 40]);
+            pin_entity.setBGColor([1, 0, 0]);
+            pin_entity.setPosition(geo_point);
+
+            // エンティティをシーンに追加
+            this.viewer.scene.addEntity(pin_entity);
+
+            this.pin_entity = pin_entity;
+
+            // UpdaterにBindingBlockを紐づける
+            this.pin_entity.animation.bind("text", this.updater, this.curve1);
+
+            this.is_animation_start = true;
+
+        }
+
+        // キーフレームデータの作成
+        createCurve() {
+            this.curve1 = new CurveText(mapray.animation.Type.find("string"));
+            // 経過時間の初期化
+            this.total_time = 0;
+        }
+    }
+
+    const cloudApi = new mapray.cloud.CloudApiV2({
+        tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+        token: "<your access token here>"
+    });
+
+    // The StandardUIView in the ui package includes mouse-based camera manipulation.
+    var uiviewer = new AnimationView( "mapray-container", { 
+        dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() )
+    } );
+
+    var lookat_position = new mapray.GeoPoint(139.69685, 35.689777, 100.0);
+    var mlocs_to_gocs = lookat_position.getMlocsToGocsMatrix( mapray.GeoMath.createMatrix() );
+    var cam_pos = mapray.GeoMath.createVector3([0, -2000, 500]);
+    var cam_pos_gocs = mapray.GeoMath.transformPosition_A(mlocs_to_gocs, cam_pos, mapray.GeoMath.createVector3() );
+    var cam_pos_iscs = new mapray.GeoPoint().setFromGocs(cam_pos_gocs);
+
+    uiviewer.setCameraPosition({
+        longitude: cam_pos_iscs.longitude,
+        latitude: cam_pos_iscs.latitude,
+        height: cam_pos_iscs.altitude
+    });
+
+    uiviewer.setLookAtPosition({
+        longitude: lookat_position.longitude,
+        latitude:  lookat_position.latitude,
+        height: lookat_position.height
+    });
+
+</script>

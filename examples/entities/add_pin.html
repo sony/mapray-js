@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Add a pin</title>
+  <meta property="og:description" content="Add a pin with Entity API" />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body {margin: 0; padding: 0;}
+    html, body, div#mapray-container { height: 100%; }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+</body>
+</html>
+
+<script>
+  const cloudApi = new mapray.cloud.CloudApiV2({
+        tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+        token: "<your access token here>"
+    });
+
+  // The StandardUIView in the ui package includes mouse-based camera manipulation.
+  const uiviewer = new maprayui.StandardUIViewer( "mapray-container", { 
+    dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() )
+  } );
+
+  uiviewer.setCameraPosition({
+    longitude: 139.766365,
+    latitude: 35.657281,
+    height: 500
+  });
+
+  uiviewer.setLookAtPosition({
+    longitude: 139.745340,
+    latitude: 35.658694,
+    height: 0
+  });
+
+  // Clamp the pins to the ground
+  const maki_pin = new mapray.MakiPinEntity( uiviewer.viewer.scene );
+  maki_pin.setAltitudeMode( mapray.AltitudeMode.CLAMP );
+  maki_pin.setSize( [ 60, 60 ] );
+  maki_pin.setMakiId( "communications-tower" );
+  maki_pin.setPosition( new mapray.GeoPoint( 139.745340, 35.658694 ) );
+  uiviewer.viewer.scene.addEntity( maki_pin );
+
+  const text_pin = new mapray.TextPinEntity( uiviewer.viewer.scene );
+  text_pin.setAltitudeMode( mapray.AltitudeMode.CLAMP );
+  text_pin.setBGColor( [ 0.7, 0.2, 0 ] );
+  text_pin.setFGColor( [ 1, 1, 1 ] );
+  text_pin.setFontSize( 30 );
+  text_pin.setText( "Shinjuku Sta." );
+  text_pin.setPosition( new mapray.GeoPoint( 139.700769, 35.689144 ) );
+  uiviewer.viewer.scene.addEntity( text_pin );
+
+  const pin = new mapray.PinEntity( uiviewer.viewer.scene );
+  pin.setAltitudeMode( mapray.AltitudeMode.CLAMP );
+  pin.setBGColor( [ 0, 0.7, 0.2 ] );
+  pin.setPosition( new mapray.GeoPoint( 139.701837, 35.658166 ) );
+  uiviewer.viewer.scene.addEntity( pin );
+
+</script>

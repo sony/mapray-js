@@ -17,6 +17,8 @@ class Primitive {
      * 描画されるメッシュ
      *
      * 構築子の `mesh` 引数が設定される。
+     *
+     * @internal
      */
     mesh: Mesh;
 
@@ -25,6 +27,8 @@ class Primitive {
      * 描画に使用するマテリアル
      *
      * 構築子の `material` 引数が設定される。
+     *
+     * @internal
      */
     material: EntityMaterial;
 
@@ -91,6 +95,8 @@ class Primitive {
      * @param mesh      - メッシュ
      * @param material  - マテリアル
      * @param transform - 変換行列
+     *
+     * @internal
      */
     constructor( glenv:     GLEnv,
                  mesh:      Mesh | null,
@@ -199,21 +205,12 @@ class Primitive {
      */
     isTranslucent( stage: RenderStage ): boolean
     {
-        return this.material.isTranslucent( stage, this );
-    }
-
-
-    /**
-     * プリミティブを描画
-     *
-     * @param stage - レンダリングステージ
-     */
-    draw( stage: RenderStage ): void
-    {
-        const material = this.material;
-        material.bindProgram();
-        material.setParameters( stage, this );
-        this.mesh.draw( material );
+        // カスタムマテリアルが WebGL API を直接呼び出す可能性があるため、その前後でステートキャッシュを無効化する
+        const builtin = this.material.is_builtin;
+        this._glenv.invalidateStateCacheAround( builtin );
+        const translucent = this.material.isTranslucent( stage, this );
+        this._glenv.invalidateStateCacheAround( builtin );
+        return translucent;
     }
 
 

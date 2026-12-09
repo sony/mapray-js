@@ -1,6 +1,8 @@
 import DemProvider from "./DemProvider";
 import CredentialMode from "./CredentialMode";
-import Util from "./util/Util";
+import Resource, { URLResource } from "./Resource";
+import { dropLogoDisplay } from "./Attribution";
+
 
 
 /**
@@ -10,8 +12,8 @@ import Util from "./util/Util";
  */
 class StandardDemProvider extends DemProvider {
 
-    constructor( data: StandardDemProvider.ResourceInfo ) {
-        super( new StandardDemProvider.Hook( data ) );
+    constructor( resource: Resource | StandardDemProvider.ResourceInfo )  {
+        super( new StandardDemProvider.Hook( resource ) );
     }
 
 }
@@ -24,61 +26,59 @@ namespace StandardDemProvider {
 
 export class Hook implements DemProvider.Hook {
 
-    private _prefix: string;
+    private _tile_index_resource: Resource;
 
-    private _suffix: string;
+    private _resource: Resource | null;
 
-    private _info: DemProvider.Info;
-
-    private _credentials: CredentialMode;
-
-    private _headers: HeadersInit;
+    private _info!: DemProvider.Info;
 
 
-    /**
-     * @param prefix   URL の先頭文字列
-     * @param suffix   URL の末尾文字列
-     * @param options  オプション集合
-     */
-    constructor( data: StandardDemProvider.ResourceInfo )
+    constructor( resource: Resource | StandardDemProvider.ResourceInfo )
     {
-        this._prefix      = data.prefix;
-        this._suffix      = data.suffix ?? StandardDemProvider.DEFAULT_SUFFIX;
-        this._info        = {
-            resolution_power: data.resolution_power,
-        };
-        this._credentials = data.credentials ?? CredentialMode.OMIT;
-        this._headers     = Object.assign( {}, data.headers );
+        // { prefix } 形式は url を持たず、そのままでは不正な URL を読みにいくため、移行先を示して止める
+        if ( !( resource instanceof Resource ) && "prefix" in resource ) {
+            throw new TypeError( "StandardDemProvider no longer accepts { prefix }; place an info.json next to the tiles and pass new URLResource( \".../info.json\" ), or pass cloudApi.getDefaultDemAsResource() for Mapray Cloud DEM" );
+        }
+        this._tile_index_resource = (resource instanceof Resource) ? resource : new URLResource( resource.url, {
+            transform: url => ( { url, credentials: resource.credentials ?? CredentialMode.OMIT, headers: resource.headers } ),
+        } );
+        this._resource            = null;
     }
 
 
-    init(): Promise<Required<DemProvider.Info>>
+    async init( options?: { signal?: AbortSignal } ): Promise<Required<DemProvider.Info>>
     {
+        const info = await this._tile_index_resource.loadAsJson( {
+            signal: options?.signal
+        } ) as DemProvider.CloudInfo | DemProvider.Info;
+        if ( DemProvider.isCloudInfo( info ) ) {
+            // cloud dataset
+            this._resource = this._tile_index_resource.resolveResource( info.url );
+            this._info     = { ...info.fileinfo, attributions: info.attributions }; // 旧フォーマットの場合、bbox以外はデフォルト値を設定
+        }
+        else {
+            // 全世界 DEM or ローカルの DEM
+            // 全世界 DEM のフォーマットの新旧の区別は Resource 作成部分( DefaultDemResource )で行い、json の内容を調整
+            this._resource = this._tile_index_resource;
+            this._info     = info;
+        }
+        // logo_display は Mapray Cloud から読んだときだけ使う
+        if ( !this._tile_index_resource.isFromMaprayCloud() ) {
+            this._info = { ...this._info, attributions: dropLogoDisplay( this._info.attributions ) };
+        }
+
         return Promise.resolve( DemProvider.applyInfoWithDefaults( this._info ) );
     }
 
 
     async requestTile( z: number, x: number, y: number, options?: { signal: AbortSignal } ): Promise<ArrayBuffer>
     {
-        const response = await fetch( this._makeURL( z, x, y ), {
-            credentials: this._credentials,
-            headers: this._headers,
-            signal: options?.signal,
+        if ( !this._resource ) {
+            throw new Error( "StandardDemProvider is not initialized" );
+        }
+        return await this._resource.loadSubResourceAsBinary( z + "/" + x + "/" + y + StandardDemProvider.DEFAULT_SUFFIX, {
+                signal: options?.signal,
         } );
-        if ( !response.ok ) throw new Error( response.statusText );
-        return await response.arrayBuffer();
-    }
-
-
-    /**
-     * URL を作成
-     * @param  z  ズームレベル
-     * @param  x  X タイル座標
-     * @param  y  Y タイル座標
-     */
-    private _makeURL( z: number, x: number, y: number )
-    {
-        return this._prefix + z + "/" + x + "/" + y + this._suffix;
     }
 
 }
@@ -93,30 +93,17 @@ export interface ResourceInfo {
 
     /**
      */
-    prefix: string; // @ToDo: url
+    url: string;
 
     /**
-     * URLの最後に付与する値
-     * @default ".bin"
-     */
-    suffix?: string;
-
-    /**
-     * 解像度の指数
+     * info.json とタイルの要求に使うクレデンシャルモード
      *
-     * DEM タイルデータ解像度の 2 を底とする対数を取得する。DEM タイルデータの解像度は必ず 2 のべき乗である。
-     *
-     * @default 8
-     */
-    resolution_power?: number;
-
-    /**
-     * クレデンシャルモード
+     * @defaultValue {@link CredentialMode.OMIT}
      */
     credentials?: CredentialMode;
 
     /**
-     * リクエストに追加するヘッダーの辞書
+     * info.json とタイルの要求に追加するヘッダーの辞書
      */
     headers?: HeadersInit;
 }

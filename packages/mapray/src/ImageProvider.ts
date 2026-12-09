@@ -1,5 +1,8 @@
 import { cfa_assert } from "./util/assertion";
 import Util from "./util/Util";
+import GeoRegion from "./GeoRegion";
+import { Attributions } from "./Attribution";
+
 
 
 /**
@@ -36,6 +39,9 @@ class ImageProvider {
     // init 後に確定する値
     private _info!: Required<ImageProvider.Info>;
 
+    private _attributions?: Attributions;
+
+
     /**
      * 引数により与えるフックにより、このプロバイダの動作（初期化処理や読み込み処理）が決定する。
      * @param hook 画像プロバイダの動作を決定するフック
@@ -59,6 +65,9 @@ class ImageProvider {
         try {
             const info = await this._hook.init();
             this._info = ImageProvider.applyInfoWithDefaults( info );
+            if ( this._info.attributions ) {
+                this._attributions = Attributions.createFromJson( this._info.attributions );
+            }
             this._status = ImageProvider.Status.INITIALIZED;
             this._init_resolvers.resolve( this._info );
             return this._info;
@@ -85,6 +94,16 @@ class ImageProvider {
     }
 
     /**
+     * 初期化中かを返す
+     * @internal
+     */
+    isInitializing(): boolean
+    {
+        return this._status === ImageProvider.Status.INITIALIZING;
+    }
+
+
+    /**
      * タイル画像をリクエストできる状態である場合は `true` を返す。
      */
     isReady(): boolean
@@ -101,6 +120,13 @@ class ImageProvider {
             default:                                   return this._info;
         }
     }
+
+
+    getAttributions(): Attributions | undefined
+    {
+        return this._attributions;
+    }
+
 }
 
 
@@ -209,7 +235,19 @@ export interface Info {
      *
      * @default ImageProvider.ColorPixelFormat
      */
-    pixel_format?: ImageProvider.ColorPixelFormat;
+    pixel_format?: ImageProvider.ColorPixelFormat | ImageProvider.HeightmapPixelFormat;
+
+    /**
+     * タイル範囲
+     *
+     * @default 地球全体
+     */
+    bounds?: GeoRegion;
+
+    /**
+     * タイルの Attribution
+     */
+    attributions?: Attributions.Json;
 
 }
 
@@ -224,6 +262,8 @@ export function applyInfoWithDefaults( info: Info ): Required<Info>
         image_size: info.image_size ?? DEFAULT_IMAGE_SIZE,
         zoom_level_range: info.zoom_level_range,
         pixel_format: info.pixel_format ?? DEFAULT_PIXEL_FORMAT,
+        bounds: info.bounds ?? DEFAULT_BOUNDS,
+        attributions: info.attributions ?? []
     };
 }
 
@@ -231,7 +271,7 @@ export function applyInfoWithDefaults( info: Info ): Required<Info>
 /**
  * 範囲
  *
- * @see {@link ImageProvider.getZoomLevelRange}
+ * @see {@link ImageProvider.Info.zoom_level_range}
  */
 export class Range {
 
@@ -273,6 +313,45 @@ export interface ColorPixelFormat {
 }
 
 
+/**
+ * ピクセル値が標高であることを意味します。
+ * ピクセル値 `(r, g, b)` から標高 `height` への変換は下記の式に従います。
+ *
+ * ```typescript
+ * height = (r * 65536 + g * 256 + b) * resolution + offset
+ * ```
+ *
+ * 算出した標高 `height` が {@link no_data} と一致する場合は、値が存在しないことを意味します。
+ */
+export interface HeightmapPixelFormat {
+    type: "height";
+
+    /**
+     * オフセット
+     */
+    offset: number;
+
+    /**
+     * 分解能
+     */
+    resolution: number;
+
+    /**
+     * 値が存在しないことを示す値（NoData）
+     * 通常は、タイリング前のデータである GeoTiff などに含まれています。
+     */
+    no_data: number;
+
+    /**
+     * 標高の最大値
+     */
+    max_value: number;
+
+    /**
+     * 標高の最小値
+     */
+    min_value: number;
+}
 
 /** @internal */
 export const enum Status {
@@ -309,6 +388,8 @@ export const DEFAULT_IMAGE_SIZE = 256;
 export const DEFAULT_PIXEL_FORMAT: ImageProvider.ColorPixelFormat = {
     type: "color",
 };
+export const DEFAULT_BOUNDS = new GeoRegion();
+DEFAULT_BOUNDS.setWholeRegion();
 
 
 

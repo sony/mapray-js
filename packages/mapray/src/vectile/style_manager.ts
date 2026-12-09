@@ -10,6 +10,8 @@ import { isObject as json_isObject,
          isArray as json_isArray,
          clone as json_clone } from "../util/json_type";
 import type { TileProvider } from "./TileProvider";
+import { StandardTileProvider } from "./StandardTileProvider";
+import { StandardProviderFactory, createAttributionsFromHtml } from "./StandardProviderFactory";
 import type { SpriteProvider } from "./SpriteProvider";
 import { ProviderFactory } from "./ProviderFactory";
 import { FeatureState } from "./FeatureState";
@@ -20,9 +22,12 @@ import { TraverserManager, TraverseContext } from "./traverser";
 import { Renderer } from "./renderer";
 import { sdfield_readiness } from "./sdfield";
 import { RequestResult, CancelHelper } from "../RequestResult";
-import type RenderStage from "../RenderStage";
+import RenderStage from "../RenderStage";
+import { Attributions } from "../Attribution";
 import Globe from "../Globe";
 import type Viewer from "../Viewer";
+import type Resource from "../Resource";
+import type { VectileDatasetResource } from "../cloud/CloudApiResource";
 import { cfa_assert } from "../util/assertion";
 
 
@@ -37,7 +42,7 @@ create_schema_error(): SyntaxError
 
 
 /**
- * [[collectStyleInfo]] により収集したソース情報の型
+ * {@link collectStyleInfo} により収集したソース情報の型
  */
 interface SourceInfo {
 
@@ -56,7 +61,7 @@ interface SourceInfo {
 
 
 /**
- * [[collectStyleInfo]] により収集したスタイル情報の型
+ * {@link collectStyleInfo} により収集したスタイル情報の型
  */
 interface CollectedStyleInfo {
 
@@ -120,6 +125,7 @@ async function loadMetaData( source_dict: Map<string, SourceInfo>,
         const copied_meta = {
             min_level: metadata.min_level,
             max_level: metadata.max_level,
+            attributions: metadata.attributions,
         };
 
         result_dict.set( src_ids[i], copied_meta );
@@ -138,7 +144,7 @@ async function loadMetaData( source_dict: Map<string, SourceInfo>,
  *
  * @returns 収集したスタイルの情報
  *
- * 例外は [[StyleManager.create]] を参照のこと。
+ * 例外は {@link StyleManager.create} を参照のこと。
  */
 function
 collectStyleInfo( json_style: Json,
@@ -230,9 +236,9 @@ collectStyleInfo( json_style: Json,
 
 
 /**
- * [[StyleLayer]] の具象クラスのインスタンスを生成する関数の型
+ * {@link StyleLayer} の具象クラスのインスタンスを生成する関数の型
  *
- * @param owner       生成されるレイヤーを所有する [[StyleManager]] インスタンス
+ * @param owner       生成されるレイヤーを所有する {@link StyleManager} インスタンス
  * @param json_layer  JONS 形式のレイヤーデータ
  *
  * @internal
@@ -246,14 +252,14 @@ export interface LayerCreator {
 
 
 /**
- * `layer_type` 型の [[StyleLayer]] インスタンスを生成する関数
+ * `layer_type` 型の {@link StyleLayer} インスタンスを生成する関数
  * `creator` を登録する。
  *
  * また、そのモジュールが準備可能になったかどうかを監視するためのオブ
  * ジェクト `readiness` を登録する。
  *
  * @param layer_type - レイヤー型を表す文字列
- * @param creator    - [[StyleLayer]] インスタンスを生成する関数
+ * @param creator    - {@link StyleLayer} インスタンスを生成する関数
  * @param readiness  - モジュールが準備可能になったかどうかを監視するためのオブジェクト
  *
  * @internal
@@ -268,7 +274,7 @@ export function registerLayerModule( layer_type: string,
 
 
 /**
- * 登録済みの [[StyleLayer]] インスタンスを生成する関数
+ * 登録済みの {@link StyleLayer} インスタンスを生成する関数
  */
 const registered_layer_creators = new Map<string, LayerCreator>();
 
@@ -282,7 +288,7 @@ const registered_module_readiness: Promise<void>[] = [sdfield_readiness];
 /**
  * ベクトル地図のスタイル全体を管理する。
  *
- * [[create]] メソッドにより `StyleManager` インスタンスを生成すること
+ * {@link create} メソッドにより `StyleManager` インスタンスを生成すること
  * ができる。
  *
  * 以下は、すべてのレイヤータイプで共通に使用できるプロパティである。
@@ -324,19 +330,19 @@ const registered_module_readiness: Promise<void>[] = [sdfield_readiness];
  * [formatted](https://docs.mapbox.com/mapbox-gl-js/style-spec/types/#formatted)
  * 型の値を指定することはできない。
  *
- * @see [[Viewer.setVectileManager]]
+ * @see {@link Viewer.setVectileManager}
  */
 class StyleManager {
 
     /**
      * インスタンスを生成する。
      *
-     * 生成された [[StyleManager]] インスタンスは `viewer` にのみ設定
+     * 生成された {@link StyleManager} インスタンスは `viewer` にのみ設定
      * することができる。
      *
      * 例外のスローは `Promise` の拒否を通して通知される。
      *
-     * @param viewer           - 設定することが可能な [[Viewer]] インスタンス
+     * @param viewer           - 設定することが可能な {@link Viewer} インスタンス
      * @param json_style       - JSON 形式のスタイルデータ
      * @param provider_factory - プロバイダを生成するためのオブジェクト
      *
@@ -360,7 +366,7 @@ class StyleManager {
      *
      * `json_style` の構造がスタイルのスキーマに適合しないとき。
      *
-     * @see [[Viewer.setVectileManager]]
+     * @see {@link Viewer.setVectileManager}
      */
     static create( viewer: Viewer,
                    json_style: OJson,
@@ -378,6 +384,83 @@ class StyleManager {
             canceller: () => cancel_helper.cancel(),
 
         };
+    }
+
+
+    /**
+     * Vectileデータセットで定義されたスタイルリストを取得
+     * @see {@link mapray.cloud.CloudApi.getVectileDatasetAsResource}
+     * @experimental
+     */
+    static async load( viewer: Viewer, resource: VectileDatasetResource, option: { style?: string | OJson } = {} ): Promise<StyleManager>
+    {
+        // load dataset
+        const dataset = await resource.loadDataset();
+        const data_url = dataset.getUrl();
+        const data_resource = resource.resolveResource( data_url );
+
+        // load style
+        let json_style: OJson;
+        if ( json_isObject( option.style ) ) {
+            json_style = option.style;
+        }
+        else {
+            // Pre-load dataset to get styles
+            const styles = await data_resource.loadSubResourceAsJson( "style" ) as { name: string }[];
+            let style_name: string | undefined = undefined;
+            if ( option.style ) {
+                if ( typeof option.style === "string" ) {
+                    for (const style of styles) {
+                        if ( style.name === option.style ) {
+                            style_name = option.style;
+                            break;
+                        }
+                    }
+                    if ( !style_name ) {
+                        console.warn( `Cannot find mvt_style named "${option.style}"` );
+                    }
+                }
+            }
+            if ( !style_name ) {
+                if ( styles.length === 0 ) {
+                    throw new Error( "No mvt_style found" );
+                }
+                style_name = styles[0].name;
+            }
+
+            let text = await data_resource.loadSubResourceAsText( "style/" + style_name );
+            while ( true ) { // avoid bugs
+                if ( json_isObject( text ) ) {
+                    json_style = text as OJson;
+                    break;
+                }
+                else if ( typeof text !== "string" ) {
+                    throw new Error( "failed to parse mvt_style" );
+                }
+                text = JSON.parse( text );
+            }
+        }
+
+        // create provider factory
+        const provider_factory = new StandardProviderFactory( data_resource.resolveResource( "mvt/" ), {
+            create_metadata: ( source_id, source ) => {
+                cfa_assert( json_isArray( source.tiles ) );
+                cfa_assert( typeof source.tiles[0] === "string" );
+                const url_pattern = source.tiles[0];
+                return {
+                    min_level: source.minzoom as number | undefined ?? 0,
+                    max_level: source.maxzoom as number | undefined ?? 22,
+                    attributions: (
+                        url_pattern.startsWith( data_url )     ? dataset.getAttributions():
+                        typeof source.attribution === "string" ? createAttributionsFromHtml( source.attribution ):
+                        undefined
+                    ),
+                }
+            }
+        });
+
+        const cancel_helper = new CancelHelper();
+        return await StyleManager._create( viewer, json_style, provider_factory, cancel_helper );
     }
 
 
@@ -406,7 +489,7 @@ class StyleManager {
     /**
      * インスタンスの初期化する。
      *
-     * [[create]], [[__createDefualtInstance]] が使用する。
+     * {@link create}, `__createDefualtInstance` が使用する。
      *
      * @privateRemarks
      *
@@ -437,12 +520,12 @@ class StyleManager {
 
 
     /**
-     * `this` が設定されている [[Viewer]] インスタンスを取得する。
+     * `this` が設定されている {@link Viewer} インスタンスを取得する。
      *
-     * `this` がどの [[Viewer]] インスタンスにも設定されていないときは
+     * `this` がどの {@link Viewer} インスタンスにも設定されていないときは
      * `null` を得る。
      *
-     * @see [[Viewer.setVectileManager]]
+     * @see {@link Viewer.setVectileManager}
      */
     get viewer(): Viewer
     {
@@ -470,7 +553,7 @@ class StyleManager {
 
 
     /**
-     * `json_layers` の各レイヤーデータを解析して [[StyleLayer]] イン
+     * `json_layers` の各レイヤーデータを解析して {@link StyleLayer} イン
      * スタンスを生成し、`this._layers` に追加する。
      */
     private parseLayers( json_layers: Iterable<OJson> ): void
@@ -528,13 +611,24 @@ class StyleManager {
 
 
     /**
+     * `Source ID` の反復子を取得する。
+     *
+     * @internal
+     */
+    public __getSourceIds(): IterableIterator<string>
+    {
+        return this._sources.keys();
+    }
+
+
+    /**
      * インスタンスに含まれるレイヤーの数を返す。
      */
     get num_layers(): number { return this._layers.size; }
 
 
     /**
-     * [[FeatureState]] インスタンスの数を返す。
+     * {@link FeatureState} インスタンスの数を返す。
      */
     get num_feature_states(): number { return this._feature_states.size; }
 
@@ -580,10 +674,10 @@ class StyleManager {
 
 
     /**
-     * 指定 ID の [[FeatureState]] インスタンスを確保する。
+     * 指定 ID の {@link FeatureState} インスタンスを確保する。
      *
      * フィーチャ ID が `fid` であるフィーチャのための
-     * [[FeatureState]] インスタンスを確保する。
+     * {@link FeatureState} インスタンスを確保する。
      *
      * 具体的には、インスタンスがすでに存在すれば取得して、存在しなけ
      * れば生成して返す。
@@ -605,10 +699,10 @@ class StyleManager {
 
 
     /**
-     * 指定 ID の [[FeatureState]] インスタンスを取得する。
+     * 指定 ID の {@link FeatureState} インスタンスを取得する。
      *
      * フィーチャ ID が `fid` であるフィーチャのための
-     * [[FeatureState]] インスタンスを取得する。
+     * {@link FeatureState} インスタンスを取得する。
      *
      * インスタンスが存在しなければ `undefined` を返す。
      *
@@ -621,7 +715,7 @@ class StyleManager {
 
 
     /**
-     * 保有する [[FeatureState]] インスタンスを列挙するオブジェクトを
+     * 保有する {@link FeatureState} インスタンスを列挙するオブジェクトを
      * 取得する。
      *
      * @category Feature State
@@ -633,9 +727,9 @@ class StyleManager {
 
 
     /**
-     * 保有する [[FeatureState]] インスタンスをすべて削除する。
+     * 保有する {@link FeatureState} インスタンスをすべて削除する。
      *
-     * 削除された [[FeatureState]] インスタンスは無効となり、どのよう
+     * 削除された {@link FeatureState} インスタンスは無効となり、どのよう
      * な操作も行えなくなる。
      *
      * @category Feature State
@@ -653,24 +747,24 @@ class StyleManager {
 
 
     /**
-     * @param fid  削除する [[FeatureState]] インスタンスの ID
+     * @param fid  削除する {@link FeatureState} インスタンスの ID
      */
     deleteFeatureState( fid: number ): void;
 
 
     /**
-     * @param fstate  削除する [[FeatureState]] インスタンス
+     * @param fstate  削除する {@link FeatureState} インスタンス
      */
     deleteFeatureState( fstate?: FeatureState ): void;
 
 
     /**
-     * 指定した [[FeatureState]] インスタンスを削除する。
+     * 指定した {@link FeatureState} インスタンスを削除する。
      *
-     * `fid` に対応する [[FeatureState]] インスタンスが `this` に存在
+     * `fid` に対応する {@link FeatureState} インスタンスが `this` に存在
      * しない、または `fstate` を省略したときは何も行わない。
      *
-     * 削除された [[FeatureState]] インスタンスは無効となり、どのよう
+     * 削除された {@link FeatureState} インスタンスは無効となり、どのよう
      * な操作も行うことができなくなる。
      *
      * @category Feature State
@@ -735,7 +829,7 @@ class StyleManager {
      *
      * @remarks
      *
-     * 画像を `this` から削除した後に、[[addImage]] により ID が `id`
+     * 画像を `this` から削除した後に、{@link addImage} により ID が `id`
      * である別の画像を `this` に追加することができる。
      *
      * @category Image
@@ -779,7 +873,7 @@ class StyleManager {
 
 
     /**
-     * 指定したフィーチャ ID の [[ExprFeatureState]] インスタンスを検
+     * 指定したフィーチャ ID の {@link ExprFeatureState} インスタンスを検
      * 索する。
      *
      * @internal
@@ -795,7 +889,7 @@ class StyleManager {
      * スタイルレイヤーの描画処理
      *
      * @param stage - 現行のレンダリングステージ
-     * @param globe - 参照する [[Globe]] インスタンス
+     * @param globe - 参照する {@link Globe} インスタンス
      *
      * @internal
      */
@@ -825,16 +919,16 @@ class StyleManager {
 
 
     /**
-     * [[StyleManager]] インスタンスのすべての処理を取り消す。
+     * {@link StyleManager} インスタンスのすべての処理を取り消す。
      *
-     * このメソッドを呼び出した後に、再び `this` を [[Viewer]] インス
+     * このメソッドを呼び出した後に、再び `this` を {@link Viewer} インス
      * タンスに設定することができる。
      *
-     * @param globe - [[Viewer]] インスタンスが保持する [[Globe]]
+     * @param globe - {@link Viewer} インスタンスが保持する {@link Globe}
      *                インスタンス
      *
      * @internal
-     * このメソッドは [[Viewer]] が呼び出す。
+     * このメソッドは {@link Viewer} が呼び出す。
      */
     public __cancel( globe: Globe ): void
     {
@@ -864,7 +958,7 @@ class StyleManager {
      * タイルデータをリクエストできるかどうかを返す。
      *
      * @internal
-     * [[StyleFlake._canRequestTile]] から呼び出される。
+     * `StyleFlake._canRequestTile` から呼び出される。
      */
     public __canRequestTile(): boolean
     {
@@ -878,11 +972,76 @@ class StyleManager {
      * @param delta - タイル数の増減
      *
      * @internal
-     * [[StyleFlake._countTileRequested]] から呼び出される。
+     * `StyleFlake._countTileRequested` から呼び出される。
      */
     public __countTileRequested( delta: number ): void
     {
         this._num_tiles_requested += delta;
+    }
+
+
+    /**
+     * 現在リクエスト中の mvt タイル数を返す。
+     *
+     * @internal
+     * {@link Viewer._updateLoadStatus} から呼び出される。
+     */
+    public __getNumTilesRequested(): number
+    {
+        return this._num_tiles_requested;
+    }
+
+
+    /**
+     * LayerFeature 原点から描画位置までの最大オフセット量の取得
+     * @param flake - 検索対象 Flake
+     * @param offset_max - [ x 方向のオフセット最大値, y 方向のオフセット最大値 ] default. [0, 0]
+     * @internal
+     */
+    private _getLayerFeatureOffsetMax( flake: Globe.Flake, offset_max: number[] )
+    {
+        // @ts-ignore
+        const style_flake = flake._style_flake;
+        if ( style_flake ) {
+            const max = style_flake.getLayerFeatureOffsetMax();
+            if ( offset_max[0] < max[0] ) {
+                offset_max[0] = max[0];
+            }
+            if ( offset_max[1] < max[1] ) {
+                offset_max[1] = max[1];
+            }
+        }
+
+        for ( const child of flake.children ) {
+            if ( !child ) {
+                continue;
+            }
+            this._getLayerFeatureOffsetMax( child, offset_max );
+        }
+    }
+
+
+    /**
+     * Pick に最低限必要なビューポートサイズの取得
+     * @returns [ ビューポート幅, ビューポート高さ ]
+     * @internal
+     */
+    getMinimumViewportSizeForPick( globe: Globe ): number[]
+    {
+        const root_flake = globe.root_flake;
+        const offset_max = [0, 0];
+
+        this._getLayerFeatureOffsetMax( root_flake, offset_max );
+
+        // 整数化
+        let viewport_x = Math.ceil( offset_max[0] * 2 );
+        let viewport_y = Math.ceil( offset_max[1] * 2 );
+
+        // 奇数化
+        viewport_x |= 0x01;
+        viewport_y |= 0x01;
+
+        return [ viewport_x, viewport_y ];
     }
 
 
@@ -912,7 +1071,7 @@ class StyleManager {
     private _num_tiles_requested;
 
     /**
-     * [[_max_tiles_requested]] の既定値
+     * {@link _max_tiles_requested} の既定値
      */
     private static readonly _DEFAULT_MAX_TILES_REQUESTED = 50;
 
@@ -925,23 +1084,23 @@ namespace StyleManager {
 /**
  * 追加可能な画像の型
  *
- * [[StyleManager.addImage]] の `src_image` 引数に指定可能な画像オブジェ
+ * {@link StyleManager.addImage} の `src_image` 引数に指定可能な画像オブジェ
  * クトの型である。
  */
-export type ImageSource = TexImageSource & CanvasImageSource;
+export type ImageSource = (ImageBitmap | ImageData | HTMLImageElement | HTMLCanvasElement | HTMLVideoElement | OffscreenCanvas) & CanvasImageSource; // @ToDo: Support TexImageSource
 
 
 /**
  * 画像追加時のオプションの型
  *
- * [[StyleManager.addImage]] の `options` 引数に指定可能なオブジェクト
+ * {@link StyleManager.addImage} の `options` 引数に指定可能なオブジェクト
  * の型である。
  */
 export interface ImageOption {
 
     /**
      *
-     * [[StyleManager.addImage]] で追加した画像に対し、色を指定したり縁取りを
+     * {@link StyleManager.addImage} で追加した画像に対し、色を指定したり縁取りを
      * 表示できるようにするためには `sdf` プロパティに `true` を指定する。
      * その場合、元画像の色は無視され、アルファ値が図形の形状として使われる。
      *

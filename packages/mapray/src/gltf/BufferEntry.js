@@ -18,6 +18,7 @@ class BufferEntry {
         this._buffer = buffer;
         this._attrib_accessors = [];
         this._index_accessors  = [];
+        this._cpu_accessors    = [];
     }
 
 
@@ -45,6 +46,15 @@ class BufferEntry {
     addIndexAccessor( accessor )
     {
         this._index_accessors.push( accessor );
+    }
+
+
+    /**
+     * CPU で読む Accessor インスタンスを追加 (バイトオーダーの書き換えだけを受け、バッファの分割は受けない)
+     */
+    addCpuAccessor( accessor )
+    {
+        this._cpu_accessors.push( accessor );
     }
 
 
@@ -100,7 +110,7 @@ class BufferEntry {
      */
     _getUnitedOriginalAccessors()
     {
-        return BufferEntry._getOriginalAccessors( this._attrib_accessors.concat( this._index_accessors ) );
+        return BufferEntry._getOriginalAccessors( this._attrib_accessors.concat( this._index_accessors, this._cpu_accessors ) );
     }
 
 

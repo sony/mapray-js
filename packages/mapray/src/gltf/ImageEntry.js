@@ -13,6 +13,23 @@ class ImageEntry {
     {
         this._image           = image;
         this._texinfo_objects = [];
+        this._failed          = false;
+    }
+
+
+    /**
+     * 画像を読めなかったか
+     * @type {boolean}
+     */
+    get failed() { return this._failed; }
+
+
+    /**
+     * 画像を読めなかったことを記録する
+     */
+    markFailed()
+    {
+        this._failed = true;
     }
 
 
@@ -36,6 +53,19 @@ class ImageEntry {
 
 
     /**
+     * 登録した TextureInfo を取り出し、この画像から外す
+     *
+     * @return {mapray.gltf.TextureInfo[]}
+     */
+    takeTextureInfos()
+    {
+        const infos = this._texinfo_objects;
+        this._texinfo_objects = [];
+        return infos;
+    }
+
+
+    /**
      * テクスチャ情報を再構築
      */
     rebuildTextureInfo()
@@ -48,13 +78,21 @@ class ImageEntry {
             return;
         }
 
-        // この画像を使っている代表テクスチャ
-        var representative_texture = texinfo_objects[0].texture;
+        // 同じ画像でもサンプラーが違えば別テクスチャ (wrap / filter は GL テクスチャ自身が持つ)
+        var representatives = new Map();
 
-        // この画像を使っている (テクスチャ情報内の) テクスチャを
-        // 代表テクスチャに置き換える
-        for ( var i = 1; i < texinfo_objects.length; ++i ) {
-            texinfo_objects[i].texture = representative_texture;
+        for ( var i = 0; i < texinfo_objects.length; ++i ) {
+            var texture = texinfo_objects[i].texture;
+            var sampler = texture.sampler;
+            var key     = [sampler.magFilter, sampler.minFilter, sampler.wrapS, sampler.wrapT].join( "," );
+            var rep     = representatives.get( key );
+
+            if ( rep === undefined ) {
+                representatives.set( key, texture );
+            }
+            else {
+                texinfo_objects[i].texture = rep;
+            }
         }
     }
 

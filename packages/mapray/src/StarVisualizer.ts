@@ -1,6 +1,7 @@
 import Mesh, { MeshData } from "./Mesh";
 import GeoMath, { Matrix, Vector3 } from "./GeoMath";
-import Resource, { URLResource } from "./Resource";
+import { URLResource } from "./Resource";
+import * as ParameterRouting from "./ParameterRouting";
 import StarMaterial from "./StarMaterial";
 import ConstellationMaterial from "./ConstellationMaterial";
 import MilkyWayMaterial from "./MilkyWayMaterial";
@@ -8,6 +9,8 @@ import MilkyWayMaterial from "./MilkyWayMaterial";
 import Viewer from "./Viewer";
 import GLEnv from "./GLEnv";
 import RenderStage from "./RenderStage";
+import { PARSEC_M } from "./ShaderConstants";
+import ExtrasState from "./ExtrasState";
 
 
 
@@ -38,19 +41,30 @@ interface ConstellationCodeMap {
 
 
 const OFFSET_ANGLE: number = 180;  // offset angle at J2000
+const LONGITUDE_AXIS: Vector3 = [ 0, 0, 1 ];
+
 
 
 
 /**
  * 星、星座、天の川を表現するクラス
+ *
+ * 同時に使えるのは 1 つの Viewer だけ。破棄されていない別の Viewer に渡すと、その Viewer の constructor が
+ * 何も作らずに `Error` を throw する。Viewer を作り直して使い回すときは、前の Viewer の {@link Viewer.destroy} を先に呼ぶ。
+ * 複数の Viewer を並べるときは Viewer ごとに作る。
  */
 class StarVisualizer {
 
     private _viewer!: Viewer;
+    /** 使っている Viewer。init() より前の Viewer の constructor から、destroy() まで持つ */
+    private _owner?: Viewer;
     private _glenv!: GLEnv;
     private _mesh!: Mesh;
     private _constellationMesh!: Mesh;  // 星座
     private _milkyWayMesh!: Mesh;       // 天の川
+    private _material?: StarMaterial;
+    private _constellationMaterial?: ConstellationMaterial;
+    private _milkyWayMaterial?: MilkyWayMaterial;
     private _matrix_cache: Matrix;
 
     private _visibility: boolean = true;
@@ -59,7 +73,7 @@ class StarVisualizer {
 
     private _intensity: number = -2.0;
 
-    private _longitude: number = OFFSET_ANGLE;
+    private readonly _longitude_matrix = GeoMath.rotation_matrix( LONGITUDE_AXIS, OFFSET_ANGLE, GeoMath.createMatrix() );
 
     private _line_color: Vector3 = GeoMath.createVector3( [ 0, 0.5, 1 ] );
 
@@ -99,14 +113,18 @@ class StarVisualizer {
      * Viewerのコンストラクタで呼び出されます。
      *
      * @param viewer 所属するViewer
+     * @throws Error 別の Viewer に接続中のとき
      */
     async init( viewer: Viewer )
     {
+        this.attach( viewer );
         this._viewer = viewer;
         this._glenv = viewer.glenv;
 
         // load JSON
         const starData = await this._loadJSON( this._json_url );
+        // 取得中に destroy() されたら、破棄済みの glenv でリソースを作らない。別の Viewer に移っていれば、その init() に任せる
+        if ( this._owner !== viewer ) return;
 
         this._stars = starData.stars;
         this._constellations = starData.constellations;
@@ -132,7 +150,7 @@ class StarVisualizer {
         this._createConstellationMesh();
         this._createMilkyWayMesh();
 
-        this._checkMaterials();
+        this._createMaterials();
 
         this._loaded = true;
     }
@@ -154,12 +172,47 @@ class StarVisualizer {
 
 
     /**
+     * {@link attach} が受け付けるかを、状態を変えずに確かめる。Viewer の constructor が資源を作る前に呼ぶ
+     * ({@link ParameterRouting.checkViewer})。
+     *
+     * @param viewer  接続する Viewer
+     * @throws Error 別の Viewer に接続中のとき
+     * @internal
+     */
+    checkAttachable( viewer: Viewer ): void
+    {
+        ParameterRouting.checkOwner( this._owner, viewer, "StarVisualizer" );
+    }
+
+
+    /**
+     * Viewer に接続する。Viewer の constructor が同期的に呼ぶ。
+     *
+     * @param viewer  接続する Viewer
+     * @throws Error 別の Viewer に接続中のとき。接続は変えない
+     * @internal
+     */
+    attach( viewer: Viewer ): void
+    {
+        this.checkAttachable( viewer );
+        this._owner = viewer;
+    }
+
+
+    /**
      * 破棄
+     *
+     * メッシュとマテリアルを解放し、Viewer との接続を切る。{@link Viewer.destroy} が呼ぶ。
+     * destroy() の後は別の Viewer に渡して再利用できる。
      */
     destroy(): void
     {
+        this._owner = undefined;
+        this._loaded = false;
         this._deleteMaterials();
         if ( this._mesh ) this._mesh.dispose();
+        if ( this._constellationMesh ) this._constellationMesh.dispose();
+        if ( this._milkyWayMesh ) this._milkyWayMesh.dispose();
     }
 
 
@@ -226,7 +279,7 @@ class StarVisualizer {
      */
     setLongitude( value: number ): void
     {
-        this._longitude = value + OFFSET_ANGLE;
+        GeoMath.rotation_matrix( LONGITUDE_AXIS, value + OFFSET_ANGLE, this._longitude_matrix );
     }
 
 
@@ -282,17 +335,7 @@ class StarVisualizer {
         const star = this._starNameMap[ name ];
         if ( !star ) return undefined;
 
-        const x = star[ 5 ];
-        const y = star[ 6 ];
-        const z = star[ 7 ];
-        // longitude z軸回転
-        const th = this._longitude * GeoMath.DEGREE;
-        const cos_th = Math.cos( th );
-        const sin_th = Math.sin( th );
-        const rx = x *  cos_th + y * sin_th;
-        const ry = x * -sin_th + y * cos_th;
-        const rz = z;
-        return GeoMath.createVector3( [ rx, ry, rz ] );
+        return this._rotatePointByLongitude( star[ 5 ], star[ 6 ], star[ 7 ] );
     }
 
 
@@ -309,18 +352,14 @@ class StarVisualizer {
         const constellation = this._constellationCodeMap[ code ];
         if ( !constellation ) return undefined;
 
-        const x = constellation[ 1 ];
-        const y = constellation[ 2 ];
-        const z = constellation[ 3 ];
-        // longitude z軸回転
-        const th = this._longitude * GeoMath.DEGREE;
-        const cos_th = Math.cos( th );
-        const sin_th = Math.cos( th );
-        const rx = x *  cos_th + y * sin_th;
-        const ry = x * -sin_th + y * cos_th;
-        const rz = z; 
+        return this._rotatePointByLongitude( constellation[ 1 ], constellation[ 2 ], constellation[ 3 ] );
+    }
 
-        return GeoMath.createVector3( [ rx, ry, rz ] );
+
+    private _rotatePointByLongitude( x: number, y: number, z: number ): Vector3
+    {
+        const point = GeoMath.createVector3( [ x, y, z ] );
+        return GeoMath.transformDirection_A( this._longitude_matrix, point, point );
     }
 
 
@@ -508,17 +547,13 @@ class StarVisualizer {
 
 
     /**
-     * マテリアルを確認してCacheにセット
+     * マテリアルを生成
      */
-    private _checkMaterials(): void
+    private _createMaterials(): void
     {
-        // @ts-ignore
-        const render_cache = this._viewer._render_cache || (this._viewer._render_cache = {});
-        if ( !render_cache.star_material ) {
-            render_cache.star_material = new StarMaterial( this._viewer );
-            render_cache.constellation_material = new ConstellationMaterial( this._viewer );
-            render_cache.milkyway_material = new MilkyWayMaterial( this._viewer, this._milkyWayImage );
-        }
+        this._material              = new StarMaterial( this._viewer );
+        this._constellationMaterial = new ConstellationMaterial( this._viewer );
+        this._milkyWayMaterial      = new MilkyWayMaterial( this._viewer, this._milkyWayImage );
     }
 
 
@@ -527,19 +562,12 @@ class StarVisualizer {
      */
     private _deleteMaterials(): void
     {
-        // @ts-ignore
-        const render_cache = this._viewer._render_cache;
-        if ( render_cache ) {
-            if ( render_cache.star_material ) {
-                render_cache.star_material.dispose();
-            }
-            if ( render_cache.constellation_material ) {
-                render_cache.constellation_material.dispose();
-            }
-            if ( render_cache.milkyway_material ) {
-                render_cache.milkyway_material.dispose();
-            }
-        }
+        this._material?.dispose();
+        this._constellationMaterial?.dispose();
+        this._milkyWayMaterial?.dispose();
+        this._material              = undefined;
+        this._constellationMaterial = undefined;
+        this._milkyWayMaterial      = undefined;
     }
 
 
@@ -557,9 +585,8 @@ class StarVisualizer {
             return;
         }
 
-        const parsec_ratio = 3085677581000000;
-        const near = 0.5 * parsec_ratio;
-        const far = 55000 * parsec_ratio;
+        const near = 0.5 * PARSEC_M;
+        const far = 55000 * PARSEC_M;
 
         // キャンバスの横幅に対する高さの比
         const aspect = height / width;
@@ -581,37 +608,28 @@ class StarVisualizer {
 
         const scale = Math.sqrt( width * width + height * height ) / render_stage.viewer.camera.fov / ( 48.0 - this._intensity * 40.0 );
 
-        const gl = render_stage.glenv.context;
+        const points_state = ExtrasState.brighten( render_stage.ldr_output );
 
         if ( this._milkyway_visibility ) {
-            // @ts-ignore
-            const milkyWayMaterial = this._viewer._render_cache.milkyway_material;
-            milkyWayMaterial.bindProgram();
-            milkyWayMaterial.setParameter( render_stage, gocs_to_clip_parsec, this._longitude, this._milkyway_intensity );
-            gl.frontFace( gl.CW );
-            this._milkyWayMesh.draw( milkyWayMaterial );
-            gl.frontFace( gl.CCW );
+            const milkyWayMaterial = this._milkyWayMaterial!;
+            render_stage.extras_pass.encodeMesh( milkyWayMaterial, this._milkyWayMesh, ExtrasState.ALPHA_INSIDE, () => {
+                milkyWayMaterial.setParameter( render_stage, gocs_to_clip_parsec, this._longitude_matrix, this._milkyway_intensity );
+            } );
         }
 
-        gl.blendFuncSeparate( gl.ONE_MINUS_DST_COLOR, gl.ONE, gl.ZERO, gl.ONE );  // 比較(明)
-
         if ( this._constellation_visibility ) {
-            // @ts-ignore
-            const constellationMaterial = this._viewer._render_cache.constellation_material;
-            constellationMaterial.bindProgram();
-            constellationMaterial.setParameter( render_stage, gocs_to_clip_parsec, this._longitude, this._line_color );
-            this._constellationMesh.draw( constellationMaterial );
+            const constellationMaterial = this._constellationMaterial!;
+            render_stage.extras_pass.encodeMesh( constellationMaterial, this._constellationMesh, points_state, () => {
+                constellationMaterial.setParameter( render_stage, gocs_to_clip_parsec, this._longitude_matrix, this._line_color );
+            } );
         }
 
         if ( this._visibility ) {
-            // @ts-ignore
-            const  material = this._viewer._render_cache.star_material;
-            material.bindProgram();
-            material.setParameter( render_stage, gocs_to_clip_parsec, this._longitude, scale );
-            this._mesh.draw( material );
+            const material = this._material!;
+            render_stage.extras_pass.encodeMesh( material, this._mesh, points_state, () => {
+                material.setParameter( render_stage, gocs_to_clip_parsec, this._longitude_matrix, scale );
+            } );
         }
-
-        gl.blendFuncSeparate( gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE );  // FB のα値は変えない
     }
 }
 

@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Place primitive meshes with the scene graph</title>
+  <meta property="og:description" content="All six Scene primitive meshes (Box, Plane, Sphere, Cylinder, Cone, Torus) in a row, each with a different PbrMaterial texture setup" />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body {margin: 0; padding: 0;}
+    html, body, div#mapray-container { height: 100%; }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+</body>
+</html>
+
+<script>
+const cloudApi = new mapray.cloud.CloudApiV2({
+    tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+    token: "<your access token here>"
+});
+
+// The StandardUIView in the ui package includes mouse-based camera manipulation.
+const uiviewer = new maprayui.StandardUIViewer("mapray-container", {
+    dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() ),
+    atmosphere: new mapray.Atmosphere()
+} );
+
+const scene = uiviewer.viewer.scene;
+
+// Fix a local frame (x = east, y = north, z = up, in meters) to a geographic point.
+const SITE = new mapray.GeoPoint( 139.69685, 35.689777, 0 );
+const anchor = new mapray.GeospatialAnchor();
+anchor.setPosition( SITE );
+anchor.setAltitudeMode( mapray.AltitudeMode.CLAMP );
+scene.addNode( anchor );
+
+const DEG = Math.PI / 180;
+const M_PER_DEG_LAT = mapray.GeoMath.EARTH_RADIUS * DEG;
+const M_PER_DEG_LON = M_PER_DEG_LAT * Math.cos( SITE.latitude * DEG );
+
+function localToGeo( east, height )
+{
+    return new mapray.GeoPoint( SITE.longitude + east / M_PER_DEG_LON, SITE.latitude, height );
+}
+
+
+// An 8x8 checker. As base_color_texture it shows the UVs each mesh generates.
+function createCheckerCanvas()
+{
+    const size = 256;
+    const cells = 8;
+    const canvas = document.createElement( "canvas" );
+    canvas.width = canvas.height = size;
+    const ctx = canvas.getContext( "2d" );
+    const cell = size / cells;
+    for ( let y = 0; y < cells; ++y ) {
+        for ( let x = 0; x < cells; ++x ) {
+            ctx.fillStyle = ( x + y ) % 2 === 0 ? "#f0f0f0" : "#2060c0";
+            ctx.fillRect( x * cell, y * cell, cell, cell );
+        }
+    }
+    return canvas;
+}
+
+
+// Normals of a sine height field, encoded as a normal map (OpenGL convention: +Y up).
+function createWaveNormalMapCanvas()
+{
+    const size = 256;
+    const waves = 6;
+    const amplitude = 0.6;
+    const canvas = document.createElement( "canvas" );
+    canvas.width = canvas.height = size;
+    const ctx = canvas.getContext( "2d" );
+    const image = ctx.createImageData( size, size );
+    for ( let y = 0; y < size; ++y ) {
+        const v = ( y / size ) * waves * 2 * Math.PI;
+        for ( let x = 0; x < size; ++x ) {
+            const u = ( x / size ) * waves * 2 * Math.PI;
+            const dhdu = amplitude * Math.cos( u ) * Math.sin( v );
+            const dhdv = amplitude * Math.sin( u ) * Math.cos( v );
+            const n = mapray.GeoMath.normalize3( [ -dhdu, -dhdv, 1 ], mapray.GeoMath.createVector3() );
+            const i = ( y * size + x ) * 4;
+            image.data[i]     = Math.round( ( n[0] * 0.5 + 0.5 ) * 255 );
+            image.data[i + 1] = Math.round( ( n[1] * 0.5 + 0.5 ) * 255 );
+            image.data[i + 2] = Math.round( ( n[2] * 0.5 + 0.5 ) * 255 );
+            image.data[i + 3] = 255;
+        }
+    }
+    ctx.putImageData( image, 0, 0 );
+    return canvas;
+}
+
+
+const checker_texture   = scene.createTexture( createCheckerCanvas(), { srgb: true } );
+const wave_normal_texture = scene.createTexture( createWaveNormalMapCanvas() );
+
+const SPACING = 10;
+const LABEL_HEIGHT = 7;
+
+const PRIMITIVES = [
+    {
+        label: "createBoxMesh()",
+        mesh: scene.createBoxMesh( { width: 6, height: 6, depth: 6 } ),
+        material: new mapray.PbrMaterial( {
+            base_color_texture: { texture: checker_texture }, metallic: 0.0, roughness: 0.6
+        } ),
+        height: 3, rotation: null,
+    },
+    {
+        label: "createPlaneMesh()",
+        mesh: scene.createPlaneMesh( { width: 6, height: 6 } ),
+        material: new mapray.PbrMaterial( {
+            base_color_texture: { texture: checker_texture }, metallic: 0.9, roughness: 0.1
+        } ),
+        // Tilt the default normal +Z (up) to +Y so the plane faces the camera.
+        height: 3, rotation: [ Math.SQRT1_2, 0, 0, Math.SQRT1_2 ],
+    },
+    {
+        label: "createSphereMesh()",
+        mesh: scene.createSphereMesh( { radius: 3 } ),
+        material: new mapray.PbrMaterial( {
+            base_color_texture: { texture: checker_texture }, metallic: 0.0, roughness: 0.4
+        } ),
+        height: 3, rotation: null,
+    },
+    {
+        label: "createCylinderMesh()",
+        mesh: scene.createCylinderMesh( { radius_top: 2.5, radius_bottom: 2.5, height: 6 } ),
+        material: new mapray.PbrMaterial( {
+            base_color: [ 0.6, 0.6, 0.65, 1.0 ], normal_texture: { texture: wave_normal_texture },
+            metallic: 0.1, roughness: 0.5
+        } ),
+        // Turn the default Y axis (toward the camera) to Z (up) to show the side of the cylinder.
+        height: 3, rotation: [ Math.SQRT1_2, 0, 0, Math.SQRT1_2 ],
+    },
+    {
+        label: "createConeMesh()",
+        mesh: scene.createConeMesh( { radius: 3, height: 6 } ),
+        material: new mapray.PbrMaterial( {
+            base_color: [ 0.1, 0.1, 0.1, 1.0 ], emissive: [ 1.0, 0.45, 0.1 ], emissive_strength: 3.0,
+            metallic: 0.0, roughness: 0.8
+        } ),
+        // Turn the default apex axis +Y (toward the camera) to +Z (up).
+        height: 3, rotation: [ Math.SQRT1_2, 0, 0, Math.SQRT1_2 ],
+    },
+    {
+        label: "createTorusMesh()",
+        mesh: scene.createTorusMesh( { radius: 3, tube: 1 } ),
+        material: new mapray.PbrMaterial( {
+            base_color_texture: { texture: checker_texture }, metallic: 0.3, roughness: 0.3
+        } ),
+        // Turn the default hole axis Z (up) to Y so the ring faces the camera.
+        height: 3, rotation: [ -Math.SQRT1_2, 0, 0, Math.SQRT1_2 ],
+    },
+];
+
+PRIMITIVES.forEach( ( prim, index ) => {
+    const east = ( index - ( PRIMITIVES.length - 1 ) / 2 ) * SPACING;
+
+    const node = new mapray.MeshNode( prim.mesh, prim.material );
+    node.setLocalPosition( [ east, 0, prim.height ] );
+    if ( prim.rotation ) node.setLocalQuaternion( prim.rotation );
+    anchor.addChild( node );
+
+    // Alternate the label heights so neighbouring API names do not overlap.
+    const label = new mapray.TextEntity( scene );
+    label.setAltitudeMode( mapray.AltitudeMode.RELATIVE );  // height = ground elevation + the altitude given to setPosition, matching the anchor's CLAMP
+    label.setFontSize( 13 );
+    label.setColor( [ 1, 1, 1 ] );
+    label.setBackgroundColor( [ 0, 0, 0 ] );
+    label.setText( prim.label );
+    label.setPosition( localToGeo( east, LABEL_HEIGHT + ( index % 2 ) * 2.5 ) );
+    scene.addEntity( label );
+} );
+
+// getElevation() is far off until the finer DEM arrives, so place the camera once with the settled ground height (m).
+// The UI viewer's ground limit uses the coarse DEM and would push the camera up, so lift it.
+const SITE_ELEVATION = 41.38;
+uiviewer.setCameraAltitudeRange( -1000 );
+uiviewer.setCameraPosition({ longitude: SITE.longitude, latitude: SITE.latitude - 0.0006, height: SITE_ELEVATION + 14 });
+uiviewer.setLookAtPosition({ longitude: SITE.longitude, latitude: SITE.latitude, height: SITE_ELEVATION + 4 });
+</script>

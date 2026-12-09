@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Play glTF animations</title>
+  <meta property="og:description" content="Play the skin, node and morph target animations of glTF sample models with ModelAsset.bindAnimation" />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body { margin: 0; padding: 0; font-family: sans-serif; }
+    html, body { height: 100%; }
+    div#mapray-container { position: relative; height: calc(100% - 78px); }
+    div#panel {
+        display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px;
+        background-color: #E0E0E0; border-top: solid 1px #000000; padding: 8px;
+        font-size: 13px;
+    }
+    div#panel label { display: inline-flex; align-items: center; gap: 4px; }
+    div#status { flex-basis: 100%; font-family: monospace; font-size: 12px; }
+    div#credit { flex-basis: 100%; font-size: 11px; color: #404040; }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+
+<div id="panel">
+  <label>Model <select id="model"></select></label>
+  <label>Clip <select id="clip"></select></label>
+  <label><input id="play" type="checkbox" checked> Play</label>
+  <div id="status">loading the model...</div>
+  <div id="credit">
+    Models from <a href="https://github.com/KhronosGroup/glTF-Sample-Assets">Khronos glTF Sample Assets</a>,
+    fetched from GitHub at run time. <span id="model_credit"></span>
+  </div>
+</div>
+
+<script>
+const ACCESS_TOKEN = "<your access token here>";
+
+const ASSET_BASE = "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/8f492390ddc7a2ae221a1369ef560589cf8c70fb/Models";
+
+// glTF の座標系 (+Y 上・+Z 前) をアンカーのローカル系 (+Z 上) へ回す。ModelAsset は軸を変換しない
+const GLTF_TO_ANCHOR = [ 0, Math.SQRT1_2, Math.SQRT1_2, 0 ];
+
+// 原寸がばらばらなので、scale は見かけの大きさを揃える倍率、lift は原点が中心にあるモデルを地面から浮かせる高さ (m)
+const MODELS = [
+    { group: "Skin", items: [
+        { name: "Fox",               scale: 0.06, lift: 0, credit: "CC-BY 4.0: tomkranis (rigging and animation), @AsoboStudio and @scurest (glTF conversion). CC0: PixelMannen (model)." },
+    ] },
+    { group: "Node transform", items: [
+        { name: "InterpolationTest", scale: 0.6,  lift: 1.5, credit: "CC0: Khronos." },
+    ] },
+    { group: "Morph targets", items: [
+        { name: "AnimatedMorphCube", scale: 2.5,  lift: 3, credit: "CC0: Microsoft." },
+        { name: "MorphStressTest",   scale: 2.5,  lift: 2, credit: "CC-BY 4.0: Ed Mackey, Analytical Graphics, Inc." },
+    ] },
+];
+
+const MODEL_POINT = new mapray.GeoPoint( 139.7671, 35.6790, 0 );
+
+const cloudApi = new mapray.cloud.CloudApiV2( {
+    tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+    token: ACCESS_TOKEN,
+} );
+
+
+/** クリップの時刻を毎フレーム進め、長さ (duration) で折り返して繰り返すビューア */
+class AnimationViewer extends maprayui.StandardUIViewer {
+
+    constructor( container ) {
+        super( container, {
+            dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() ),
+        } );
+        this.updater = new mapray.animation.Updater();
+        this.time = 0;
+        this.duration = 0;
+        this.playing = true;
+    }
+
+    onUpdateFrame( delta_time ) {
+        super.onUpdateFrame( delta_time );
+        if ( !this.playing || this.duration <= 0 ) return;
+        this.time = ( this.time + delta_time ) % this.duration;
+        this.updater.update( mapray.animation.Time.fromNumber( this.time ) );
+    }
+}
+
+const viewer = new AnimationViewer( "mapray-container" );
+const scene = viewer.viewer.scene;
+
+viewer.setCameraPosition( { longitude: 139.76727, latitude: 35.67882, height: 12 } );
+viewer.setLookAtPosition( { longitude: MODEL_POINT.longitude, latitude: MODEL_POINT.latitude, height: 6 } );
+
+const anchor = new mapray.GeospatialAnchor();
+anchor.setPosition( MODEL_POINT );
+anchor.setAltitudeMode( mapray.AltitudeMode.CLAMP );
+scene.addNode( anchor );
+
+const holder = new mapray.Node();
+holder.setLocalQuaternion( GLTF_TO_ANCHOR );
+anchor.addChild( holder );
+
+
+const ui = {
+    model:        document.getElementById( "model" ),
+    clip:         document.getElementById( "clip" ),
+    play:         document.getElementById( "play" ),
+    status:       document.getElementById( "status" ),
+    model_credit: document.getElementById( "model_credit" ),
+};
+
+for ( const { group, items } of MODELS ) {
+    const optgroup = document.createElement( "optgroup" );
+    optgroup.label = group;
+    for ( const { name } of items ) {
+        const option = document.createElement( "option" );
+        option.value = option.textContent = name;
+        optgroup.appendChild( option );
+    }
+    ui.model.appendChild( optgroup );
+}
+
+let current = null;
+let load_seq = 0;
+
+
+async function loadModel( name ) {
+    const seq = ++load_seq;
+    if ( current !== null ) {
+        holder.removeChild( current.instance );
+        current.asset.dispose();
+        current = null;
+    }
+    ui.clip.innerHTML = "";
+
+    const def = MODELS.flatMap( g => g.items ).find( m => m.name === name );
+    ui.status.textContent = `loading ${name}...`;
+    ui.model_credit.textContent = `${name}: ${def.credit}`;
+
+    const asset = new mapray.ModelAsset( scene, `${ASSET_BASE}/${name}/glTF/${name}.gltf` );
+    try {
+        await asset.load();
+    }
+    catch ( error ) {
+        asset.dispose();
+        if ( seq === load_seq ) ui.status.textContent = `failed to load ${name}: ${error.message}`;
+        return;
+    }
+    // 読み込み中に別のモデルが選ばれた
+    if ( seq !== load_seq ) {
+        asset.dispose();
+        return;
+    }
+
+    const instance = asset.createInstance();
+    holder.setLocalScale( [ def.scale, def.scale, def.scale ] );
+    holder.setLocalPosition( [ 0, 0, def.lift ] );
+    holder.addChild( instance );
+    current = { asset, instance };
+
+    for ( const clip of asset.animation_names ) {
+        const option = document.createElement( "option" );
+        option.value = option.textContent = clip;
+        ui.clip.appendChild( option );
+    }
+    if ( asset.animation_names.length > 0 ) playClip( asset.animation_names[0] );
+    ui.status.textContent = `${name}: clips [${asset.animation_names.join( ", " )}]`;
+}
+
+
+function playClip( clip ) {
+    // 前のクリップの束縛は Updater に残るので、Updater ごと取り替える
+    viewer.updater = new mapray.animation.Updater();
+    viewer.time = 0;
+    viewer.duration = current.asset.getAnimationDuration( clip );
+    current.asset.bindAnimation( current.instance, clip, viewer.updater );
+}
+
+
+ui.model.addEventListener( "change", () => loadModel( ui.model.value ) );
+ui.clip.addEventListener( "change", () => { if ( current !== null ) playClip( ui.clip.value ); } );
+ui.play.addEventListener( "change", () => { viewer.playing = ui.play.checked; } );
+
+loadModel( ui.model.value );
+</script>
+</body>
+</html>

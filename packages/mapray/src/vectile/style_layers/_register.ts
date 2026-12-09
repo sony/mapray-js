@@ -1,10 +1,10 @@
 /**
  * @module
  *
- * すべてのスタイルレイヤー型を登録する関数 [[registerLayerTypes]] を
+ * すべてのスタイルレイヤー型を登録する関数 {@link registerLayerTypes} を
  * 定義する。
  *
- * 実装者は [[StyleLayer]] のサブクラスを新しく定義した場合、
+ * 実装者は {@link StyleLayer} のサブクラスを新しく定義した場合、
  * `layer_module_list` 変数にモジュール情報を追加すること。
  */
 
@@ -26,7 +26,7 @@ interface LayerModule {
 
 
     /**
-     * [[StyleLayer]] インスタンスを生成する関数
+     * {@link StyleLayer} インスタンスを生成する関数
      */
     creator: LayerCreator;
 

@@ -101,45 +101,14 @@ export function copyColor( src: Vector3 | Vector4, dst: Vector4 ): Vector4
 
 
 /**
- * 乗算済みアルファを計算します。
- *
- * @param  src  入力値
- * @param  dst  代入先
- * @return dst
- */
-export function premultiply( src: Vector3 | Vector4, dst: Vector4 ): Vector4
-{
-    if ( GeoMath.isVector4( src ) ) {
-        const alpha = src[3];
-        if ( alpha === 0 ) {
-            dst[0] = dst[1] = dst[2] = dst[3] = 0.0;
-        }
-        else {
-            dst[0] = src[0] / alpha;
-            dst[1] = src[1] / alpha;
-            dst[2] = src[2] / alpha;
-            dst[3] = alpha;
-        }
-    }
-    else {
-        dst[0] = src[0];
-        dst[1] = src[1];
-        dst[2] = src[2];
-        dst[3] = 1.0;
-    }
-    return dst;
-}
-
-
-/**
  * RGBA文字列に変換する
  */
-export function toRGBString( rgb: Vector3 | Vector4 ): string
+export function toRGBString( rgb: Readonly<Vector3 | Vector4> ): string
 {
     const r = Color.floatToByte( rgb[0] );
     const g = Color.floatToByte( rgb[1] );
     const b = Color.floatToByte( rgb[2] );
-    if ( GeoMath.isVector4( rgb ) ) {
+    if ( rgb.length === 4 ) {
         const a = rgb[3];
         return `rgba(${r},${g},${b},${a})`;
     }

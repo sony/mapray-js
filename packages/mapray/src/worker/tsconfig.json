@@ -1,0 +1,36 @@
+{
+    "compilerOptions": {
+      "target": "es6",
+      "lib": [ "es6" ],
+      "module": "esnext",
+      "moduleResolution": "node",
+      "esModuleInterop": true,
+  
+      "allowJs": true,
+      "removeComments": false,
+      "downlevelIteration": true,
+  
+      "sourceMap": true,
+      "declaration": false,
+      "declarationMap": false,
+  
+      "strict": true,
+      "strictNullChecks": true,
+      "noImplicitReturns": true,
+      "noImplicitThis": true,
+      "noImplicitAny": true,
+      "noUnusedLocals": false,
+      "noUnusedParameters": false,
+      "noFallthroughCasesInSwitch": true,
+  
+      "outDir": "dist",
+    },
+    "include": [
+      "3dtiles/**/*",
+      "ktx2/**/*",
+      "../custom-types.d.ts",
+    ],
+    "exclude": [
+      "./dist",
+    ]
+  }

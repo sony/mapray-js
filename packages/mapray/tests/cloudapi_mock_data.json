@@ -1,0 +1,138 @@
+{
+  "nextId": 2,
+  "datasets2d": {
+    "nextFeatureId": 1,
+    "datasets": [],
+    "features": []
+  },
+  "pcdatasets": {
+    "count": 1,
+    "list": [
+      {
+        "id": "mock-pc-1",
+        "owner_id": "mock",
+        "name": "mock pointcloud",
+        "description": "",
+        "created_at": "2020-01-01T00:00:00Z",
+        "updated_at": "2020-01-01T00:00:00Z",
+        "attributions": [],
+        "fileinfo": {
+          "bbox": [0, 0, 1, 1],
+          "content_root": [0, 0, 0, 0],
+          "format": "raw"
+        }
+      }
+    ]
+  },
+  "3ddatasets": {
+    "count": 1,
+    "list": [
+      {
+        "_id": "mock-3d-1",
+        "id": "mock-3d-1",
+        "name": "test3d name",
+        "description": "test3d desc",
+        "path": "/test.gltf",
+        "srid": 4326,
+        "src_format": "glTF",
+        "format": "glTF",
+        "extensions": { "shadeless": true },
+        "url": "https://mock.mapray.local/3d/mock-3d-1.gltf",
+        "scene_id": "mock-scene-1",
+        "attributions": [],
+        "transform": {
+          "position": [1, 2, 3],
+          "scale": [1, 1, 1],
+          "heading": 0,
+          "tilt": 0,
+          "roll": 0
+        }
+      }
+    ],
+    "default": {
+      "path": "/test.gltf",
+      "srid": 4326,
+      "x": 1,
+      "y": 2,
+      "z": 3,
+      "src_file_type": "glTF",
+      "dst_file_type": "glTF",
+      "extensions": { "shadeless": true },
+      "name": "test3d name",
+      "description": "test3d desc",
+      "url": "https://mock.mapray.local/3d/dataset.gltf",
+      "scene_id": "mock-scene-1"
+    },
+    "scene": {
+      "position": [0, 0, 0],
+      "model_register": {},
+      "entity_list": [
+        { "ref_model": "mock-3d-1", "index": "0" }
+      ]
+    }
+  },
+  "b3ddatasets": {
+    "count": 1,
+    "list": [
+      {
+        "id": "mock-b3d-1",
+        "owner_id": "mock",
+        "name": "mock b3d",
+        "description": "",
+        "created_at": "2020-01-01T00:00:00Z",
+        "updated_at": "2020-01-01T00:00:00Z",
+        "attributions": [],
+        "fileinfo": {
+          "format": 1,
+          "tile_format": 1,
+          "rho": 1,
+          "transform": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]
+        }
+      }
+    ]
+  },
+  "tilesetdatasets": {
+    "count": 1,
+    "list": [
+      {
+        "_id": "mock-tileset-1",
+        "id": "mock-tileset-1",
+        "name": "test tileset name",
+        "description": "test tileset desc",
+        "statuses": [],
+        "info": {},
+        "url": "https://mock.mapray.local/tileset/tiles.json",
+        "attributions": [],
+        "cs_map": { "layers": null, "bounds": null, "minzoom": 0, "maxzoom": 0 }
+      }
+    ],
+    "default": {
+      "name": "test tileset name",
+      "description": "test tileset desc",
+      "statuses": [],
+      "info": {},
+      "url": "https://mock.mapray.local/tileset/tiles.json",
+      "attributions": []
+    }
+  },
+  "scenes": {
+    "list": [
+      {
+        "id": "mock-scene-1",
+        "owner_id": "mock",
+        "name": "mock scene",
+        "description": "",
+        "created_at": "2020-01-01T00:00:00Z",
+        "updated_at": "2020-03-01T00:00:00Z",
+        "attributions": [],
+        "position": { "x": 1, "y": 2, "z": 3 },
+        "scene_file": {
+          "model_register": {
+            "model-1": { "link": "https://mock.mapray.local/3d/mock-3d-1.gltf" }
+          },
+          "entity_list": []
+        }
+      }
+    ]
+  }
+}

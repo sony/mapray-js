@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Compare WebGL2 and WebGPU side by side</title>
+  <link rel="icon" href="data:," />
+  <meta property="og:description" content="The same scene through the same public API on two viewers: WebGL2 on the left, WebGPU on the right, with the right camera following the left." />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body {margin: 0; padding: 0;}
+    html, body { height: 100%; }
+    #views { display: flex; height: 100%; gap: 4px; background: #000; }
+    #views > div { position: relative; flex: 1; }
+    #webgl2, #webgpu { height: 100%; }
+    .label {
+      position: absolute; top: 8px; left: 8px; z-index: 1; max-width: 380px; padding: 6px 10px;
+      font: 13px/1.4 sans-serif; color: #fff; background: rgba(0, 0, 0, 0.6); border-radius: 4px;
+    }
+    .label.error { background: rgba(160, 0, 0, 0.85); }
+  </style>
+</head>
+
+<body>
+<div id="views">
+  <div><div id="webgl2"></div><div class="label" id="label_webgl2">WebGL2. Drag here to move both cameras.</div></div>
+  <div><div id="webgpu"></div><div class="label" id="label_webgpu">WebGPU. The camera follows the left view.</div></div>
+</div>
+</body>
+</html>
+
+<script>
+    // 描画バックエンドごとの違いを比較できるよう、両方に同じシーンを設定する。
+
+    const SITE = new mapray.GeoPoint( 139.7645, 35.6812, 0 );   // the plaza in front of Tokyo Station
+    const MESH_CODES = [ "533946" ];                              // PLATEAU B3D tiles around Tokyo Station
+
+    const cloudApi = new mapray.cloud.CloudApiV2( {
+        tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+        token: "<your access token here>"
+    } );
+
+    // 同じフックに GLSL と WGSL を指定し、描画バックエンドに対応する方を使う。
+    const checker = new mapray.MaterialHook( {
+        fragment_glsl: `
+void material( inout MaterialInputs m ) {
+    vec2 cell = floor( m.texcoord * vec2( 16.0, 8.0 ) );
+    float checker = mod( cell.x + cell.y, 2.0 );
+    m.baseColor.rgb = mix( vec3( 0.9 ), vec3( 0.9, 0.15, 0.05 ), checker );
+}`,
+        fragment_wgsl: `
+fn material( m : ptr<function, MaterialInputs> ) {
+    let cell = floor( (*m).texcoord * vec2<f32>( 16.0, 8.0 ) );
+    let checker = 2.0 * fract( ( cell.x + cell.y ) * 0.5 );
+    (*m).baseColor = vec4<f32>( mix( vec3<f32>( 0.9 ), vec3<f32>( 0.9, 0.15, 0.05 ), checker ), (*m).baseColor.a );
+}`,
+    } );
+
+    // StandardUIViewer と Viewer は既定の背景画像が異なるため、両方に同じ画像プロバイダを指定する。
+    function options( backend ) {
+        return {
+            dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() ),
+            image_provider: new mapray.StandardImageProvider( {
+                url: "https://cyberjapandata.gsi.go.jp/xyz/seamlessphoto/", format: ".jpg", min_level: 2, max_level: 18
+            } ),
+            atmosphere: new mapray.Atmosphere(),
+            backend
+        };
+    }
+
+    async function buildScene( viewer ) {
+        for ( const code of MESH_CODES ) {
+            const provider = new mapray.StandardB3dProvider( { url: `https://opentiles.mapray.com/3dcity/${code}/tile-index.json` } );
+            viewer.b3d_collection.createScene( provider );
+        }
+        // WebGPU のデバイスが使えるようになってから、シーンのリソースを作る。
+        await viewer.init_promise;
+        const scene = viewer.scene;
+        const anchor = new mapray.GeospatialAnchor();
+        anchor.setPosition( SITE );
+        anchor.setAltitudeMode( mapray.AltitudeMode.CLAMP );
+        scene.addNode( anchor );
+
+        const sphere = new mapray.MeshNode( scene.createSphereMesh( { radius: 8, width_segments: 96, height_segments: 48 } ),
+                                            new mapray.PbrMaterial( { base_color: [ 0.85, 0.85, 0.85, 1.0 ], roughness: 0.4 } ) );
+        sphere.setLocalPosition( [ -14, 0, 9 ] );
+        sphere.setLocalQuaternion( [ Math.SQRT1_2, 0, 0, Math.SQRT1_2 ] );
+        sphere.setMaterialHook( checker );
+        anchor.addChild( sphere );
+
+        const torus = new mapray.MeshNode( scene.createTorusMesh( { radius: 7, tube: 2.6, radial_segments: 48, tubular_segments: 128 } ),
+                                           new mapray.PbrMaterial( { base_color: [ 0.85, 0.85, 0.85, 1.0 ], metallic: 0.6, roughness: 0.3 } ) );
+        torus.setLocalPosition( [ 14, 0, 10 ] );
+        torus.setLocalQuaternion( [ Math.SQRT1_2, 0, 0, Math.SQRT1_2 ] );
+        torus.setMaterialHook( checker );
+        anchor.addChild( torus );
+    }
+
+    // 右側の Viewer は左側のカメラを毎フレーム同期して、同じ視点で描画する。
+    class FollowCamera extends mapray.RenderCallback {
+
+        constructor( source ) {
+            super();
+            this.source = source;
+        }
+
+        onUpdateFrame( delta_time ) {
+            const from = this.source.camera, to = this.viewer.camera;
+            mapray.GeoMath.copyMatrix( from.view_to_gocs, to.view_to_gocs );
+            to.fov = from.fov;
+            to.near = from.near;
+            to.far = from.far;
+        }
+    }
+
+    function showError( id, text ) {
+        const label = document.getElementById( id );
+        label.textContent = text;
+        label.className = "label error";
+    }
+
+    async function start() {
+        const left = new maprayui.StandardUIViewer( "webgl2", options( mapray.Viewer.Backend.WEBGL2 ) );
+        left.setCameraPosition( { longitude: 139.7646, latitude: 35.6797, height: 70 } );
+        left.setLookAtPosition( { longitude: 139.7645, latitude: 35.6812, height: 48 } );
+        buildScene( left.viewer ).catch( error => showError( "label_webgl2", "Failed to start WebGL2: " + error.message ) );
+
+        if ( !await mapray.Viewer.isBackendSupported( mapray.Viewer.Backend.WEBGPU ) ) {
+            showError( "label_webgpu", "WebGPU is not available in this browser, so only the WebGL2 view is shown." );
+            return;
+        }
+        const right = new mapray.Viewer( "webgpu", { ...options( mapray.Viewer.Backend.WEBGPU ), render_callback: new FollowCamera( left.viewer ) } );
+        buildScene( right ).catch( error => showError( "label_webgpu", "Failed to start WebGPU: " + error.message ) );
+    }
+
+    start();
+</script>

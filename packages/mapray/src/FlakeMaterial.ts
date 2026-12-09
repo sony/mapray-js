@@ -1,4 +1,6 @@
-import Material from "./Material";
+import Material, { registerBuiltinMaterial } from "./Material";
+import type UniformBufferFormat from "./gpu/UniformBufferFormat";
+import type { UniformFormat } from "./gpu/UniformBufferFormat";
 import GeoMath from "./GeoMath";
 import type { Matrix } from "./GeoMath";
 import type Viewer from "./Viewer";
@@ -13,15 +15,11 @@ import type FlakeMesh from "./FlakeMesh";
 class FlakeMaterial extends Material {
 
     /**
-     * @param viewer  - 所有者である Viewer
-     * @param vs_code - 頂点シェーダのソースコード
-     * @param fs_code - フラグメントシェーダのソースコード
+     * @param viewer - 所有者である Viewer
      */
-    protected constructor( viewer:  Viewer,
-                           vs_code: string,
-                           fs_code: string )
+    protected constructor( viewer: Viewer )
     {
-        super( viewer.glenv, vs_code, fs_code );
+        super( viewer.glenv );
 
         // シェーダ用の事前生成オブジェクト
         this._flake_to_clip = GeoMath.createMatrixf();
@@ -80,14 +78,42 @@ class FlakeMaterial extends Material {
     protected setCommonParameter( stage: RenderStage,
                                   mesh:  FlakeMesh ): void
     {
+        const format = this.draw_uniforms;
+        if ( format !== null ) {
+            // バリアントで並びが入れ替わるマテリアルがあるので、取得した並びをキーにして取得し直す
+            let found = this._u_obj_to_clip;
+            if ( found === undefined || found.format !== format ) {
+                found = this._u_obj_to_clip = { format, uniform: format.require( "u_obj_to_clip" ) };
+            }
+            this.sendUniform( format, found.uniform, this.flakeToClip( stage, mesh ) );
+        }
+    }
+
+
+    /**
+     * `u_obj_to_clip` の値を計算する
+     *
+     * 返す行列は使い回しの一時領域なので、次の呼び出しまでに使い切ること。
+     *
+     * @param stage - レンダリングステージ
+     * @param mesh  - 地表断片のメッシュ
+     */
+    protected flakeToClip( stage: RenderStage,
+                           mesh:  FlakeMesh ): Matrix
+    {
         mesh.mul_flake_to_gocs( stage.gocs_to_clip, this._flake_to_clip );
-        this.setMatrix( "u_obj_to_clip", this._flake_to_clip );
+        return this._flake_to_clip;
     }
 
 
     private readonly _flake_to_clip: Matrix;
 
+    private _u_obj_to_clip?: { format: UniformBufferFormat, uniform: UniformFormat };
+
 }
 
 
 export default FlakeMaterial;
+
+
+registerBuiltinMaterial( FlakeMaterial );

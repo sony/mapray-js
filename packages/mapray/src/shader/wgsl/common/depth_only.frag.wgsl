@@ -1,0 +1,5 @@
+
+@fragment
+fn main()
+{
+}

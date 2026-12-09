@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Display 3D Buildings on the earth</title>
+  <meta property="og:description" content="Using the B3dTiles format converted from PLATEAU LOD3." />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body {margin: 0; padding: 0;}
+    html, body, div#mapray-container { height: 100%; }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+</body>
+</html>
+
+<script>
+  const cloudApi = new mapray.cloud.CloudApiV2({
+        tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+        token: "<your access token here>"
+    });
+
+    // The StandardUIView in the ui package includes mouse-based camera manipulation.
+    const uiviewer = new maprayui.StandardUIViewer( "mapray-container", { 
+        dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() ),
+        atmosphere: new mapray.Atmosphere()
+    } );
+
+  // Shinbashi Station in Tokyo JP,
+  uiviewer.setCameraPosition({
+    longitude: 138.863329,
+    latitude: 35.098357,
+    height: 100
+  });
+
+  // Tokyo Tower
+  uiviewer.setLookAtPosition({
+    longitude: 138.860898,
+    latitude: 35.103137,
+    height: 100
+  });
+
+  const provider = new mapray.StandardB3dProvider({ url: "https://opentiles.mapray.com/3dcity/numazu/tile-index.json" });
+  uiviewer.viewer.b3d_collection.createScene(provider);
+</script>

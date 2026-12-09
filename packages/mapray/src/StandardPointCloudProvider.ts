@@ -1,6 +1,8 @@
 import PointCloudProvider from "./PointCloudProvider";
 import GeoMath from "./GeoMath";
 import Resource, { URLResource } from "./Resource";
+import { cfa_assert } from "./util/assertion";
+import { dropLogoDisplay } from "./Attribution";
 
 
 
@@ -26,6 +28,8 @@ export class Hook implements PointCloudProvider.Hook {
 
     private _resource!: Resource;
 
+    /* init 後に確定する */
+    private _format!: string;
 
     /**
      * resource 点群定義(json)リソース
@@ -56,7 +60,7 @@ export class Hook implements PointCloudProvider.Hook {
         let info: PointCloudProvider.Info;
         if ( PointCloudProvider.isCloudInfo( infoOrCloudInfo ) ) {
             this._resource = this._info_resource.resolveResource( infoOrCloudInfo.url );
-            info = infoOrCloudInfo.fileinfo;
+            info = { ...infoOrCloudInfo.fileinfo, attributions: infoOrCloudInfo.attributions };
         }
         else {
             info = infoOrCloudInfo;
@@ -68,45 +72,23 @@ export class Hook implements PointCloudProvider.Hook {
             }
         }
 
-        return info;
+        this._format = info.format;
+
+        // logo_display は Mapray Cloud から読んだときだけ使う
+        return this._info_resource.isFromMaprayCloud() ? info : { ...info, attributions: dropLogoDisplay( info.attributions ) };
     }
 
 
     async requestTile( level: number, x: number, y: number, z: number, options?: { signal?: AbortSignal } ): Promise<PointCloudProvider.Data> {
         const path = this._createPath( level, x, y, z );
-        const buffer = await this._resource.loadSubResource( path, {
-                type: Resource.Type.BINARY,
+        const buffer = await this._resource.loadSubResourceAsBinary( path, {
                 signal: options?.signal,
         } );
 
-        let p = 0;
-        const childFlags        = new Uint8Array  (buffer, p, 1)[0]; p += 1;
-        const debug1            = new Int8Array   (buffer, p, 1)[0]; p += 1;
-        p += 2; // skip
-        const indices           = new Int32Array  (buffer, p, 8);    p += 32;
-        const average           = new Float32Array(buffer, p, 3);    p += 12;
-        const eigenVector       = [];
-        const eigenVectorLength = [];
-        const ev1               = new Float32Array(buffer, p, 3);    p += 12;
-        const ev1len            = new Float32Array(buffer, p, 1)[0]; p += 4;
-        const ev2               = new Float32Array(buffer, p, 3);    p += 12;
-        const ev2len            = new Float32Array(buffer, p, 1)[0]; p += 4;
-        const ev3               = new Float32Array(buffer, p, 3);    p += 12;
-        const ev3len            = new Float32Array(buffer, p, 1)[0]; p += 4;
-
-        console.assert(p == 96);
-        const buf = new Float32Array(buffer, p);
-        return {
-            header: {
-                childFlags,
-                debug1,
-                indices,
-                average,
-                eigenVector: [ ev1, ev2, ev3 ],
-                eigenVectorLength: [ ev1len, ev2len, ev3len ],
-            },
-            body: buf,
-        };
+        const { header, byteLength } = PointCloudProvider.readHeader( buffer );
+        const body = PointCloudProvider.createBody( this._format, buffer, byteLength, header.numPoints );
+        const metadata = header.numMeta > 0 ? new Float32Array( buffer, byteLength + body.byteLength ) : undefined;
+        return { header, body, metadata };
     }
 
 

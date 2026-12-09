@@ -1,41 +1,23 @@
-/**
- * Modified from GPU Gems 2 (https://developer.nvidia.com/gpugems/GPUGems2/gpugems2_chapter16.html)
- * Includes the following third-party code.
- *
- * s_p_oneil@hotmail.com
- * Copyright (c) 2000, Sean O'Neil
- * All rights reserved.
- *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions are met:
- *
- * * Redistributions of source code must retain the above copyright notice,
- *   this list of conditions and the following disclaimer.
- * * Redistributions in binary form must reproduce the above copyright notice,
- *   this list of conditions and the following disclaimer in the documentation
- *   and/or other materials provided with the distribution.
- * * Neither the name of this project nor the names of its contributors
- *   may be used to endorse or promote products derived from this software
- *   without specific prior written permission.
- *
- * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
- * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
- * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
- * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
- * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
- * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
- * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
- * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
- * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
- * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
- * POSSIBILITY OF SUCH DAMAGE.
- */
+// 地表 (頂点シェーダ)。テクスチャ座標 / LOD 補間と、LUT 用の GOCS 位置・smooth normal を出力する。
+// 大気ライティング (T_sun / Ψ_ms / AP) は surface.frag 側で Hillaire LUT を引いて行う。
 
 
-attribute vec4 a_position;         // 位置 (地表断片座標系)
-attribute vec2 a_uv;               // uv 座標
+in vec4 a_position;
+in vec2 a_uv;
+
+// USE_SMOOTH_NORMAL は物理ライティングへ到達しうるバリアントだけで定義される
+// (RID パスと NIGHTIMAGE パスは v_gocs_normal を読まない)。定義されないときは
+// 属性フェッチも varying も持たない。頂点バッファのレイアウトは常に同じで、
+// 使わない属性は束縛されないだけ (Material.bindVertexAttribs)。
+#ifdef USE_SMOOTH_NORMAL
+    // 法線 (地表断片座標系の方向 = GOCS 方向、translation キャンセル)。
+    // INT_2_10_10_10_REV / normalized で供給されるので w は未使用。
+    in vec4 a_normal;
+#endif
 
 uniform mat4  u_obj_to_clip;       // 地表断片座標系からクリップ座標系への変換
+uniform mat4  u_lut_obj_to_gocs;   // LUT用: 地表断片座標系からGOCS座標系への変換
+uniform highp mat4 u_obj_to_view;  // CSM 影用: 地表断片座標系から視点座標系への変換
 
 uniform vec4  u_texcoord_rect_hi;  // 高レベル画像 左下座標: (x, y), 座標サイズ: (z, w)
 uniform vec4  u_texcoord_rect_lo;  // 低レベル画像 左下座標: (x, y), 座標サイズ: (z, w)
@@ -46,60 +28,28 @@ uniform vec4  u_corner_lod;        // uv = (0,0), (1,0), (0,1), (1,1) の LOD
     uniform float u_opacity;           // 不透明度
     uniform vec3  u_sun_direction;     // 太陽方向
 
-    varying float v_opacity;           // 不透明度(太陽方向による処理)
-#elif defined(ATMOSPHERE)
+    out float v_opacity;               // 不透明度(太陽方向による処理)
+#elif defined(OPACITY_BY_DISTANCE)
     uniform mat4  u_obj_to_gocs;       // 地表断片座標系からGOCS座標系への変換
-    uniform vec3  u_sun_direction;     // 太陽方向
     uniform vec3  u_camera_position;   // The camera's current position
-    uniform float u_camera_height;     // The camera's current height
-    uniform float u_camera_height2;    // The camera's current height^2
-
-    uniform float u_kr;                 // Kr
-    uniform float u_km;                 // Km
-    uniform float u_scale_depth;        // scale_depth
-    uniform float u_esun;               // Kr
-
-    varying vec4  v_color;
-    varying vec4  v_secondary_color;
+    out float v_camera_distance;       // The camera's current distance
 #endif
 
-varying vec2  v_texcoord_hi;       // 高レベル画像のテクスチャ座標
-varying vec2  v_texcoord_lo;       // 低レベル画像のテクスチャ座標
-varying float v_lod;               // 補間された LOD
+out vec2  v_texcoord_hi;       // 高レベル画像のテクスチャ座標
+out vec2  v_texcoord_lo;       // 低レベル画像のテクスチャ座標
+out vec2  v_texcoord_mask;     // ラベル画像のテクスチャ座標
+out float v_lod;               // 補間された LOD
+out vec3  v_gocs_position;
+out highp vec3  v_view_position; // 視点座標 (CSM 影のサンプル位置。GOCS では fp32 精度が足りない)
+
+#ifdef USE_SMOOTH_NORMAL
+    out vec3  v_gocs_normal;
+#endif
 
 #ifdef NIGHTIMAGE
     float sigmoid( float a, float x )
     {
         return 1.0 / ( 1.0 + exp( -( a * x )) );
-    }
-#elif defined(ATMOSPHERE)
-    const float loop_float = 2.0;         // loop
-    const int   loop_int   = 2;           // loop
-
-    const float planet_radius = 6378137.0;
-    const float atmosphere_radius = planet_radius * 1.025;
-
-    const float PI = 3.14159265358932384626;
-
-    const vec3 inv_wave_length = vec3( 5.60204474633241, 9.47328443792304, 19.64380261047720 );
-
-    const float outer_radius  = atmosphere_radius;                   // The outer (atmosphere) radius
-    const float outer_radius2 = atmosphere_radius*atmosphere_radius; // outer_radius^2
-    const float inner_radius  = planet_radius;                       // The inner (planetary) radius
-    const float inner_radius2 = planet_radius*planet_radius;         // inner_radius^2
-
-    float Kr_ESun = u_kr * u_esun;      // Kr * ESun
-    float Km_ESun = u_km * u_esun;      // Km * ESun
-    float Kr_4PI  = u_kr * 4.0 * PI;  // Kr * 4 * PI
-    float Km_4PI  = u_km * 4.0 * PI;  // Km * 4 * PI
-
-    const float radius_scale = 1.0 / ( atmosphere_radius - planet_radius );   // 1 / (outer_radius - inner_radius)
-    float scale_over_scale_depth = radius_scale / u_scale_depth;          // radius_scale / scale_depth
-
-    float scale( float angle )
-    {
-        float x = 1.0 - angle;
-        return u_scale_depth * exp( -0.00287 + x * ( 0.459 + x * ( 3.83 + x * ( -6.80 + x * 5.25 ) ) ) );
     }
 #endif
 
@@ -110,6 +60,13 @@ void main()
     // uv 座標をテクスチャ座標に変換
     v_texcoord_hi = u_texcoord_rect_hi.xy + u_texcoord_rect_hi.zw * a_uv;
     v_texcoord_lo = u_texcoord_rect_lo.xy + u_texcoord_rect_lo.zw * a_uv;
+    v_texcoord_mask = a_uv;
+    v_gocs_position = vec3( u_lut_obj_to_gocs * a_position );
+    v_view_position = ( u_obj_to_view * a_position ).xyz;
+#ifdef USE_SMOOTH_NORMAL
+    // 位置は flake-center 平行移動なので、方向ベクトル (w=0) は GOCS フレームへ純粋回転で写る。
+    v_gocs_normal   = normalize( vec3( u_lut_obj_to_gocs * vec4( a_normal.xyz, 0.0 ) ) );
+#endif
 
     // LOD の補間
     float u = a_uv.x;
@@ -129,53 +86,10 @@ void main()
 #ifdef NIGHTIMAGE
     vec3 ground_vector = normalize( vec3( u_obj_to_gocs * a_position ) );
     float dir = dot( ground_vector, u_sun_direction );
-    float sun_opacity = 1.0 - sigmoid( 5.0, dir );
+    float sun_opacity = 1.0 - sigmoid( MAPRAY_TERMINATOR_SIGMOID_GAIN, dir );
     v_opacity = sun_opacity * u_opacity;  // 不透明度を適用
-#elif defined(ATMOSPHERE)
+#elif defined(OPACITY_BY_DISTANCE)
     vec3  vertex_position = vec3( u_obj_to_gocs * a_position );
-    vec3  ray             = vertex_position - u_camera_position;
-    float far_length      = length( ray );
-    ray /= far_length;
-
-    #ifdef FROMSPACE
-        float B           = 2.0 * dot( u_camera_position, ray );
-        float C           = u_camera_height2 - outer_radius2;
-        float det         = max( 0.0, B * B - 4.0 * C );
-        float near_length = 0.5 * ( -B - sqrt( det ) );
-
-        vec3 start_position = u_camera_position + ray * near_length;
-        far_length -= near_length;
-        float depth = exp( ( inner_radius - outer_radius ) / ( atmosphere_radius - planet_radius ));
-    #else
-        vec3 start_position = u_camera_position;
-        float depth = exp( ( inner_radius - u_camera_height ) / ( atmosphere_radius - planet_radius ));
-    #endif
-
-    float camera_angle  = dot( -ray, vertex_position ) / length( vertex_position );
-    float light_angle   = dot( u_sun_direction, vertex_position ) / length( vertex_position );
-    float camera_scale  = scale( camera_angle );
-    float light_scale   = scale( light_angle );
-    float camera_offset = depth * camera_scale;
-    float temp          = light_scale + camera_scale;
-
-    float sample_length = far_length / loop_float;
-    float scaled_length = sample_length * radius_scale;
-    vec3  sample_ray    = ray * sample_length;
-    vec3  sample_point  = start_position + sample_ray * 0.5;
-
-    vec3 front_color = vec3( 0.0, 0.0, 0.0 );
-    vec3 attenuate   = vec3( 0.0, 0.0, 0.0 );
-    for ( int i=0; i<loop_int; i++ )
-    {
-        float sample_height = length( sample_point );
-        float sample_depth  = exp( scale_over_scale_depth * ( inner_radius - sample_height ) );
-        float scatter = sample_depth * temp - camera_offset;
-        attenuate = exp( -scatter * ( inv_wave_length * Kr_4PI + Km_4PI ) );
-        front_color += attenuate * ( sample_depth * scaled_length );
-        sample_point += sample_ray;
-    }
-
-    v_color.rgb = front_color * ( inv_wave_length * Kr_ESun + Km_ESun );
-    v_secondary_color.rgb = attenuate;
+    v_camera_distance = length( vertex_position - u_camera_position );
 #endif
 }

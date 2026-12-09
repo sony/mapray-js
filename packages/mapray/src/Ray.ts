@@ -1,4 +1,5 @@
 import GeoMath, { Matrix, Vector3 } from "./GeoMath";
+import GeoPoint from "./GeoPoint";
 import Viewer from "./Viewer";
 import Camera from "./Camera";
 
@@ -8,7 +9,7 @@ import Camera from "./Camera";
  *
  * 始点と方向で表現される半直線である。
  * @see {@link Viewer.pickWithRay}
- * @see {@link Camera.getCanvasRay}
+ * @see {@link Camera.getRay}
  */
 class Ray {
 
@@ -49,6 +50,15 @@ class Ray {
     {
         return new Ray( GeoMath.createVector3( this.position ),
                         GeoMath.createVector3( this.direction ) );
+    }
+
+
+    /**
+     * @internal
+     */
+    getPoint( alpha: number, dst: Vector3 ): Vector3
+    {
+        return GeoMath.add3( this.position, GeoMath.scale3( alpha, this.direction, dst ), dst );
     }
 
 

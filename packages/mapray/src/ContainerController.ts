@@ -1,4 +1,5 @@
 import Viewer from "./Viewer";
+import * as ParameterRouting from "./ParameterRouting";
 
 
 
@@ -19,6 +20,9 @@ abstract class ContainerController {
 
     protected _viewer?: Viewer;
 
+    /** 使っている Viewer。init() より前の Viewer の constructor から、その Viewer の destroy() まで持つ */
+    private _owner?: Viewer;
+
 
     /**
      * @param options   表示オプション
@@ -34,7 +38,6 @@ abstract class ContainerController {
         this._container.classList.add( "control" );
 
         this._sizeChanged = this._sizeChanged.bind( this );
-        window.addEventListener( "resize", this._sizeChanged, { passive: false } );
     }
 
 
@@ -47,12 +50,49 @@ abstract class ContainerController {
      */
     init( viewer: Viewer ): void
     {
+        this.attach( viewer );
         this._viewer = viewer;
 
         this._updatePosition();
         this._updateVisibility();
         this._updateCompact();
     }
+
+
+    /**
+     * {@link attach} が受け付けるかを、状態を変えずに確かめる。Viewer の constructor が資源を作る前に呼ぶ。
+     *
+     * @param viewer  接続する Viewer
+     * @throws Error 別の Viewer で使われているとき
+     * @internal
+     */
+    checkAttachable( viewer: Viewer ): void
+    {
+        ParameterRouting.checkOwner( this._owner, viewer, this._class_name );
+    }
+
+
+    /**
+     * Viewer に接続する。Viewer の constructor が同期的に呼ぶ。
+     *
+     * @param viewer  接続する Viewer
+     * @throws Error 別の Viewer で使われているとき。接続は変えない
+     * @internal
+     */
+    attach( viewer: Viewer ): void
+    {
+        this.checkAttachable( viewer );
+        this._owner = viewer;
+        // destroy() が外すので、destroy() の後に別の Viewer で使うときも付け直す (同じ関数の二重登録は無視される)
+        window.addEventListener( "resize", this._sizeChanged, { passive: false } );
+    }
+
+
+    /**
+     * 例外のメッセージに出すクラス名 ({@link ParameterRouting.checkOwner})
+     * @internal
+     */
+    protected get _class_name(): string { return "ContainerController"; }
 
 
     /**
@@ -107,7 +147,7 @@ abstract class ContainerController {
      * コンテナの表示位置を取得
      * @returns ContainerController.ContainerPosition で定義されるコンテナの表示位置
      */
-    getPositon(): ContainerController.ContainerPosition
+    getPosition(): ContainerController.ContainerPosition
     {
         return this._position;
     }
@@ -162,7 +202,7 @@ abstract class ContainerController {
     /** コンテナの表示設定を切り替え */
     private _updateVisibility(): void
     {
-        this._container.style.display = this._visibility ?  "block" : "none";
+        this._container.style.display = this._visibility ?  "flex" : "none";
     }
 
 
@@ -172,6 +212,7 @@ abstract class ContainerController {
      */
     destroy(): void
     {
+        this._owner = undefined;
         window.removeEventListener( "resize", this._sizeChanged, { passive: false } as EventListenerOptions );
 
         const parent_container = this._container.parentElement;

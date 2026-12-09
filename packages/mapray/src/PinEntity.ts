@@ -1,11 +1,11 @@
 import GLEnv from "./GLEnv";
-import Entity from "./Entity";
+import Entity, { isJsonValueGiven } from "./Entity";
 import Scene from "./Scene";
 import Primitive from "./Primitive";
 import Mesh from "./Mesh";
 import Texture from "./Texture";
 import PinMaterial from "./PinMaterial";
-import GeoMath, { Vector2, Vector3 } from "./GeoMath";
+import GeoMath, { Vector2, Vector3, Matrix } from "./GeoMath";
 import GeoPoint from "./GeoPoint";
 import RenderStage from "./RenderStage";
 import AltitudeMode from "./AltitudeMode";
@@ -13,60 +13,54 @@ import EntityRegion from "./EntityRegion";
 import IconLoader, { URLTemplateIconLoader, TextIconLoader, IconLoaderItem } from "./IconLoader";
 import Dom from "./util/Dom";
 import EasyBindingBlock from "./animation/EasyBindingBlock";
-import BindingBlock from "./animation/BindingBlock";
 import Type from "./animation/Type";
 import Curve from "./animation/Curve";
 import AnimUtil from "./animation/AnimUtil";
 import AbstractPointEntity from "./AbstractPointEntity";
+import { TextureSizeLimit } from "./TextureSizeLimit";
+import { cfa_assert } from "./util/assertion";
+import { MaprayError, LogCode, LogLevel, LogSource } from "./MaprayError";
+
 
 /**
  * ピンエンティティ
  *
+ * 1 つのエンティティは 1 つの円のピンを 1 つの位置に表示する。
+ * 位置を {@link setPosition} で設定した時点で描画の対象になる。
+ *
+ * 文字のピンは {@link TextPinEntity}、Maki アイコンのピンは {@link MakiPinEntity} を使う。
+ *
+ * @animationBinding
+ *
+ * | Name        | Type                      |
+ * | ----------- | ------------------------- |
+ * | position    | vector3                   |
+ * | fg_color    | vector3                   |
+ * | bg_color    | vector3                   |
+ * | size        | vector2, number           |
+ *
  * @example
  * ```ts
- * var pin = new mapray.PinEntity(viewer.scene);
- *
- *
- * // Normal Pin
- * pin.addPin( new mapray.GeoPoint(139.766, 35.6361) );
- *
- *
- * // Text Pin
- * pin.addTextPin( "32", new mapray.GeoPoint(139.768, 35.635) );
- *
- * pin.addTextPin( "A", new mapray.GeoPoint(139.768, 35.636),
- *     { fg_color: [0.0, 0.0, 1.0], bg_color: [1.0, 0.0, 0.0] } );
- *
- * pin.addTextPin( "S", new mapray.GeoPoint(139.768, 35.637),
- *     { size: 50 } );
- *
- * pin.addTextPin( "E", new mapray.GeoPoint(139.768, 35.639),
- *     { size: 50, font_family: "Georgia" } );
- *
- *
- * // Maki Icon Pin
- * pin.addMakiIconPin( "ferry-15", new mapray.GeoPoint(139.764, 35.6361),
- *     { size: 150, fg_color: [0.2, 0.2, 0.2], bg_color: [1.0, 1.0, 1.0] } );
- *
- * pin.addMakiIconPin( "car-15",   new mapray.GeoPoint(139.762, 35.6361),
- *     { size: 60, fg_color: [1.0, 1.0, 1.0], bg_color: [0.2, 0.2, 0.2] } );
- *
- * pin.addMakiIconPin( "bus-15",   new mapray.GeoPoint(139.760, 35.6361),
- *     { size: 40, fg_color: [1.0, 0.3, 0.1], bg_color: [0.1, 0.3, 1.0] } );
- *
- * pin.addMakiIconPin( "bus-15",   new mapray.GeoPoint(139.759, 35.6361) );
- *
- *
- * viewer.scene.addEntity(pin);
+ * const pin = new mapray.PinEntity( viewer.scene );
+ * pin.setSize( [ 30, 30 ] );
+ * pin.setBGColor( [ 0.8, 0.2, 0.2 ] );
+ * pin.setPosition( new mapray.GeoPoint( 139.768, 35.639 ) );
+ * viewer.scene.addEntity( pin );
  * ```
  */
-class PinEntity extends AbstractPointEntity<PinEntity.TextPinEntry | PinEntity.MakiIconPinEntry> {
+class PinEntity extends AbstractPointEntity {
+
+    /** 描画に使う entry。位置が設定されるまでは空で、設定された後は 1 件 */
+    private _entries: PinEntity.AbstractPinEntry[] = [];
 
     // Entity.PrimitiveProducer インスタンス
     private _primitive_producer: PinEntity.PrimitiveProducer;
 
     // 親プロパティ
     private _parent_props: PinEntity.ParentPinEntryProps = {};
+
+    /** 描画に使う値。setter で値が変わったら null にし、次に読むときに作り直す */
+    private _draw_values: PinEntity.DrawValues | null = null;
 
 
     /**
@@ -79,45 +73,177 @@ class PinEntity extends AbstractPointEntity<PinEntity.TextPinEntry | PinEntity.M
 
         this._primitive_producer = new PinEntity.PrimitiveProducer( this );
 
-        // @ts-ignore
-        const block = this._animation as EasyBindingBlock;
-        block.addDescendantUnbinder( () => { this._unbindDescendantAnimations(); } );
         this._setupAnimationBindingBlock();
 
         // 生成情報から設定
-        if ( opts && opts.json ) {
+        if ( opts && opts.json && !this._appliesOwnJson() ) {
             this._setupByJson( opts.json );
         }
     }
 
 
     /**
-     * @override
+     * json を自分のコンストラクタで適用する派生クラスか
+     *
+     * このコンストラクタの実行中は派生クラスのフィールドが初期化されていない。
+     * json で表示する内容を設定する派生クラスは true を返し、フィールドの初期化後に自分のコンストラクタで json を適用する。
+     *
+     * @internal
      */
-    getPrimitiveProducer()
+    protected _appliesOwnJson(): boolean
+    {
+        return false;
+    }
+
+
+    /** @internal */
+    override getPrimitiveProducer()
     {
         return this._primitive_producer;
     }
 
 
     /**
-     * @override
+     * @internal
      */
+    get parent_props(): PinEntity.ParentPinEntryProps
+    {
+        return this._parent_props;
+    }
+
+
+    /**
+     * 描画に使う値を取得
+     *
+     * setter で保持した値のうち、描画を壊す値を既定値に置き換えたもの。
+     * setter で値が変わった後の最初の呼び出しで作り、次に値が変わるまで同じものを返す。
+     *
+     * @internal
+     */
+    getDrawValues(): PinEntity.DrawValues
+    {
+        return this._draw_values ??= this._resolveDrawValues();
+    }
+
+
+    /**
+     * setter で保持した値から描画に使う値を作る
+     *
+     * @internal
+     */
+    private _resolveDrawValues(): PinEntity.DrawValues
+    {
+        const props = this._parent_props;
+
+        const size = props.size !== undefined && isUsableSize( props.size ) ? props.size : null;
+
+        const fg_color = resolveColor( props.fg_color, PinEntity.DEFAULT_FG_COLOR );
+        const bg_color = resolveColor( props.bg_color, PinEntity.DEFAULT_BG_COLOR );
+        const border_color = resolveColor( props.border_color, bg_color );
+
+        const border_width = props.border_width;
+
+        return {
+            size,
+            fg_color,
+            bg_color,
+            border_color,
+            border_width: border_width !== undefined && Number.isFinite( Math.fround( border_width ) ) ? border_width : PinEntity.DEFAULT_BORDER_WIDTH,
+        };
+    }
+
+
+    /**
+     * 描画に使う値のうち、既定値に置き換えたものを warning でログに出す
+     *
+     * 描画の準備で、位置を確かめた後に呼ぶ。
+     *
+     * @internal
+     */
+    reportDrawValues(): void
+    {
+        const props  = this._parent_props;
+        const values = this.getDrawValues();
+
+        const size = props.size;
+        if ( size !== undefined && values.size === null ) {
+            const reason = isFiniteVector2( size ) ? "which canvas cannot draw" : "which rendering cannot compute";
+            this.__logRenderValueOnce( "PinEntity.setSize()", SIZE_SUBJECT, LogLevel.WARNING, LogCode.INVALID_VALUE,
+                SIZE_SUBJECT + " is [" + size[0] + ", " + size[1] + "], " + reason + "; the size for the content is used instead" );
+        }
+        else {
+            this.__clearRenderValueLog( SIZE_SUBJECT );
+        }
+
+        reportColor( this, "PinEntity.setFGColor()",     "the icon color",       props.fg_color,     values.fg_color );
+        reportColor( this, "PinEntity.setBGColor()",     "the background color", props.bg_color,     values.bg_color );
+        reportColor( this, "PinEntity.setBorderColor()", "the border color",     props.border_color, values.border_color );
+
+        if ( props.border_width !== undefined ) {
+            this.__guardRenderValue( "PinEntity.setBorderWidth()", BORDER_WIDTH_SUBJECT, props.border_width, PinEntity.DEFAULT_BORDER_WIDTH );
+        }
+        else {
+            this.__clearRenderValueLog( BORDER_WIDTH_SUBJECT );
+        }
+    }
+
+
+    /**
+     * 表示中の内容を作るときに既定値に置き換えた値を warning でログに出す
+     *
+     * 描画の準備で、ピンを描くと決まった後に呼ぶ。内容の値を持つ派生クラスが override する。
+     *
+     * @internal
+     */
+    reportContentValues(): void
+    {
+    }
+
+
     protected override onChangeAltitudeMode( prev_mode: AltitudeMode )
     {
         this._primitive_producer.onChangeAltitudeMode();
     }
 
 
-    /**
-     * EasyBindingBlock.DescendantUnbinder 処理
-     */
-    private _unbindDescendantAnimations()
+    /** @internal */
+    protected override onChangePosition(): void
     {
-        // すべてのエントリーを解除
-        for ( let entry of this._entries ) {
-            entry.animation.unbindAllRecursively();
+        if ( this._entries.length === 0 ) {
+            const entry = this._createEntry();
+            this._entries[0] = entry;
+            entry.reload();
         }
+        this._primitive_producer.onChangeChildProperty();
+    }
+
+
+    /**
+     * 描画に使う entry を作る
+     *
+     * 最初に位置が設定されたときに 1 回だけ呼び出される。
+     *
+     * @internal
+     */
+    protected _createEntry(): PinEntity.AbstractPinEntry
+    {
+        return new PinEntity.TextPinEntry( this, () => "" );
+    }
+
+
+    /**
+     * 位置が設定済みなら、表示する内容を entry に読み込み直す
+     *
+     * 描画の更新は、表示する画像が変わった時点で entry が求める。
+     *
+     * @internal
+     */
+    protected _reloadEntry(): void
+    {
+        if ( this._entries.length === 0 ) {
+            return;
+        }
+        this._entries[0].reload();
     }
 
 
@@ -126,7 +252,7 @@ class PinEntity extends AbstractPointEntity<PinEntity.TextPinEntry | PinEntity.M
      */
     private _setupAnimationBindingBlock()
     {
-        const block = this.animation;  // 実体は EasyBindingBlock
+        const block = this._animation as EasyBindingBlock;  // 実体は EasyBindingBlock
 
         const number  = Type.find( "number" );
         const vector2 = Type.find( "vector2" );
@@ -138,7 +264,7 @@ class PinEntity extends AbstractPointEntity<PinEntity.TextPinEntry | PinEntity.M
         block.addEntry( "fg_color", [vector3], null, (value: Vector3) => {
             this.setFGColor( value );
         } );
-        
+
         // パラメータ名: bg_color
         // パラメータ型: vector3
         //   アイコン背景の色
@@ -182,12 +308,42 @@ class PinEntity extends AbstractPointEntity<PinEntity.TextPinEntry | PinEntity.M
 
 
     /**
+     * アイコンの色を取得
+     *
+     * 内部の値のコピーを `dst` に書き込む (`dst` を変更してもエンティティの色は変化しない)。
+     * 未設定なら {@link PinEntity.DEFAULT_FG_COLOR}。
+     *
+     * @param dst  結果を格納するオブジェクト
+     * @return     `dst`
+     */
+    getFGColor( dst: Vector3 ): Vector3
+    {
+        return GeoMath.copyVector3( this._parent_props.fg_color ?? PinEntity.DEFAULT_FG_COLOR, dst );
+    }
+
+
+    /**
      * アイコンの色を設定
      * @param color  アイコンの色
      */
     setFGColor( color: Vector3 )
     {
         this._setVector3Property( "fg_color", color );
+    }
+
+
+    /**
+     * アイコン背景の色を取得
+     *
+     * 内部の値のコピーを `dst` に書き込む (`dst` を変更してもエンティティの色は変化しない)。
+     * 未設定なら {@link PinEntity.DEFAULT_BG_COLOR}。
+     *
+     * @param dst  結果を格納するオブジェクト
+     * @return     `dst`
+     */
+    getBGColor( dst: Vector3 ): Vector3
+    {
+        return GeoMath.copyVector3( this._parent_props.bg_color ?? PinEntity.DEFAULT_BG_COLOR, dst );
     }
 
 
@@ -202,76 +358,74 @@ class PinEntity extends AbstractPointEntity<PinEntity.TextPinEntry | PinEntity.M
 
 
     /**
-     * テキストアイコンのフォントを設定
-     * @param font_family  フォントファミリー
+     * アイコンのボーダー色を設定
+     * @param color  ボーダーの色
      */
-    setFontFamily( font_family: string )
+    setBorderColor( color: Vector3 )
     {
-        this._setValueProperty( "font_family", font_family );
+        this._setVector3Property( "border_color", color );
     }
 
 
     /**
-     * Add Pin
-     * @param position  位置
-     * @param props     プロパティ
-     * @return          追加したEntry
+     * アイコンのボーダー色を取得
+     *
+     * 内部の値のコピーを `dst` に書き込む (`dst` を変更してもエンティティの色は変化しない)。
+     * 未設定ならアイコン背景の色 ({@link getBGColor} と同じ値)。
+     *
+     * @param dst  結果を格納するオブジェクト
+     * @return     `dst`
      */
-    addPin( position: GeoPoint, props?: PinEntity.AbstractPinEntryOption ): PinEntity.TextPinEntry
+    getBorderColor( dst: Vector3 ): Vector3
     {
-        return this.addTextPin( "", position, props );
+        const props = this._parent_props;
+        return GeoMath.copyVector3( props.border_color ?? props.bg_color ?? PinEntity.DEFAULT_BG_COLOR, dst );
     }
 
-    /**
-     * Add Maki Icon Pin
-     * @param id       ID of Maki Icon
-     * @param position 位置
-     * @param props    プロパティ
-     * @return 追加したEntry
-     */
-    addMakiIconPin( id: string, position: GeoPoint, props?: PinEntity.MakiIconPinEntryOption ): PinEntity.MakiIconPinEntry
-    {
-        var entry = new PinEntity.MakiIconPinEntry( this, id, position, props );
-        this._entries.push( entry );
-        this._primitive_producer.onAddEntry();
-        return entry;
-    }
 
     /**
-     * Add Text Pin
-     * @param text     ピンに表示されるテキスト
-     * @param position 位置
-     * @param props    プロパティ
-     * @return         追加したEntry
+     * アイコンのボーダー幅を設定
+     * @param width  ボーダーの幅
      */
-    addTextPin( text: string, position: GeoPoint, props?: PinEntity.TextPinEntryOption ): PinEntity.TextPinEntry
+    setBorderWidth( width: number )
     {
-        var entry = new PinEntity.TextPinEntry( this, text, position, props );
-        this._entries.push( entry );
-        this._primitive_producer.onAddEntry();
-        return entry;
+        this._setValueProperty( "border_width", width );
+    }
+
+
+    /**
+     * アイコンのボーダー幅を取得
+     */
+    getBorderWidth()
+    {
+        return this._getValueProperty( "border_width" );
+    }
+
+
+    /**
+     * 描画に使う entry
+     *
+     * @internal
+     */
+    get entries(): PinEntity.AbstractPinEntry[] {
+        return this._entries;
     }
 
 
     /**
      * 専用マテリアルを取得
+     *
+     * @internal
      */
-    private _getMaterial( render_target: RenderStage.RenderTarget )
+    _getMaterial( render_target: RenderStage.RenderTarget )
     {
-        var scene = this.scene;
+        const scene = this.scene;
+        const material_cache = scene.viewer.material_cache;
         if ( render_target === RenderStage.RenderTarget.SCENE ) {
-            if ( !scene._PinEntity_pin_material ) {
-                // scene にマテリアルをキャッシュ
-                scene._PinEntity_pin_material = new PinMaterial( scene.glenv );
-            }
-            return scene._PinEntity_pin_material;
+            return material_cache.pin_material ??= new PinMaterial( scene.glenv );
         }
         else if (render_target === RenderStage.RenderTarget.RID) {
-            if ( !scene._PinEntity_pin_material_pick ) {
-                // scene にマテリアルをキャッシュ
-                scene._PinEntity_pin_material_pick = new PinMaterial( scene.glenv, { ridMaterial: true } );
-            }
-            return scene._PinEntity_pin_material_pick;
+            return material_cache.pin_pick_material ??= new PinMaterial( scene.glenv, { ridMaterial: true } );
         }
         else {
             throw new Error("unknown render target: " + render_target);
@@ -280,16 +434,25 @@ class PinEntity extends AbstractPointEntity<PinEntity.TextPinEntry | PinEntity.M
 
 
     /**
-     * プロパティを設定
+     * プロパティを取得
      */
-    private _setValueProperty( name: string, value: string )
+    private _getValueProperty<K extends ValuePropKey>( name: K ): PinEntity.ParentPinEntryProps[K]
     {
-        var props = this._parent_props;
-        // @ts-ignore
-        if ( props[name] != value ) {
-            // @ts-ignore
+        return this._parent_props[name];
+    }
+
+
+    /**
+     * プロパティを設定
+     *
+     * @internal
+     */
+    protected _setValueProperty<K extends ValuePropKey>( name: K, value: PinEntity.ParentPinEntryProps[K] )
+    {
+        const props = this._parent_props;
+        if ( props[name] !== value ) {
             props[name] = value;
-            this._primitive_producer.onChangeParentProperty();
+            this._onChangeParentProperty();
         }
     }
 
@@ -297,38 +460,47 @@ class PinEntity extends AbstractPointEntity<PinEntity.TextPinEntry | PinEntity.M
     /**
      * Vector3プロパティを設定
      */
-    private _setVector3Property( name: string, value: Vector3 )
+    private _setVector3Property( name: Vector3PropKey, value: Vector3 )
     {
-        // @ts-ignore
-        var dst = this._parent_props[name];
-        if ( !dst ) {
-            // @ts-ignore
-            dst = this._parent_props[name] = GeoMath.createVector3f( value );
-            this._primitive_producer.onChangeParentProperty();
+        const dst = this._parent_props[name];
+        if ( dst === undefined ) {
+            this._parent_props[name] = GeoMath.copyVector3( value, GeoMath.createVector3f() );
         }
-        else if ( dst[0] !== value[0] || dst[1] !== value[1] || dst[2] !== value[2] ) {
+        // 保持する値は float32 なので、float32 にした値で比べる (そのまま比べると同じ値でも変わったことになる)
+        else if ( dst[0] !== Math.fround( value[0] ) || dst[1] !== Math.fround( value[1] ) || dst[2] !== Math.fround( value[2] ) ) {
             GeoMath.copyVector3( value, dst );
-            this._primitive_producer.onChangeParentProperty();
         }
+        else {
+            return;
+        }
+        this._onChangeParentProperty();
     }
 
 
     /**
      * Vector2プロパティを設定
      */
-    private _setVector2Property( name: string, value: Vector2 )
+    private _setVector2Property( name: Vector2PropKey, value: Vector2 )
     {
-        // @ts-ignore
-        var dst = this._parent_props[name];
-        if ( !dst ) {
-            // @ts-ignore
-            this._parent_props[name] = GeoMath.createVector2f( value );
-            this._primitive_producer.onChangeParentProperty();
+        const dst = this._parent_props[name];
+        if ( dst === undefined ) {
+            this._parent_props[name] = GeoMath.copyVector2( value, GeoMath.createVector2f() );
         }
-        else if ( dst[0] !== value[0] || dst[1] !== value[1] ) {
+        // 保持する値は float32 なので、float32 にした値で比べる (そのまま比べると同じ値でも変わったことになる)
+        else if ( dst[0] !== Math.fround( value[0] ) || dst[1] !== Math.fround( value[1] ) ) {
             GeoMath.copyVector2( value, dst );
-            this._primitive_producer.onChangeParentProperty();
         }
+        else {
+            return;
+        }
+        this._onChangeParentProperty();
+    }
+
+
+    private _onChangeParentProperty(): void
+    {
+        this._draw_values = null;
+        this._primitive_producer.onChangeParentProperty();
     }
 
 
@@ -337,59 +509,73 @@ class PinEntity extends AbstractPointEntity<PinEntity.TextPinEntry | PinEntity.M
      */
     private _setupByJson( json: PinEntity.Json )
     {
-        var position = new GeoPoint();
-
-        for ( let entry of json.entries ) {
-            position.setFromArray( entry.position );
-            switch ( entry.type ) {
-                case "text":
-                    if ( entry.text ) {
-                        this.addTextPin( entry.text, position, entry );
-                    }
-                    else {
-                        this.addPin( position, entry );
-                    }
-                    break;
-                case "icon":
-                    if ( entry.maki_id ) {
-                        this.addMakiIconPin( entry.maki_id, position, entry );
-                    }
-                    else {
-                        this.addPin( position, entry );
-                    }
-                    break;
-                default:
-                    console.error( "mapray: unknown pin entry type: " + entry.type );
-                    break;
-            }
+        const entry = this._findJsonEntry( json.entries, [ "text", "icon" ] );
+        this._setupStyleByJson( json, entry );
+        if ( entry ) {
+            this._setPositionByJson( entry.position );
         }
-        
-        if ( json.size )     this.setSize( json.size );
-        if ( json.fg_color ) this.setFGColor( json.fg_color );
-        if ( json.bg_color ) this.setBGColor( json.bg_color );
-        if ( json.font_family ) this.setFontFamily( json.font_family );
     }
 
 
     /**
-     * IDでEntryを取得
-     * @param  id  ID
-     * @return IDが一致するEntry（なければ `undefined` を返す）。
+     * json の entries から、type が `types` に含まれる最後の要素を探す
+     *
+     * entries が配列でなければ要素は無いものとし、type が `types` に無い要素は使わない。
+     *
+     * @internal
      */
-    getEntry( id: string ): PinEntity.TextPinEntry | PinEntity.MakiIconPinEntry | undefined
+    protected _findJsonEntry<E extends PinEntity.PinEntryJson>( entries: E[], types: readonly string[] ): E | undefined
     {
-        return this._entries.find((entry) => entry.id === id);
+        if ( !Array.isArray( entries ) ) {
+            return undefined;
+        }
+        let found: E | undefined;
+        for ( const item of entries as unknown[] ) {
+            if ( typeof item === "object" && item !== null && types.includes( ( item as E ).type ) ) {
+                found = item as E;
+            }
+        }
+        return found;
+    }
+
+
+    /**
+     * json の直下と entry のスタイルを設定する
+     *
+     * @internal
+     */
+    protected _setupStyleByJson( json: PinEntity.Json, entry: PinEntity.PinEntryJson | undefined ): void
+    {
+        if ( isJsonValueGiven( this, "size",     json.size,     "an array" ) ) this.setSize( json.size );
+        if ( isJsonValueGiven( this, "fg_color", json.fg_color, "an array" ) ) this.setFGColor( json.fg_color );
+        if ( isJsonValueGiven( this, "bg_color", json.bg_color, "an array" ) ) this.setBGColor( json.bg_color );
+        if ( entry === undefined ) {
+            return;
+        }
+
+        // entry の値を後に設定して、json の直下の値より優先する。
+        // 派生クラスのフィールドの初期化前に呼ばれうるので、派生クラスが override しうる公開 setter を通さない
+        if ( isJsonValueGiven( this, "size", entry.size, "a number or an array" ) ) {
+            const size = entry.size;
+            this._setVector2Property( "size", typeof size === "number" ? [ size, size ] : size );
+        }
+        if ( isJsonValueGiven( this, "fg_color",     entry.fg_color,     "an array" ) ) this._setVector3Property( "fg_color", entry.fg_color );
+        if ( isJsonValueGiven( this, "bg_color",     entry.bg_color,     "an array" ) ) this._setVector3Property( "bg_color", entry.bg_color );
+        if ( isJsonValueGiven( this, "border_color", entry.border_color, "an array" ) ) this._setVector3Property( "border_color", entry.border_color );
+        if ( isJsonValueGiven( this, "border_width", entry.border_width, "a number" ) ) this._setValueProperty( "border_width", entry.border_width );
     }
 
 
     // クラス定数の定義
     static readonly SAFETY_PIXEL_MARGIN = 1;
     static MAX_IMAGE_WIDTH     = 4096;
-    static CIRCLE_SEP_LENGTH   = 32;
-    static DEFAULT_SIZE        = GeoMath.createVector2f( [30, 30] );
+    static CIRCLE_SEP_LENGTH   = 16;
+    static DEFAULT_SIZE        = GeoMath.createVector2f( [20, 20] );
     static DEFAULT_FONT_FAMILY = "sans-serif";
+    static DEFAULT_FONT_SIZE   = 20;
     static DEFAULT_FG_COLOR    = GeoMath.createVector3f( [1.0, 1.0, 1.0] );
     static DEFAULT_BG_COLOR    = GeoMath.createVector3f( [0.35, 0.61, 0.81] );
+    static DEFAULT_BORDER_WIDTH= 0;
 
 }
 
@@ -401,26 +587,16 @@ namespace PinEntity {
 /** オプション */
 export interface Option extends Entity.Option {
     /** 生成情報 */
-    json: Json;
+    json?: Json;
 }
 
 
 export interface PinEntryJson {
-    type: string
-    position: [ x: number, y: number, z: number ]
-}
+    /** `"text"` か `"icon"` */
+    type: string;
 
+    position: [ x: number, y: number, z: number ];
 
-export interface Json extends Entity.Json {
-    entries: (PinEntryJson & ParentPinEntryOption)[];
-    size?: Vector2;
-    fg_color?: Vector3;
-    bg_color?: Vector3;
-    font_family?: string;
-}
-
-
-export interface AbstractPinEntryOption {
     /** アイコンサイズ */
     size?: number | Vector2;
 
@@ -430,70 +606,86 @@ export interface AbstractPinEntryOption {
     /** アイコン背景色 */
     bg_color?: Vector3;
 
-    /** Entryを識別するID */
+    /** アイコンボーダー色 */
+    border_color?: Vector3;
+
+    /** アイコンボーダー幅 */
+    border_width?: number;
+
+    /** シーン JSON のスキーマにあるキー。値は使わない */
     id?: string;
 }
 
 
-export interface MakiIconPinEntryOption extends AbstractPinEntryOption {
-    /** Maki Icon ID */
-    maki_id?: string;
+export interface Json extends Entity.Json {
+
+    /**
+     * type が `"text"` か `"icon"` の最後の要素の位置とスタイルだけを使う。
+     * type がそれ以外の要素は使わない。
+     */
+    entries: PinEntryJson[];
+
+    size?: Vector2;
+    fg_color?: Vector3;
+    bg_color?: Vector3;
 }
 
 
-export interface TextPinEntryOption extends AbstractPinEntryOption {
-    /** 表示文字列 */
-    text?: string;
-
-    /** フォントファミリー */
-    font_family?: string;
-}
-
-
-export type ParentPinEntryOption = MakiIconPinEntryOption & TextPinEntryOption;
-
-
-/** @internal */
-export interface AbstractPinEntryProps {
+/**
+ * {@link PinEntity} の setter で設定した値
+ *
+ * @internal
+ */
+export interface ParentPinEntryProps {
     /** アイコンサイズ */
     size?: Vector2;
 
     /** アイコン色 */
     fg_color?: Vector3;
 
-    /** アイコン背景色色 */
+    /** アイコン背景色 */
     bg_color?: Vector3;
 
-    /** Entryを識別するID */
-    id?: string;
+    /** ボーダー幅 */
+    border_width?: number;
+
+    /** ボーダー色 */
+    border_color?: Vector3;
 }
 
 
-/** @internal */
-export interface MakiIconPinEntryProps extends AbstractPinEntryProps {
+
+/**
+ * 描画に使う値 ({@link PinEntity.getDrawValues})
+ *
+ * @internal
+ */
+export interface DrawValues {
+    /** アイコンサイズ。`null` なら内容から決める */
+    size: Readonly<Vector2> | null;
+
+    fg_color: Readonly<Vector3>;
+
+    bg_color: Readonly<Vector3>;
+
+    border_color: Readonly<Vector3>;
+
+    border_width: number;
 }
 
 
-/** @internal */
-export interface TextPinEntryProps extends AbstractPinEntryProps {
-    /** フォントファミリー */
-    font_family?: string;
-}
-
-
-/** @internal */
-export type ParentPinEntryProps = MakiIconPinEntryProps & TextPinEntryProps;
 
 
 
 
 /**
- * @summary PrimitiveProducer
+ * PrimitiveProducer
  *
  * TODO: relative で標高の変化のたびにテクスチャを生成する必要はないので
  *       Layout でのテクスチャの生成とメッシュの生成を分離する
  *
  * @private
+ * @internal
  */
 export class PrimitiveProducer extends Entity.PrimitiveProducer {
 
@@ -507,9 +699,6 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
     private _properties: {
         /** 画像 */
         image?: Texture;
-
-        /** マスク画像 */
-        image_mask?: Texture;
     } = {};
 
     private _primitive: Primitive;
@@ -522,6 +711,8 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
     /** プリミティブ配列 */
     private _pickPrimitives: Primitive[] = [];
 
+    private readonly _texture_limit: TextureSizeLimit;
+
     /**
      * @param entity
      */
@@ -530,29 +721,46 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
         super( entity );
 
         this._glenv = entity.scene.glenv;
+        this._texture_limit = new TextureSizeLimit( this._glenv );
 
         // プリミティブ
-        // @ts-ignore
         var primitive = new Primitive( this._glenv, null, entity._getMaterial( RenderStage.RenderTarget.SCENE ), this._transform );
         primitive.properties = this._properties;
         this._primitive = primitive;
 
-        // @ts-ignore
         var pickPrimitive = new Primitive( this._glenv, null, entity._getMaterial( RenderStage.RenderTarget.RID ), this._transform );
         pickPrimitive.properties = this._properties;
         this._pickPrimitive = pickPrimitive;
     }
 
+    getEntity(): PinEntity {
+        return super.getEntity() as PinEntity;
+    }
+
 
     /**
-     * @override
+     * @internal
      */
-    createRegions()
+    get glenv(): GLEnv
+    {
+        return this._glenv;
+    }
+
+
+    /**
+     * @internal
+     */
+    get transform(): Matrix
+    {
+        return this._transform;
+    }
+
+    override createRegions()
     {
         const region = new EntityRegion();
 
-        // @ts-ignore
-        for ( let {position} of this.getEntity()._entries ) {
+        const position = this.getEntity().getPositionRef();
+        if ( position !== null ) {
             region.addPoint( position );
         }
 
@@ -560,27 +768,21 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
     }
 
 
-    /**
-     * @override
-     */
-    onChangeElevation( regions: EntityRegion[] )
+    override onChangeElevation( regions: EntityRegion[] )
     {
         this._dirty = true;
     }
 
 
-    /**
-     * @override
-     */
-    getPrimitives( stage: RenderStage )
+    override getPrimitives( stage: RenderStage )
     {
-        this._updatePrimitive( stage );
+        this._updatePrimitive();
         return stage.getRenderTarget() === RenderStage.RenderTarget.SCENE ? this._primitives : this._pickPrimitives;
     }
 
 
     /**
-     * @summary 親プロパティが変更されたことを通知
+     * 親プロパティが変更されたことを通知
      */
     onChangeParentProperty()
     {
@@ -589,7 +791,7 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
 
 
     /**
-     * @summary 子プロパティが変更されたことを通知
+     * 子プロパティが変更されたことを通知
      */
     onChangeChildProperty()
     {
@@ -598,7 +800,7 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
 
 
     /**
-     * @summary 高度モードが変更されたことを通知
+     * 高度モードが変更されたことを通知
      */
     onChangeAltitudeMode()
     {
@@ -607,22 +809,10 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
 
 
     /**
-     * @summary エントリが追加されたことを通知
-     */
-    onAddEntry()
-    {
-        // 変化した可能性がある
-        this.needToCreateRegions();
-        this._dirty = true;
-    }
-
-
-    /**
-     * @summary プリミティブの更新
+     * プリミティブの更新
      *
-     * @desc
      * 入力:
-     *   this.entity._entries
+     *   this.entity.entries
      *   this._dirty
      * 出力:
      *   this._transform
@@ -630,25 +820,23 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
      *   this._primitive.mesh
      *   this._primitives
      *   this._dirty
-     *
-     * @return {array.<mapray.Prmitive>}  this._primitives
-     *
-     * @private
      */
-    _updatePrimitive( stage: RenderStage )
+    private _updatePrimitive()
     {
         if ( !this._dirty ) {
             // 更新する必要はない
             return;
         }
 
-        // @ts-ignore
-        if ( this.getEntity()._entries.length == 0 ) {
+        const entity = this.getEntity();
+        if ( entity.entries.length == 0 || !entity.checkPositionForDraw() ) {
             this._primitives = [];
             this._pickPrimitives = [];
             this._dirty = false;
             return;
         }
+
+        entity.reportDrawValues();
 
         // 各エントリーの GOCS 位置を生成 (平坦化配列)
         var gocs_array = this._createFlatGocsArray();
@@ -657,14 +845,26 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
         //   primitive.transform
         this._updateTransform( gocs_array );
 
-        var layout = new Layout( this, gocs_array );
+        var layout = new Layout( this, gocs_array, this._texture_limit );
         if ( !layout.isValid() ) {
-            // 更新に失敗
+            const oversized = layout.oversized_size;
+            if ( oversized !== null ) {
+                entity.__clearRenderValueLog( TEXTURE_WIDTH_SUBJECT );
+                this._texture_limit.logExceeded( entity, "PinEntity texture size", TEXTURE_SIZE_SUBJECT, oversized );
+            }
+            else if ( layout.canceled_width > 0 ) {
+                const message = TEXTURE_WIDTH_SUBJECT + " is " + layout.canceled_width + " pixels, more than the limit " + PinEntity.MAX_IMAGE_WIDTH + "; the entity is not drawn";
+                entity.__clearRenderValueLog( TEXTURE_SIZE_SUBJECT );
+                entity.__logRenderValueOnce( "PinEntity texture width", TEXTURE_WIDTH_SUBJECT, LogLevel.ERROR, LogCode.EXCEEDED_LIMIT, message );
+            }
             this._primitives = [];
             this._pickPrimitives = [];
             this._dirty = false;
             return;
         }
+        entity.__clearRenderValueLog( TEXTURE_WIDTH_SUBJECT );
+        entity.__clearRenderValueLog( TEXTURE_SIZE_SUBJECT );
+        entity.reportContentValues();
 
         // テクスチャ設定
         var properties = this._properties;
@@ -673,20 +873,17 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
         }
         properties.image = layout.texture;
 
-        if ( properties.image_mask ) {
-            properties.image_mask.dispose();
-        }
-        properties.image_mask = layout.texture_mask;
-
         // メッシュ生成
         var mesh_data = {
             vtype: [
                 { name: "a_position", size: 3 },
                 { name: "a_offset",   size: 2 },
                 { name: "a_texcoord", size: 2 },
-                { name: "a_texmaskcoord", size: 2 },
+                { name: "a_maskcoord", size: 2 },
+                { name: "a_edge_dist",size: 1 },
                 { name: "a_fg_color", size: 3 },
                 { name: "a_bg_color", size: 3 },
+                { name: "a_border_color", size: 3 },
             ],
             vertices: layout.vertices,
             indices:  layout.indices
@@ -716,11 +913,10 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
     /**
      * プリミティブの更新
      *
-     * @desc
      * 条件:
-     *   this.entity._entries.length > 0
+     *   this.entity.entries.length > 0
      * 入力:
-     *   this.entity._entries.length
+     *   this.entity.entries.length
      * 出力:
      *   this._transform
      *
@@ -728,8 +924,7 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
      */
     private _updateTransform( gocs_array: Float64Array )
     {
-        // @ts-ignore
-        var num_entries = this.getEntity()._entries.length;
+        var num_entries = this.getEntity().entries.length;
         var        xsum = 0;
         var        ysum = 0;
         var        zsum = 0;
@@ -752,38 +947,35 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
     /**
      * GOCS 平坦化配列を取得
      *
-     * 入力: this.entity._entries
+     * 入力: this.entity.entries
      *
      * @return GOCS 平坦化配列
      */
     private _createFlatGocsArray(): Float64Array
     {
-        // @ts-ignore
-        const num_points = this.getEntity()._entries.length;
+        const num_points = this.getEntity().entries.length;
         return GeoPoint.toGocsArray( this._getFlatGeoPoints_with_Absolute(), num_points,
                                      new Float64Array( 3 * num_points ) );
     }
 
 
     /**
-     * @summary GeoPoint 平坦化配列を取得 (絶対高度)
+     * GeoPoint 平坦化配列を取得 (絶対高度)
      *
-     * 入力: this.entity._entries
+     * 入力: this.entity.entries
      *
-     * @return {number[]}  GeoPoint 平坦化配列
-     * @private
+     * @return GeoPoint 平坦化配列
      */
-    _getFlatGeoPoints_with_Absolute()
+    private _getFlatGeoPoints_with_Absolute(): Float64Array
     {
         const owner      = this.getEntity();
-        // @ts-ignore
-        const entries    = owner._entries;
+        const entries    = owner.entries;
         const num_points = entries.length;
         const flat_array = new Float64Array( 3 * num_points );
 
         // flat_array[] に経度要素と緯度要素を設定
         for ( let i = 0; i < num_points; ++i ) {
-            let pos = entries[i].position;
+            let pos = entries[i].getPosition();
             flat_array[3*i]     = pos.longitude;
             flat_array[3*i + 1] = pos.latitude;
         }
@@ -792,12 +984,12 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
         case AltitudeMode.RELATIVE:
         case AltitudeMode.CLAMP:
             // flat_array[] の高度要素に現在の標高を設定
-            owner.scene.viewer.getExistingElevations( num_points, flat_array, 0, 3, flat_array, 2, 3 );
+            owner.scene.viewer.getElevations( num_points, flat_array, 0, 3, flat_array, 2, 3 );
 
             if ( owner.altitude_mode === AltitudeMode.RELATIVE ) {
                 // flat_array[] の高度要素に絶対高度を設定
                 for ( let i = 0; i < num_points; ++i ) {
-                    flat_array[3*i + 2] += entries[i].position.altitude;
+                    flat_array[3*i + 2] += entries[i].getPosition().altitude;
                 }
             }
             break;
@@ -805,7 +997,7 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
         default: // AltitudeMode.ABSOLUTE
             // flat_array[] の高度要素に絶対高度を設定
             for ( let i = 0; i < num_points; ++i ) {
-                flat_array[3*i + 2] = entries[i].position.altitude;
+                flat_array[3*i + 2] = entries[i].getPosition().altitude;
             }
             break;
         }
@@ -818,278 +1010,122 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
 
 
 /**
- * @summary ピン要素
- * @hideconstructor
- * @memberof mapray.PinEntity
- * @public
- * @abstract
+ * 描画に使うピンの要素
+ *
+ * 描画に使う値は所有者の {@link PinEntity} から読む。
+ *
+ * @internal
  */
-export class AbstractPinEntry<T extends AbstractPinEntryProps> extends AbstractPointEntity.Entry {
+export abstract class AbstractPinEntry {
 
     protected _owner: PinEntity;
 
-    private _position: GeoPoint;
-
-    private _animation: BindingBlock;
-
-    protected _props: T;
-
     protected _icon?: IconLoaderItem;
 
-    constructor( owner: PinEntity, position: GeoPoint, props: AbstractPinEntryOption ) {
-        super();
+    /**
+     * @param owner  この entry を持つ PinEntity
+     */
+    constructor( owner: PinEntity ) {
         this._owner = owner;
-        this._position = position.clone();
-
-        // @ts-ignore
-        this._animation = new EasyBindingBlock();
-        this._setupAnimationBindingBlock();
-
-        // @ts-ignore
-        this._props = Object.assign( {}, props );  // props の複製
-        this._copyPropertyVector3f( "fg_color" );  // deep copy
-        this._copyPropertyVector3f( "bg_color" );  // deep copy
-        this._copyPropertyVector2f( "size" );      // deep copy
     }
 
-    _loadIcon() {
-        throw new Error("loadIcon() is not implemented: " + this.constructor.name);
+
+    /**
+     * `icon` の読み込みに失敗していたらログに出す
+     *
+     * 読み込みを終えた時点で、まだ表示するアイコンであるときに呼ぶ。
+     *
+     * @param icon      読み込みを終えたアイコン
+     * @param feature   表示する内容を設定した値の名前
+     * @param what      ログの文で画像を指す語句 (`"the Maki icon \"bus\""` など)
+     * @param url       アイコンの URL (無ければ undefined)
+     * @param fallback  `icon.error` に code が無いときの code
+     */
+    protected _logIfFailed( icon: IconLoaderItem, feature: string, what: string, url: string | undefined, fallback: LogCode ): void
+    {
+        if ( icon.status !== IconLoaderItem.Status.ABORTED ) {
+            return;
+        }
+        const reason  = icon.error !== undefined ? " (" + MaprayError.messageOf( icon.error ) + ")" : "";
+        const message = what + " cannot be made" + reason + "; the pin is not drawn";
+        const code = MaprayError.codeOf( icon.error, fallback );
+        const owner = this._owner;
+        owner.scene.log( new MaprayError( code, message, { level: LogLevel.ERROR, feature, url, target: owner } ), LogSource.ENTITY );
     }
 
     /**
      * 位置
      */
-    get position(): GeoPoint
+    getPosition(): Readonly<GeoPoint>
     {
-        return this._position;
-    }
-
-    /**
-     * ID
-     */
-    get id(): string
-    {
-        // @ts-ignore
-        return this._props.hasOwnProperty( "id" ) ? this._props.id : "";
+        // entry は owner に位置が設定された後にだけ作られるので null にならない
+        return this._owner.getPositionRef() as Readonly<GeoPoint>;
     }
 
     /**
      * アイコンサイズ (Pixels)
      */
-    get size(): Vector2
+    getSize(): Readonly<Vector2> | null
     {
-        const props = this._props;
-        // @ts-ignore
-        const parent = this._owner._parent_props;
-        return (
-            props.size || parent.size ||
-            (
-                this.icon ? GeoMath.createVector2f( [ this.icon.width, this.icon.height ] ):
-                PinEntity.DEFAULT_SIZE
-            )
-        );
+        return this._owner.getDrawValues().size;
+    }
+
+
+    getActualSize( dst: Vector2 ): Vector2
+    {
+        cfa_assert( this.icon );
+        if ( this.icon.is_scalable ) {
+            const outerSize = this.getSize() ?? PinEntity.DEFAULT_SIZE;
+            dst[0] = IconLoader.ICON_INSET_FACTOR * outerSize[0];
+            dst[1] = IconLoader.ICON_INSET_FACTOR * outerSize[1];
+            return dst;
+        }
+        else if ( this.icon.width <= 0 || this.icon.height <= 0 ) {
+            return GeoMath.copyVector2( PinEntity.DEFAULT_SIZE, dst );
+        }
+        else {
+            dst[0] = this.icon.width;
+            dst[1] = this.icon.height;
+            return dst;
+        }
     }
 
     /**
      * アイコン色
      */
-    get fg_color(): Vector3
+    getFgColor(): Readonly<Vector3>
     {
-        const props  = this._props;
-        /** @ts-ignore */
-        const parent = this._owner._parent_props;
-        return props.fg_color || parent.fg_color || PinEntity.DEFAULT_FG_COLOR;
+        return this._owner.getDrawValues().fg_color;
     }
 
     /**
      * アイコン背景色
      */
-    get bg_color(): Vector3
+    getBgColor(): Readonly<Vector3>
     {
-        const props  = this._props;
-        /** @ts-ignore */
-        const parent = this._owner._parent_props;
-        return props.bg_color || parent.bg_color || PinEntity.DEFAULT_BG_COLOR;
+        return this._owner.getDrawValues().bg_color;
     }
 
     /**
+     * アイコンボーダー色
      */
-    override get animation(): BindingBlock {
-        return this._animation;
+    getBorderColor(): Readonly<Vector3>
+    {
+        return this._owner.getDrawValues().border_color;
     }
 
     /**
-     * アニメーションの BindingBlock を初期化
+     * アイコンボーダー幅
      */
-    private _setupAnimationBindingBlock()
+    getBorderWidth(): number
     {
-        // @ts-ignore
-        const block = this.animation as EasyBindingBlock;  // 実体は EasyBindingBlock
-
-        const number = Type.find( "number" );
-        const vector2 = Type.find( "vector2" );
-        const vector3 = Type.find( "vector3" );
-        
-        // パラメータ名: position
-        // パラメータ型: vector3
-        //   ベクトルの要素が longitude, latitude, altitude 順であると解釈
-        const position_temp = new GeoPoint();
-
-        block.addEntry( "position", [vector3], null, (value: Vector3) => {
-            position_temp.setFromArray( value );  // Vector3 -> GeoPoint
-            this.setPosition( position_temp );
-        } );
-
-        // パラメータ名: fg_color
-        // パラメータ型: vector3
-        //   アイコンの色
-        block.addEntry( "fg_color", [vector3], null, (value: Vector3) => {
-            this.setFGColor( value );
-        } );
-        
-        // パラメータ名: bg_color
-        // パラメータ型: vector3
-        //   アイコン背景の色
-        block.addEntry( "bg_color", [vector3], null, (value: Vector3) => {
-            this.setBGColor( value );
-        } );
-
-        // パラメータ名: size
-        // パラメータ型: vector2 | number
-        //   型が vector2 のとき アイコンのピクセルサイズX, Y 順であると解釈
-        //   型が number のとき アイコンのピクセルサイズX, Y は同値
-        const size_temp = GeoMath.createVector2();
-        let   size_type: Type | null;
-
-        let size_tsolver = (curve: Curve) => {
-            size_type = AnimUtil.findFirstTypeSupported( curve, [vector2, number] );
-            return size_type;
-        };
-
-        block.addEntry( "size", [vector2, number], size_tsolver, (value: Vector2 | number) => {
-            if ( size_type === vector2 ) { // value must be Vector2
-                this.setSize( value as Vector2 );
-            }
-            else { // size_type === number (value must be number)
-                size_temp[0] = value as number;
-                size_temp[1] = value as number;
-                this.setSize( size_temp );
-            }
-        } );
+        return this._owner.getDrawValues().border_width;
     }
 
     /**
-     * モデル原点位置を設定
-     *
-     * @param position  モデル原点の位置
+     * 所有者の今の文字または Maki アイコンを読み込み直す
      */
-    setPosition( position: GeoPoint )
-    {
-        if ( this._position.longitude !== position.longitude ||
-             this._position.latitude  !== position.latitude  ||
-             this._position.altitude  !== position.altitude ) {
-            // 位置が変更された
-            this._position.assign( position );
-            this._owner.getPrimitiveProducer().onChangeChildProperty();
-        }
-    }
-
-    /**
-     * アイコンのピクセルサイズを指定
-     * @param size  アイコンのピクセルサイズ
-     */
-    setSize( size: Vector2 )
-    {
-        this._setVector2Property( "size", size );
-    }
-
-
-    /**
-     * アイコンの色を設定
-     * @param アイコンの色
-     */
-    setFGColor( color: Vector3 )
-    {
-        this._setVector3Property( "fg_color", color );
-    }
-
-
-    /**
-     * アイコン背景の色を設定
-     * @param color  アイコン背景の色
-     */
-    setBGColor( color: Vector3 )
-    {
-        this._setVector3Property( "bg_color", color );
-    }
-
-    /**
-     * Vector3fプロパティのコピー
-     */
-    private _copyPropertyVector3f( name: string )
-    {
-        var props = this._props;
-        if ( props.hasOwnProperty( name ) ) {
-            // @ts-ignore
-            props[name] = GeoMath.createVector3f( props[name] );
-        }
-    }
-
-    /**
-     * Vector2fプロパティのコピー
-     */
-    private _copyPropertyVector2f( name: string )
-    {
-        var props = this._props;
-        if ( props.hasOwnProperty( name ) ) {
-            // @ts-ignore
-            const value = props[name] as number | Vector2;
-            if ( typeof( value ) === 'number' ) {
-                // @ts-ignore
-                props[name] = GeoMath.createVector2f( [ value, value ] );
-            }
-            else {
-                // @ts-ignore
-                props[name] = GeoMath.createVector2f( value );
-            }
-        }
-    }
-    
-    /**
-     * Vector3プロパティの設定
-     */
-    private _setVector3Property( name: string, value: Vector3 )
-    {
-        // @ts-ignore
-        var dst = this._props[name];
-        if ( !dst ) {
-            // @ts-ignore
-            dst = this._props[name] = GeoMath.createVector3f( value );
-            this._owner.getPrimitiveProducer().onChangeChildProperty();
-        }
-        else if ( dst[0] !== value[0] || dst[1] !== value[1] || dst[2] !== value[2] ) {
-            GeoMath.copyVector3( value, dst );
-            this._owner.getPrimitiveProducer().onChangeChildProperty();
-        }
-    }
-
-    /**
-     * Vector2プロパティの設定
-     */
-    private _setVector2Property( name: string, value: Vector2 )
-    {
-        // @ts-ignore
-        var dst = this._props[name];
-        if ( !dst ) {
-            // @ts-ignore
-            this._props[name] = GeoMath.createVector2f( value );
-            this._owner.getPrimitiveProducer().onChangeChildProperty();
-        }
-        else if ( dst[0] !== value[0] || dst[1] !== value[1] ) {
-            GeoMath.copyVector2( value, dst );
-            this._owner.getPrimitiveProducer().onChangeChildProperty();
-        }
-    }
+    abstract reload(): void;
 
     isLoaded() {
         return this._icon && this._icon.isLoaded();
@@ -1109,176 +1145,230 @@ export class AbstractPinEntry<T extends AbstractPinEntryProps> extends AbstractP
 
 
 /**
- * @summary MakiIcon要素
- * @hideconstructor
- * @memberof mapray.PinEntity
- * @extends mapray.PinEntity.AbstractPinEntry
- * @public
+ * Maki アイコンのピンの要素
+ *
+ * @internal
  */
-export class MakiIconPinEntry extends AbstractPinEntry<MakiIconPinEntryProps> {
+export class MakiIconPinEntry extends AbstractPinEntry {
 
-    private _maki_id?: string;
+    private _getMakiId: () => string;
+
+    /** {@link reload} を呼んだ回数。最後の呼び出しで登録したコールバックだけが読み込みの終了を扱う */
+    private _reload_count = 0;
 
     /**
-     * @param owner     所有者
-     * @param id        MakiアイコンのID
-     * @param position  位置
-     * @param props     プロパティ
+     * @param owner       この entry を持つ PinEntity
+     * @param get_maki_id  表示する Maki アイコンの名前を返す関数
      */
-    constructor( owner: PinEntity, id: string, position: GeoPoint, props: PinEntity.MakiIconPinEntryOption = {} )
+    constructor( owner: PinEntity, get_maki_id: () => string )
     {
-        super( owner, position, props );
-        
-        this.setId( id );
-        
-        this._setupMakiIconPinAnimationBindingBlock();
+        super( owner );
+        this._getMakiId = get_maki_id;
     }
 
     /**
-     * アニメーションの BindingBlock を初期化
+     * Maki アイコンを読み込む
+     *
+     * 表示中のアイコンがあれば、新しいアイコンを読み込み終えるまでそのアイコンを表示する。
+     * 前に読み込みを始めたアイコンの読み込みが後で終わっても使わない。
      */
-    private _setupMakiIconPinAnimationBindingBlock()
-    {
-        // @ts-ignore
-        const block = this.animation as EasyBindingBlock;  // 実体は EasyBindingBlock
-
-        const string = Type.find( "string" );
-
-        // パラメータ名: id
-        // パラメータ型: string
-        //   アイコンのID
-        block.addEntry( "id", [string], null, (value: string) => {
-            this.setId( value );
-        } );
-    }
-
-    /**
-     * アイコンのIDを設定
-     * @param maki_id  アイコンのID
-     */
-    setId( maki_id: string )
-    {
-        if ( this._maki_id !== maki_id ) {
-            // アイコンのIDが変更された
-            this._maki_id = maki_id;
-            this._icon = MakiIconPinEntry.makiIconLoader.load( maki_id );
-            this._icon.onEnd(( item: IconLoaderItem ) => {
-                    // @ts-ignore
-                    this._owner.getPrimitiveProducer()._dirty = true;
-            });
+    override reload() {
+        const maki_id = this._getMakiId();
+        const reload_count = ++this._reload_count;
+        if ( maki_id === "" ) {
+            this._icon = undefined;
+            this._owner.getPrimitiveProducer().onChangeChildProperty();
+            return;
         }
+        const icon = MakiIconPinEntry.makiIconLoader.load( maki_id );
+        const url  = MakiIconPinEntry.makiIconLoader.getUrl( maki_id );
+        if ( this.isLoaded() ) {
+            icon.onEnd( () => {
+                if ( reload_count !== this._reload_count ) {
+                    return;
+                }
+                this._icon = icon;
+                this._owner.getPrimitiveProducer().onChangeChildProperty();
+                this._logIfFailed( icon, "maki_id", "the Maki icon " + JSON.stringify( maki_id ), url, LogCode.FETCH_ERROR );
+            } );
+            return;
+        }
+        this._icon = icon;
+        icon.onEnd( () => {
+            if ( reload_count !== this._reload_count ) {
+                return;
+            }
+            this._owner.getPrimitiveProducer().onChangeChildProperty();
+            this._logIfFailed( icon, "maki_id", "the Maki icon " + JSON.stringify( maki_id ), url, LogCode.FETCH_ERROR );
+        } );
     }
 
     static makiIconLoader = new URLTemplateIconLoader( "https://resource.mapray.com/styles/v1/icons/maki/", ".svg" );
 }
 
-// PinEntity.MakiIconPinEntry = MakiIconPinEntry;
-
 
 
 
 /**
- * @summary MakiIcon要素
- * @hideconstructor
- * @memberof mapray.PinEntity
- * @extends mapray.PinEntity.AbstractPinEntry
- * @public
+ * 文字のピンの要素
+ *
+ * @internal
  */
-export class TextPinEntry extends AbstractPinEntry<TextPinEntryProps> {
+export class TextPinEntry extends AbstractPinEntry {
 
-    private _text: string;
+    private _getText: () => string;
+
+    private _getFont: () => TextPinEntry.Font;
+
+    /** {@link reload} を呼んだ回数。最後の呼び出しで登録したコールバックだけが読み込みの終了を扱う */
+    private _reload_count = 0;
+
+    private _replaced_font_size: number | null = null;
+
+    private _font_family_replaced = false;
+
+    private _rejected_font: TextPinEntry.RejectedFont | null = null;
 
     /**
-     * @param owner     所有者
-     * @param text      テキスト
-     * @param position  位置
-     * @param props     プロパティ
+     * @param owner     この entry を持つ PinEntity
+     * @param get_text  表示する文字を返す関数
+     * @param get_font  文字の画像を作るときのフォントを返す関数。省略すると既定のフォント
      */
-    constructor( owner: PinEntity, text: string, position: GeoPoint, props: PinEntity.TextPinEntryOption = {} )
+    constructor( owner: PinEntity, get_text: () => string, get_font: () => TextPinEntry.Font = getDefaultFont )
     {
-        super( owner, position, props );
-        
-        this._text = text;
-        this._renderIcon();
-        
-        this._setupTextPinAnimationBindingBlock();
+        super( owner );
+        this._getText = get_text;
+        this._getFont = get_font;
     }
 
 
     /**
-     * @summary フォントファミリー
-     * @type {string}
-     * @readonly
-     * @package
+     * 次に文字の画像を作るときのフォントファミリー
      */
-    get font_family()
+    get font_family(): string
     {
-        const props  = this._props;
-        // @ts-ignore
-        const parent = this._owner._parent_props;
-        return props.font_family || parent.font_family || PinEntity.DEFAULT_FONT_FAMILY;
+        return this._getFont().font_family;
     }
 
+
     /**
-     * アニメーションの BindingBlock を初期化
+     * 次に文字の画像を作るときのフォントサイズ (px)
      */
-    private _setupTextPinAnimationBindingBlock()
+    get font_size(): number
     {
-        // @ts-ignore
-        const block = this.animation as EasyBindingBlock;  // 実体は EasyBindingBlock
+        return this._getFont().font_size;
+    }
 
-        const string = Type.find( "string" );
 
-        // パラメータ名: text
-        // パラメータ型: string
-        //   テキスト
-        block.addEntry( "text", [string], null, (value: string) => {
-            this.setText( value );
+    /**
+     * 文字の画像を作る
+     *
+     * 新しい画像ができるまでは前の画像を表示する。
+     */
+    override reload() {
+        let { font_family, font_size } = this._getFont();
+        const font_family_replaced = font_family === "";
+        if ( font_family_replaced ) {
+            font_family = PinEntity.DEFAULT_FONT_FAMILY;
+        }
+        let replaced_font_size: number | null = null;
+        if ( !isUsableFontSize( font_size ) ) {
+            replaced_font_size = font_size;
+            font_size = PinEntity.DEFAULT_FONT_SIZE;
+        }
+        const font = TextIconLoader.getFont( { font_family, font_size, size: this.getSize() } );
+        let rejected_font: TextPinEntry.RejectedFont | null = null;
+        if ( !Dom.isFontAccepted( font ) ) {
+            font_family = PinEntity.DEFAULT_FONT_FAMILY;
+            font_size   = PinEntity.DEFAULT_FONT_SIZE;
+            rejected_font = { font, used: TextIconLoader.getFont( { font_family, font_size, size: this.getSize() } ) };
+        }
+
+        const icon = TextPinEntry.textIconLoader.load( {
+            text:  this._getText(),
+            props: {
+                size: this.getSize(),
+                font_family,
+                font_size,
+                // 幅が MAX_IMAGE_WIDTH を超える画像はピンのテクスチャに入らない
+                max_image_size: PinEntity.MAX_IMAGE_WIDTH,
+            }
+        } );
+        const reload_count = ++this._reload_count;
+        icon.onEnd( ( item: IconLoaderItem ) => {
+            if ( reload_count !== this._reload_count ) {
+                return;
+            }
+            this._icon = item;
+            this._replaced_font_size = replaced_font_size;
+            this._font_family_replaced = font_family_replaced;
+            this._rejected_font = rejected_font;
+            this._owner.getPrimitiveProducer().onChangeChildProperty();
+            this._logIfFailed( item, "text", "the image of the text", undefined, LogCode.DRAW_ERROR );
         } );
     }
 
+
     /**
-     * テキストを設定
-     * @param text  テキスト
+     * 表示中の画像を作るときに既定の大きさに置き換えたフォントサイズ。置き換えていなければ null
      */
-    setText( text: string )
+    get replaced_font_size(): number | null
     {
-        if ( this._text !== text ) {
-            // テキストが変更された
-            this._text = text;
-            this._renderIcon();
-        }
+        return this._replaced_font_size;
     }
+
 
     /**
-     * アイコンを生成します
+     * 表示中の画像を作るときに、空の font family を既定の family に置き換えたか
      */
-    private _renderIcon() {
-        const icon = this._icon = TextPinEntry.textIconLoader.load( {
-                text:  this._text,
-                props: {
-                    size: this.size,
-                    font_family: this.font_family,
-                }
-        } ) as IconLoaderItem;
-        icon.onEnd((item: IconLoaderItem) => {
-                // @ts-ignore
-                this._owner.getPrimitiveProducer()._dirty = true;
-        });
+    get font_family_replaced(): boolean
+    {
+        return this._font_family_replaced;
     }
 
-    static textIconLoader = new TextIconLoader();
+
+    /**
+     * 表示中の画像を作るときに canvas が受け付けず、既定の font に置き換えた font。置き換えていなければ null
+     */
+    get rejected_font(): TextPinEntry.RejectedFont | null
+    {
+        return this._rejected_font;
+    }
+
+    // 文字の画像は canvas を作れないなどの一時的な理由で失敗することがあるので、失敗した画像は共有しない
+    static textIconLoader = new TextIconLoader( { retain_failed: false } );
+}
+
+
+/** @internal */
+export namespace TextPinEntry {
+
+    /** 文字の画像を作るときのフォント */
+    export interface Font {
+        font_family: string;
+
+        /** px */
+        font_size: number;
+    }
+
+    export interface RejectedFont {
+        /** canvas が受け付けなかった font */
+        font: string;
+
+        /** 代わりに使った font */
+        used: string;
+    }
+
 }
 
 
 
 /**
- * @summary 要素を Canvas 上にレイアウト
+ * 要素を Canvas 上にレイアウト
  *
- * @memberof mapray.PinEntity
  * @private
  */
-export class Layout {
+class Layout {
 
     private _owner: PrimitiveProducer;
 
@@ -1292,25 +1382,34 @@ export class Layout {
 
     private _texture?: Texture;
 
-    private _texture_mask?: Texture;
+    /**
+     * 取り消したアイテムのうち最も広いものの横画素数 (左右のマージンを含む)。取り消したアイテムが無ければ 0
+     */
+    readonly canceled_width: number;
 
     /**
-     * @desc
-     * 入力:
-     *   owner._glenv
-     *   owner.entity._entries
-     *   owner._transform
-     *
-     * @param {PrimitiveProducer} owner       所有者
-     * @param {number[]}          gocs_array  GOCS 平坦化配列
+     * キャンバスの幅か高さがデバイスの上限を超えたときのキャンバスの大きさ。超えていなければ `null`
      */
-    constructor( owner: PrimitiveProducer, gocs_array: Float64Array )
+    readonly oversized_size: { width: number, height: number } | null = null;
+
+    /**
+     * 入力:
+     *   owner.glenv
+     *   owner.entity.entries
+     *   owner.transform
+     *
+     * @param owner             所有者
+     * @param gocs_array        GOCS 平坦化配列
+     * @param texture_limit     デバイスが作れるテクスチャの大きさ
+     */
+    constructor( owner: PrimitiveProducer, gocs_array: Float64Array, texture_limit: TextureSizeLimit )
     {
         this._owner = owner;
         this._items = this._createItemList();
         this._is_valid = true;
 
         var row_layouts = this._createRowLayouts();
+        this.canceled_width = this._getCanceledWidth();
         if ( row_layouts.length == 0 ) {
             // 有効なテキストが1つも無い
             this._is_valid = false;
@@ -1321,9 +1420,15 @@ export class Layout {
 
         // アイテムの配置の設定とキャンバスサイズの決定
         var size = this._setupLocation( row_layouts );
+        if ( texture_limit.exceeds( size ) ) {
+            this.oversized_size = size;
+            this._is_valid = false;
+            this._vertices = [];
+            this._indices = [];
+            return;
+        }
 
         this._texture  = this._createTexture( size.width, size.height );
-        this._texture_mask = this._createTextureMask();
         this._vertices = this._createVertices( size.width, size.height, gocs_array );
         this._indices  = this._createIndices();
     }
@@ -1349,23 +1454,24 @@ export class Layout {
         return this._texture;
     }
 
+
     /**
-     * テクスチャマスク
+     * 取り消したアイテムのうち最も広いものの横画素数を求める
      */
-    get texture_mask(): Texture | undefined
+    private _getCanceledWidth(): number
     {
-        return this._texture_mask;
+        let width = 0;
+        for ( const item of this._items ) {
+            if ( item.is_canceled ) {
+                width = Math.max( width, item.width_pixel + 2 * PinEntity.SAFETY_PIXEL_MARGIN );
+            }
+        }
+        return width;
     }
 
 
     /**
      * 頂点配列
-     *
-     * 条件:
-     *   this._entries.length > 0
-     * 入力:
-     *   this._entries
-     *   this._transform
      */
     get vertices(): number[]
     {
@@ -1383,22 +1489,19 @@ export class Layout {
 
 
     /**
-     * @summary レイアウトアイテムのリストを生成
-     * @return {array.<mapray.PinEntity.LItem>}
-     * @private
+     * レイアウトアイテムのリストを生成
      */
-    _createItemList()
+    private _createItemList(): LItem[]
     {
         const map = new Map();
 
         const items = [];
         let counter = 0;
-        // @ts-ignore
-        for ( let entry of this._owner.getEntity()._entries ) {
+        for ( let entry of this._owner.getEntity().entries ) {
             if ( entry.isLoaded() ) {
                 let item = map.get( entry.icon );
                 if ( !item ) {
-                    map.set( entry.icon, item = new LItem( this ) );
+                    map.set( entry.icon, item = new LItem() );
                     items.push( item );
                 }
                 item.add( counter++, entry );
@@ -1409,11 +1512,9 @@ export class Layout {
     }
 
     /**
-     * @summary RowLayout のリストを生成
-     * @return {array.<mapray.PinEntity.RowLayout>}
-     * @private
+     * RowLayout のリストを生成
      */
-    _createRowLayouts()
+    private _createRowLayouts(): RowLayout[]
     {
         // アイテムリストの複製
         var items = [ ...this._items ];
@@ -1451,23 +1552,9 @@ export class Layout {
             item.draw( context );
         }
 
-        // @ts-ignore
-        var glenv = this._owner._glenv;
+        var glenv = this._owner.glenv;
         var opts = {
             usage: Texture.Usage.ICON
-        };
-        return new Texture( glenv, context.canvas, opts );
-    }
-
-    private _createTextureMask()
-    {
-        var context = Dom.createCanvasContext( 3, 3 );
-        context.fillRect( 1, 1, 1, 1 );
-        // @ts-ignore
-        var glenv = this._owner._glenv;
-        var opts = {
-            usage: Texture.Usage.ICON,
-            mag_filter: glenv.context.NEAREST
         };
         return new Texture( glenv, context.canvas, opts );
     }
@@ -1485,8 +1572,7 @@ export class Layout {
         var vertices = [];
 
         // テキスト集合の原点 (GOCS)
-        // @ts-ignore
-        var transform = this._owner._transform;
+        var transform = this._owner.transform;
         var xo = transform[12];
         var yo = transform[13];
         var zo = transform[14];
@@ -1527,11 +1613,24 @@ export class Layout {
             for ( var ie = 0; ie < item.entries.length; ie++ ) {
                 var eitem = item.entries[ie];
                 var entry = eitem.entry;
-                var size = entry.size;
-                var rx = size[0] * 1.5 / 2;
-                var ry = size[1] * 1.5 / 2;
-                var h = ry * 2;
-                var w = Math.max(2, rx / 10);
+
+                var fg_color = entry.getFgColor();
+                var bg_color = entry.getBgColor();
+                var border_color = entry.getBorderColor();
+                var border_width = entry.getBorderWidth();
+
+                var size = entry.getSize();
+                if ( !size ) {
+                    var content_size = [item.width, item.height];
+                    var ss = 1.0 - TEXT_MARGIN * ( 1.0 - 1.0 / Math.sqrt( 2.0 ) );
+                    var h = content_size[1] / ss;
+                    var w = content_size[0] + TEXT_MARGIN * h * ( 1.0 - 1.0 / Math.sqrt( 2.0 ) );
+                    size = [w, h];
+                }
+                var r = size[1] / 2;
+                var m = size[0] > size[1] ? (size[0] / 2 - r) + size[1]/10 : 0;
+                var pole_h = size[1];
+                var pole_w = 4;
 
                 // Relativize based on (xo, yo, zo)
                 var ibase = eitem.index * 3;
@@ -1539,69 +1638,97 @@ export class Layout {
                 var ym = gocs_array[ibase + 1] - yo;
                 var zm = gocs_array[ibase + 2] - zo;
 
-                var fg_color = entry.fg_color;
-                var bg_color = entry.bg_color;
-
-                // Image dimensions (Image Coordinate)
-                var xc = item.pos_x;
-                var yc = item.pos_y;
-                var xsize = item.width;
-                var ysize = item.height;
-
+                // push a_texcoord and a_maskcoord
                 var vertices_push_texture = ( px: number, py: number ) => {
-                    vertices.push( (xc + xsize * px) * xn, 1 - (yc + ysize * py) * yn );
+                    vertices.push( px, py + pole_h );
+                    vertices.push(
+                        (item.pos_x + px + item.width / 2) * xn,
+                        1 - (item.pos_y - py + item.height / 2) * yn
+                    );
+                    vertices.push(
+                        0.5 + px / item.width,
+                        0.5 - py / item.height
+                    );
                 };
 
                 // p0
-                vertices.push( xm, ym, zm );                            // a_position
-                vertices.push( -w / 2, h - ry );                        // a_offset
-                vertices_push_texture( 0.5 - (w/2/rx), 1.5/2 + 0.5 );   // a_texcoord
-                vertices.push( -0.25 + 0.5, -0.25 + 0.5 );              // a_texmaskcoord
+                vertices.push( xm, ym, zm );                             // a_position
+                // vertices.push( -pole_w / 2, pole_h - r );                // a_offset
+                vertices_push_texture( -pole_w / 2, -r );                // a_texcoord
+                vertices.push( 0 - border_width );                       // a_edge_dist
                 vertices.push( ...fg_color );
                 vertices.push( ...bg_color );
+                vertices.push( ...border_color );
 
                 // p1
-                vertices.push( xm, ym, zm );                            // a_position
-                vertices.push( -w / 2, 0 );                             // a_offset
-                vertices_push_texture( 0.5 - (w/2/rx), 1.5/2 + 0.5 );   // a_texcoord
-                vertices.push( -0.25 + 0.5, -0.25 + 0.5 );              // a_texmaskcoord
+                vertices.push( xm, ym, zm );                             // a_position
+                // vertices.push( -pole_w / 2, 0 );                         // a_offset
+                vertices_push_texture( -pole_w / 2, -pole_h );           // a_texcoord
+                vertices.push( -pole_h - border_width );                 // a_edge_dist
                 vertices.push( ...fg_color );
                 vertices.push( ...bg_color );
+                vertices.push( ...border_color );
 
                 // p2
-                vertices.push( xm, ym, zm );                            // a_position
-                vertices.push( w / 2, 0 );                              // a_offset
-                vertices_push_texture( 0.5 + (w/2/rx), 1.5/2 + 0.5 );   // a_texcoord
-                vertices.push( -0.25 + 0.5, -0.25 + 0.5 );              // a_texmaskcoord
+                vertices.push( xm, ym, zm );                             // a_position
+                // vertices.push( pole_w / 2, 0 );                          // a_offset
+                vertices_push_texture( pole_w / 2, -pole_h );            // a_texcoord
+                vertices.push( -pole_h - border_width );                 // a_edge_dist
                 vertices.push( ...fg_color );
                 vertices.push( ...bg_color );
+                vertices.push( ...border_color );
 
                 // p3
-                vertices.push( xm, ym, zm );                            // a_position
-                vertices.push( w / 2, h - ry );                         // a_offset
-                vertices_push_texture( 0.5 + (w/2/rx), 1.5/2 + 0.5 );   // a_texcoord
-                vertices.push( -0.25 + 0.5, -0.25 + 0.5 );              // a_texmaskcoord
+                vertices.push( xm, ym, zm );                             // a_position
+                // vertices.push( pole_w / 2, pole_h - r );                 // a_offset
+                vertices_push_texture( pole_w / 2, - r );                // a_texcoord
+                vertices.push( 0 - border_width );                       // a_edge_dist
                 vertices.push( ...fg_color );
                 vertices.push( ...bg_color );
+                vertices.push( ...border_color );
 
-                // c
-                vertices.push( xm, ym, zm );                            // a_position
-                vertices.push( 0, h );                                  // a_offset
-                vertices_push_texture( 0.5, 0.5 );                      // a_texcoord
-                vertices.push( 0.5, 0.5 );                              // a_texmaskcoord
+                // rc
+                vertices.push( xm, ym, zm );                              // a_position
+                // vertices.push( +m, pole_h );                              // a_offset
+                vertices_push_texture( m, 0 );                            // a_texcoord
+                vertices.push( r - border_width );                        // a_edge_dist
                 vertices.push( ...fg_color );
                 vertices.push( ...bg_color );
+                vertices.push( ...border_color );
 
-                for ( var k = 1; k < PinEntity.CIRCLE_SEP_LENGTH; k++ ) {
-                    var th = (k / PinEntity.CIRCLE_SEP_LENGTH * 2 - 0.5) * Math.PI;
+                // lc
+                vertices.push( xm, ym, zm );                              // a_position
+                // vertices.push( -m, pole_h );                              // a_offset
+                vertices_push_texture( -m, 0 );                           // a_texcoord
+                vertices.push( r - border_width );                        // a_edge_dist
+                vertices.push( ...fg_color );
+                vertices.push( ...bg_color );
+                vertices.push( ...border_color );
+
+                for ( var k = 0; k <= PinEntity.CIRCLE_SEP_LENGTH; k++ ) {
+                    var th = (k / PinEntity.CIRCLE_SEP_LENGTH - 0.5) * Math.PI;
                     var cos_th = Math.cos(th);
                     var sin_th = Math.sin(th);
-                    vertices.push( xm, ym, zm );                                              // a_position
-                    vertices.push( rx * cos_th, ry * sin_th + h );                            // a_offset
-                    vertices_push_texture( 1.5 * cos_th / 2 + 0.5, -1.5 * sin_th / 2 + 0.5 ); // a_texcoord
-                    vertices.push( cos_th * 0.25 + 0.5 , sin_th * 0.25 + 0.5 );               // a_texmaskcoord
+                    vertices.push( xm, ym, zm );                            // a_position
+                    // vertices.push( r * cos_th + m, r * sin_th + pole_h );   // a_offset
+                    vertices_push_texture( r * cos_th + m, r * sin_th );    // a_texcoord
+                    vertices.push( -border_width );                         // a_edge_dist
                     vertices.push( ...fg_color );
                     vertices.push( ...bg_color );
+                    vertices.push( ...border_color );
+                }
+
+                for ( var k = 0; k <= PinEntity.CIRCLE_SEP_LENGTH; k++ ) {
+                    var th = (k / PinEntity.CIRCLE_SEP_LENGTH + 0.5) * Math.PI;
+                    var cos_th = Math.cos(th);
+                    var sin_th = Math.sin(th);
+                    vertices.push( xm, ym, zm );                            // a_position
+                    // vertices.push( r * cos_th - m, r * sin_th + pole_h );   // a_offset
+                    vertices_push_texture( r * cos_th - m, r * sin_th );    // a_texcoord
+                    vertices.push( -border_width );                         // a_edge_dist
+                    vertices.push( ...fg_color );
+                    vertices.push( ...bg_color );
+                    vertices.push( ...border_color );
                 }
             }
         }
@@ -1625,7 +1752,7 @@ export class Layout {
 
             for ( var ie = 0; ie < item.entries.length; ie++ ) {
                 var eitem = item.entries[ie];
-                var base = ( 4 + 1 + PinEntity.CIRCLE_SEP_LENGTH - 1 ) * eitem.index;
+                var base = ( 4 + 2 + (PinEntity.CIRCLE_SEP_LENGTH + 1) * 2 ) * eitem.index;
 
                 var p = base;
                 var p0 = p;
@@ -1634,13 +1761,25 @@ export class Layout {
                 indices.push( p, p+2, p+3 );
                 p += 4;
 
-                var centerPos = p++;
-                indices.push( centerPos, p0, p3 );
-                indices.push( centerPos, p3, p );
-                for ( var j = 1; j < PinEntity.CIRCLE_SEP_LENGTH - 1; j++ ) {
-                    indices.push( centerPos, p++, p );
+                var rCenterPos = p++;
+                var lCenterPos = p++;
+                var br = p;
+                indices.push( rCenterPos, p0, p3 );
+                indices.push( rCenterPos, p3, br );
+                for ( var j = 0; j < PinEntity.CIRCLE_SEP_LENGTH; j++ ) {
+                    indices.push( rCenterPos, p++, p );
                 }
-                indices.push( centerPos, p++, p0 );
+                var tr = p;
+                p++;
+                var tl = p;
+                indices.push( rCenterPos, tr, tl );
+                indices.push( rCenterPos, tl, lCenterPos );
+                for ( var j = 0; j < PinEntity.CIRCLE_SEP_LENGTH; j++ ) {
+                    indices.push( lCenterPos, p++, p );
+                }
+                var bl = p;
+                indices.push( lCenterPos, bl, p0 );
+                indices.push( lCenterPos, p0, rCenterPos );
             }
         }
 
@@ -1649,12 +1788,11 @@ export class Layout {
 
 
     /**
-     * @summary アイテムの配置を設定
-     * @param  {array.<mapray.PinEntity.RowLayout>} row_layouts
-     * @return {object}                              キャンバスサイズ
-     * @private
+     * アイテムの配置を設定
+     * @param  row_layouts  行レイアウトのリスト
+     * @return キャンバスサイズ
      */
-    _setupLocation( row_layouts: RowLayout[] )
+    private _setupLocation( row_layouts: RowLayout[] ): { width: number, height: number }
     {
         var width  = 0;
         var height = 0;
@@ -1679,15 +1817,14 @@ export class Layout {
 
 
 /**
- * @summary レイアウト対象
- * @memberof mapray.PinEntity
+ * レイアウト対象
  * @private
  */
-export class LItem {
+class LItem {
 
     entries: {
         index: number;
-        entry: AbstractPinEntry<any>;
+        entry: AbstractPinEntry;
     }[] = [];
 
     // テキストの基点
@@ -1698,52 +1835,33 @@ export class LItem {
     private _width: number = -1;
 
     private _is_canceled: boolean = false;
+    private _buf = GeoMath.createVector2f();
 
-    /**
-     * @param {mapray.PinEntity.Layout} layout   所有者
-     * @param {mapray.PinEntity.Entry}  entry    PinEntityのエントリ
-     */
-    constructor( layout: Layout )
-    {
-    }
-
-    add( index: number, entry: AbstractPinEntry<any> ) {
-        var size = entry.size;
+    add( index: number, entry: AbstractPinEntry ) {
+        var size = entry.getActualSize( this._buf );
         if ( this.width  === -1 || this.width  < size[0] ) this._width  = size[0];
         if ( this.height === -1 || this.height < size[1] ) this._height = size[1];
         this.entries.push( { index, entry } );
     }
 
-    /**
-     * @type {number}
-     * @readonly
-     */
-    get pos_x()
+    get pos_x(): number
     {
         return this._pos_x;
     }
 
 
-    /**
-     * @type {number}
-     * @readonly
-     */
-    get pos_y()
+    get pos_y(): number
     {
         return this._pos_y;
     }
 
 
-    /**
-     * @type {number}
-     * @readonly
-     */
-    get width()
+    get width(): number
     {
         return this._width;
     }
 
-    get height()
+    get height(): number
     {
         return this._height;
     }
@@ -1751,10 +1869,8 @@ export class LItem {
 
     /**
      * キャンバス上でのテキストの横画素数
-     * @type {number}
-     * @readonly
      */
-    get width_pixel()
+    get width_pixel(): number
     {
         return Math.ceil( this._width );
     }
@@ -1762,10 +1878,8 @@ export class LItem {
 
     /**
      * キャンバス上でのテキストの縦画素数
-     * @type {number}
-     * @readonly
      */
-    get height_pixel()
+    get height_pixel(): number
     {
         return Math.ceil( this._height );
     }
@@ -1773,17 +1887,15 @@ export class LItem {
 
     /**
      * 取り消し状態か？
-     * @type {boolean}
-     * @readonly
      */
-    get is_canceled()
+    get is_canceled(): boolean
     {
         return this._is_canceled;
     }
 
 
     /**
-     * @summary 取り消し状態に移行
+     * 取り消し状態に移行
      */
     cancel()
     {
@@ -1804,28 +1916,16 @@ export class LItem {
 
     draw( context: CanvasRenderingContext2D ) {
         this.entries[0].entry.draw( context, this._pos_x, this.pos_y, this.width, this.height );
-
-        var RENDER_BOUNDS = false;
-        if ( RENDER_BOUNDS ) {
-            context.beginPath();
-            context.moveTo( this._pos_x             , this._pos_y );
-            context.lineTo( this._pos_x + this.width, this._pos_y );
-            context.lineTo( this._pos_x + this.width, this._pos_y + this.height );
-            context.lineTo( this._pos_x             , this._pos_y + this.height );
-            context.closePath();
-            context.stroke();
-        }
     }
 }
 
 
 
 /**
- * @summary 水平レイアウト
- * @memberof mapray.PinEntity
+ * 水平レイアウト
  * @private
  */
-export class RowLayout {
+class RowLayout {
 
     private _items: LItem[];
 
@@ -1834,10 +1934,9 @@ export class RowLayout {
     private _height_pixel: number;
 
     /**
-     * @desc
-     * <p>レイアウトされた、またはレイアウトに失敗したアイテムは src_items から削除される。</p>
-     * <p>レイアウトに失敗したアイテムは取り消し (is_canceled) になる。</p>
-     * @param {array.<mapray.PinEntity.LItem>} src_items  アイテムリスト
+     * レイアウトされた、またはレイアウトに失敗したアイテムは src_items から削除される。
+     * レイアウトに失敗したアイテムは取り消し (is_canceled) になる。
+     * @param src_items  アイテムリスト
      */
     constructor( src_items: LItem[] )
     {
@@ -1877,34 +1976,21 @@ export class RowLayout {
 
 
     /**
-     * @summary 有効なオブジェクトか？
-     * @desc
-     * <p>無効のとき、他のメソッドは呼び出せない。</p>
-     * @return {boolean}  有効のとき true, 無効のとき false
+     * 有効なオブジェクトか？
+     *
+     * 無効のとき、他のメソッドは呼び出せない。
+     * @return 有効のとき true, 無効のとき false
      */
-    isValid()
+    isValid(): boolean
     {
         return this._items.length > 0;
     }
 
 
     /**
-     * 
-     * @type {array.<mapray.PinEntity.LItem>}
-     * @readonly
-     */
-    get items()
-    {
-        return this._items;
-    }
-
-
-    /**
      * キャンバス上での行の横占有画素数
-     * @type {number}
-     * @readonly
      */
-    get width_assumed()
+    get width_assumed(): number
     {
         return this._width_assumed;
     }
@@ -1912,10 +1998,8 @@ export class RowLayout {
 
     /**
      * キャンバス上での行の縦画素数
-     * @type {number}
-     * @readonly
      */
-    get height_pixel()
+    get height_pixel(): number
     {
         return this._height_pixel;
     }
@@ -1946,5 +2030,83 @@ export class RowLayout {
 } // namespace PinEntity
 
 
+
+/**
+ * 大きさを内容に合わせるときの、内容の周りの余白の比率
+ *
+ * `1` で内容の矩形が円にちょうど収まり、`0` で内容の矩形の高さが円の直径と一致する。
+ */
+const TEXT_MARGIN = 1.2;
+
+
+
+type ValuePropKey = "border_width";
+
+type Vector3PropKey = "fg_color" | "bg_color" | "border_color";
+
+type Vector2PropKey = "size";
+
+type PropKey = ValuePropKey | Vector3PropKey | Vector2PropKey;
+
+
+
+const SIZE_SUBJECT = "the pin size";
+
+const BORDER_WIDTH_SUBJECT = "the border width";
+
+const TEXTURE_WIDTH_SUBJECT = "the texture width of the pin";
+
+const TEXTURE_SIZE_SUBJECT = "the texture size of the pin";
+
+
+/**
+ * 色の値を描画に使う色にする
+ *
+ * 未設定なら `default_color`、3 つの成分のどれかが有限でなければ `default_color`。
+ */
+function resolveColor( value: Readonly<Vector3> | undefined, default_color: Readonly<Vector3> ): Readonly<Vector3>
+{
+    return value !== undefined && Number.isFinite( value[0] ) && Number.isFinite( value[1] ) && Number.isFinite( value[2] ) ? value : default_color;
+}
+
+
+function reportColor( entity: PinEntity, feature: string, subject: string, value: Readonly<Vector3> | undefined, used: Readonly<Vector3> ): void
+{
+    if ( value === undefined || used === value ) {
+        entity.__clearRenderValueLog( subject );
+    }
+    else {
+        entity.__logRenderValueOnce( feature, subject, LogLevel.WARNING, LogCode.INVALID_VALUE,
+            subject + " is [" + value[0] + ", " + value[1] + ", " + value[2] + "], which rendering cannot compute; [" + used[0] + ", " + used[1] + ", " + used[2] + "] is used instead" );
+    }
+}
+
+
+function getDefaultFont(): PinEntity.TextPinEntry.Font
+{
+    return { font_family: PinEntity.DEFAULT_FONT_FAMILY, font_size: PinEntity.DEFAULT_FONT_SIZE };
+}
+
+
+/**
+ * canvas はフォントサイズを単精度で持つので、単精度で 0 になる正の値でも文字を描けない
+ */
+function isUsableFontSize( size: number ): boolean
+{
+    const rounded = Math.fround( size );
+    return rounded > 0 && Number.isFinite( rounded );
+}
+
+
+function isFiniteVector2( value: Readonly<Vector2> ): boolean
+{
+    return Number.isFinite( value[0] ) && Number.isFinite( value[1] );
+}
+
+
+function isUsableSize( size: Readonly<Vector2> ): boolean
+{
+    return isFiniteVector2( size ) && size[0] >= 0 && size[1] >= 0;
+}
 
 export default PinEntity;

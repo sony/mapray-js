@@ -5,10 +5,13 @@ import GeoPoint from "./GeoPoint";
 import MarkerLineEntity from "./MarkerLineEntity";
 import PolygonEntity from "./PolygonEntity";
 import PinEntity from "./PinEntity";
+import MakiPinEntity from "./MakiPinEntity";
 import Resource, { URLResource } from "./Resource";
 import AltitudeMode from "./AltitudeMode";
 import GeoJSON from "./GeoJSON";
 import Color from "./util/Color";
+import { DatasetResource } from "./cloud/CloudApiResource";
+import { Attributions } from "./Attribution";
 
 
 
@@ -43,11 +46,13 @@ class GeoJSONLoader extends Loader {
 
     private _featuresLoadSuccess: boolean;
 
+    private _attributions?: Attributions;
+
 
     /**
      * url で指定したシーンデータの読み込みを開始し、scene にエンティティを構築する。
      *
-     * 読み込みが終了したとき options.callback を呼び出す。
+     * 読み込みが終了したとき options.onLoad を呼び出す。
      * @param scene    読み込み先のシーン
      * @param resource シーンファイルの URL
      * @param options  オプション集合
@@ -98,18 +103,24 @@ class GeoJSONLoader extends Loader {
 
 
     /**
-     * 読み込み処理の実態。継承クラスによって実装される。
+     * 読み込み
      */
-    protected override _load(): Promise<void>
+    protected override async _load(): Promise<void>
     {
-        return (
-            this._resource.load( { type: Resource.Type.JSON } )
-            .then( geoJson => {
-                // JSON データの取得に成功
-                this._check_cancel();
-                this._featuresLoadSuccess = this._load_geojson_object( geoJson as ( GeoJSON.FeatureCollectionJson | GeoJSON.FeatureJson | GeoJSON.GeometryJson ) );
-            } )
-        );
+        let geoJsonResource: Resource;
+        if ( this._resource instanceof DatasetResource ) {
+            const dataset = await this._resource.loadDataset();
+            this._check_cancel();
+            this._attributions = dataset.getAttributions();
+            geoJsonResource = this._resource.resolveFeaturesResource();
+        }
+        else {
+            geoJsonResource = this._resource;
+        }
+
+        const geoJson = await geoJsonResource.loadAsJson();
+        this._check_cancel();
+        this._featuresLoadSuccess = this._load_geojson_object( geoJson as ( GeoJSON.FeatureCollectionJson | GeoJSON.FeatureJson | GeoJSON.GeometryJson ) );
     }
 
 
@@ -232,7 +243,10 @@ class GeoJSONLoader extends Loader {
         }
 
         const entity = new MarkerLineEntity( this._scene );
-        entity.altitude_mode = altitude_mode;
+        if ( this._attributions ) {
+            entity.setAttributions( this._attributions );
+        }
+        entity.setAltitudeMode( altitude_mode );
         entity.addPoints( this._flatten( points, altitude ) );
         entity.setLineWidth( width );
         entity.setColor( color );
@@ -259,48 +273,41 @@ class GeoJSONLoader extends Loader {
         const size = this._getPointSize( geojson ) ?? GeoJSONLoader.defaultPointSize;
         const altitude = this._getAltitude( geojson );
 
-        const props = {
-            "fg_color": fgColor,
-            "bg_color": bgColor,
-            "size": size,
-        };
-
-        const entity = new PinEntity( this._scene );
-        entity.altitude_mode = this._getAltitudeMode( geojson ) ?? getMaprayAltitudeMode( geojson ) ?? GeoJSONLoader.defaultAltitudeMode;
-        entity.setVisibility( this._getVisibility( geojson ) ?? getMaprayVisibility( geojson ) ?? GeoJSONLoader.defaultVisibility );
-
-        let noError = true;
-        if ( GeoJSON.isPointGeometryJson( geometry ) ) {
-            noError = this._addPin( entity, geometry.coordinates, iconId, altitude, props );
+        const points = GeoJSON.isPointGeometryJson( geometry ) ? [ geometry.coordinates ] : geometry.coordinates;
+        if ( !Array.isArray( points ) || !points.length ) { // For type "MultiPoint", the "coordinates" member must be an array of positions.
+            return this._handleException( "Invalid coordinates: For type 'MultiPoint', the 'coordinates' member MUST be an array of positions." );
         }
-        else { // type === GEOMETRY_TYPES.MULTI_POINT
-            if ( !Array.isArray( geometry.coordinates ) || !geometry.coordinates.length ) { // For type "MultiPoint", the "coordinates" member must be an array of positions.
-                return this._handleException( "Invalid coordinates: For type 'MultiPoint', the 'coordinates' member MUST be an array of positions." );
-            }
-            geometry.coordinates.forEach( points => {
-                const flag = this._addPin( entity, points, iconId, altitude, props );
-                if ( noError ) noError = flag;
-            } );
-        }
-        if ( noError ) this._onEntity( this, entity, geojson );
-        return noError;
-    }
-
-
-    /**
-     * Create PinEntity
-     */
-    private _addPin( entity: PinEntity, point: GeoJSON.CoordinatesJson, iconId: string | undefined, altitude: number | undefined, props: PinEntity.MakiIconPinEntryOption ): boolean
-    {
-        if ( !GeoJSON.isCoordinatesJson( point ) ) { // A position is an array of numbers. There MUST be two or more elements.
+        // 不正な点を含む feature のピンは 1 つも渡さないので、エンティティを作る前にすべての点を検証する
+        if ( !points.every( point => GeoJSON.isCoordinatesJson( point ) ) ) { // A position is an array of numbers. There MUST be two or more elements.
             return this._handleException( "Invalid coordinates: A position is an array of numbers. There MUST be two or more elements." );
         }
-        const coords = new GeoPoint( point[0], point[1], altitude ?? point[2] ?? GeoJSONLoader.defaultAltitude );
-        if ( iconId ) {
-            entity.addMakiIconPin( iconId, coords, props );
-        }
-        else {
-            entity.addPin( coords, props );
+
+        // onEntity が feature を書き換えても検証済みの座標で作るよう、コールバックを呼ぶ前に位置を確定する
+        const positions = points.map( point => new GeoPoint( point[0], point[1], altitude ?? point[2] ?? GeoJSONLoader.defaultAltitude ) );
+
+        const altitude_mode = this._getAltitudeMode( geojson ) ?? getMaprayAltitudeMode( geojson ) ?? GeoJSONLoader.defaultAltitudeMode;
+        const visibility = this._getVisibility( geojson ) ?? getMaprayVisibility( geojson ) ?? GeoJSONLoader.defaultVisibility;
+
+        for ( const position of positions ) {
+            let entity: PinEntity;
+            if ( iconId ) {
+                const maki_pin = new MakiPinEntity( this._scene );
+                maki_pin.setMakiId( iconId );
+                entity = maki_pin;
+            }
+            else {
+                entity = new PinEntity( this._scene );
+            }
+            if ( this._attributions ) {
+                entity.setAttributions( this._attributions );
+            }
+            entity.setAltitudeMode( altitude_mode );
+            entity.setVisibility( visibility );
+            entity.setFGColor( fgColor );
+            entity.setBGColor( bgColor );
+            entity.setSize( [ size, size ] );
+            entity.setPosition( position );
+            this._onEntity( this, entity, geojson );
         }
         return true;
     }
@@ -352,8 +359,11 @@ class GeoJSONLoader extends Loader {
     private _generatePolygon( pointsList: GeoJSON.CoordinatesJson[][], color: Vector3, opacity: number, altitude_mode: AltitudeMode, altitude: number | undefined, extruded_height: number, visibility: boolean, geojson: GeoJSON.FeatureJson ): boolean
     {
         const entity = new PolygonEntity( this._scene );
-        entity.altitude_mode = altitude_mode;
-        entity.extruded_height = extruded_height;
+        if ( this._attributions ) {
+            entity.setAttributions( this._attributions );
+        }
+        entity.setAltitudeMode( altitude_mode );
+        entity.setExtrudedHeight( extruded_height );
         entity.setColor( color );
         entity.setOpacity( opacity );
         entity.setVisibility( visibility );
@@ -397,19 +407,10 @@ namespace GeoJSONLoader {
 
 
 
-export interface Option {
+export interface Option extends Loader.Option {
 
     /** リソース要求変換関数 */
     transform?: Resource.TransformCallback;
-
-    /** 終了コールバック関数 */
-    callback?: Loader.FinishCallback;
-
-    /** 読み込み完了時のコールバック関数 */
-    onLoad?: Loader.FinishCallback;
-
-    /** エンティティコールバック関数 */
-    onEntity?: Loader.EntityCallback;
 
     getPointFGColor?: ( geojson: GeoJSON.FeatureJson ) => Vector3 | undefined;
 

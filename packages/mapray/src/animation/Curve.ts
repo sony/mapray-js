@@ -36,7 +36,7 @@ abstract class Curve
      *
      * @return type がサポートされるとき true, それ以外は false
      *
-     * @see [[Curve.getValue]]
+     * @see {@link Curve.getValue}
      */
     abstract isTypeSupported( type: Type ): boolean;
 
@@ -53,7 +53,7 @@ abstract class Curve
      *
      * @return  時刻 time に対する type 型の値
      *
-     * @see [[mapray.animation.Curve.isTypeSupported]]
+     * @see {@link mapray.animation.Curve.isTypeSupported}
      */
     abstract getValue( time: Time, type: Type ): any;
 
@@ -85,8 +85,8 @@ abstract class Curve
      *
      * @param interval  関数値が変化した時刻区間
      *
-     * @see [[Curve.addValueChangeListener]]
-     * @see [[Curve.removeValueChangeListener]]
+     * @see {@link Curve.addValueChangeListener}
+     * @see {@link Curve.removeValueChangeListener}
      */
     protected notifyValueChange( interval: Interval )
     {
@@ -108,8 +108,8 @@ abstract class Curve
      *
      * @param vcl  関数値変化リスナー
      *
-     * @see [[Curve.notifyValueChange]]
-     * @see [[Curve.removeValueChangeListener]]
+     * @see {@link Curve.notifyValueChange}
+     * @see {@link Curve.removeValueChangeListener}
      */
     addValueChangeListener( vcl: Curve.ValueChangeListener )
     {
@@ -122,8 +122,8 @@ abstract class Curve
      *
      * @param Curve.ValueChangeListener vcl  関数値変化リスナー
      *
-     * @see [[Curve.notifyValueChange]]
-     * @see [[Curve.addValueChangeListener]]
+     * @see {@link Curve.notifyValueChange}
+     * @see {@link Curve.addValueChangeListener}
      */
     removeValueChangeListener( vcl: Curve.ValueChangeListener )
     {
@@ -151,9 +151,9 @@ namespace Curve {
  *
  * @param interval  関数値が変化した時刻区間
  *
- * @see [[Curve.notifyValueChange]]
- * @see [[Curve.addValueChangeListener]]
- * @see [[Curve.removeValueChangeListener]]
+ * @see {@link Curve.notifyValueChange}
+ * @see {@link Curve.addValueChangeListener}
+ * @see {@link Curve.removeValueChangeListener}
  */
 export type ValueChangeListener = (interval: Interval) => void;
 

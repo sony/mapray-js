@@ -4,6 +4,7 @@ import Interval from "./Interval";
 import Curve from "./Curve";
 import Invariance from "./Invariance";
 import OrderedMap from "../OrderedMap";
+import { cfa_assert } from "../util/assertion";
 
 
 /**
@@ -53,10 +54,24 @@ class Updater
      */
     update( time: Time )
     {
+        this._$updateThrough( [], time );
+    }
+
+
+    /**
+     * 前回の時刻から waypoints を順にたどって time まで進めたときに関数値が変化する Curve のパラメータを、時刻 time の値だけで更新する
+     *
+     * @param waypoints  前回の時刻から time までの間に通る時刻
+     * @param time       時刻
+     *
+     * @internal
+     */
+    _$updateThrough( waypoints: readonly Time[], time: Time )
+    {
         this._update_dirty_binders( time );
 
         if ( this._prev_time !== null ) {
-            const vary_curves = this._vary_curves.getVaryCurves( this._prev_time, time );
+            const vary_curves = this._collectVaryCurves( this._prev_time, waypoints, time );
             for ( let curve of vary_curves ) {
                 let tracked = this._track_binders.get( curve ) as Tracked;
                 tracked.updateBinders( time );
@@ -133,6 +148,26 @@ class Updater
         for ( let binder of this._dirty_binders ) {
             binder._$update( time );
         }
+    }
+
+
+    /**
+     * prev_time から waypoints を順にたどって time まで進めたときに関数値が変化する Curve を得る
+     */
+    private _collectVaryCurves( prev_time: Time, waypoints: readonly Time[], time: Time ): Iterable<Curve>
+    {
+        if ( waypoints.length === 0 ) {
+            return this._vary_curves.getVaryCurves( prev_time, time );
+        }
+        const curves = new Set<Curve>();
+        let from = prev_time;
+        for ( const to of [ ...waypoints, time ] ) {
+            for ( const curve of this._vary_curves.getVaryCurves( from, to ) ) {
+                curves.add( curve );
+            }
+            from = to;
+        }
+        return curves;
     }
 
 
@@ -920,10 +955,10 @@ class VaryCurves {
                     if ( curves.size == 0 ) {
                         map.remove( item );
                     }
-                }
 
-                // curve は複数に所属することはないので、1つ削除したら終了
-                break;
+                    // curve は複数に所属することはないので、1つ削除したら終了
+                    break;
+                }
             }
         }
     }
@@ -942,29 +977,30 @@ class VaryCurves {
     private _removeForContinuous( curve: Curve, interval: Interval )
     {
         // this._continuous
-        {
+        CONTINUOUS: {
             const map = this._continuous;  // 各区間は Proper 前提
+            if ( map.isEmpty() ) break CONTINUOUS;
             const it1 = map.findUpper( interval.lower );
             const it0 = (it1 !== null) ? it1.findPredecessor() : map.findLast();
+            cfa_assert( it0 );
             const end = map.findUpper( interval.upper );
 
             for ( let it = (it0 || it1); it !== end; ) {
-                // @ts-ignore
                 let curves = it.value.curves;
                 curves.delete( curve );
-                // @ts-ignore
                 it = ((curves.size == 0) ? map.remove( it ) : it.findSuccessor()) as OrderedMap.Item<Time, ContCurves>;
             }
         }
 
         // this._oneshot
-        {
+        ONE_SHOT: {
             let map = this._oneshot;
+            if ( map.isEmpty() ) break ONE_SHOT;
             let it0 = map.findLower( interval.lower );
             let end = map.findUpper( interval.upper );
+            if ( it0 === null ) break ONE_SHOT;
 
             for ( let it = it0; it !== end; ) {
-                // @ts-ignore
                 let curves = it.value;
                 curves.delete( curve );
                 // @ts-ignore
@@ -1071,7 +1107,7 @@ class VaryCurves {
         let it_A = closed1 ? map.findLower( t1 ) : map.findUpper( t1 );
 
         // 時刻区間 (∞, t2] に含まれる最後の時刻区間の直後
-        let it_Z = closed1 ? map.findUpper( t2 ) : map.findLower( t2 );
+        let it_Z = closed2 ? map.findUpper( t2 ) : map.findLower( t2 );
 
         // assert: it_A != null || it_Z == null
 

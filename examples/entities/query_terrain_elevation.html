@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Terrain elevation queries</title>
+  <meta property="og:description" content="Make client side terrain elevation queries." />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body {margin: 0; padding: 0;}
+    html, body, div#mapray-container { height: 100%; }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+</body>
+</html>
+
+<script>
+
+  class QueryViewer extends maprayui.StandardUIViewer {
+    constructor(container, options) {
+      super(container, options);
+      this.updater = null;
+      this.total_time = 0.0;
+    }
+
+    setUpdater( updater ) {
+      this.updater = updater;
+    }
+
+    onUpdateFrame(delta_time) {
+      super.onUpdateFrame(delta_time);
+
+      if ( this.updater ) {
+        this.total_time += delta_time;
+        // calculate the frame
+        this.updater.update(mapray.animation.Time.fromNumber(this.total_time));
+        if (this.total_time > 100.0) {
+          this.total_time = 0.0;
+        }
+      }
+    }
+  }
+
+  const cloudApi = new mapray.cloud.CloudApiV2({
+      tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+      token: "<your access token here>"
+  });
+
+  const uiviewer = new QueryViewer( "mapray-container", {
+    dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() ),
+    atmosphere: new mapray.Atmosphere()
+  } );
+
+  uiviewer.viewer.atmosphere.setGroundRayleigh(0.003);
+  uiviewer.viewer.atmosphere.setGroundMie(0.001);
+
+  // Shinbashi Station in Tokyo JP,
+  uiviewer.setCameraPosition({
+    longitude: 138.175627,
+    latitude: 35.535621,
+    height: 15000
+  });
+
+  uiviewer.setLookAtPosition({
+    longitude: 138.72736527,
+    latitude: 35.36062805,
+    height: 200
+  });
+
+
+  (async () => {
+
+    // Start downloading the route data, and wait for map load to occur in parallel
+    const response = await fetch('../data/log/tracks.geojson');
+    const geojson = await response.json();
+
+    // feature0 is route in the data
+    const pinRoute = geojson.features[0].geometry.coordinates;
+    // route`s array structure is [longitude, latitude, height]
+    const route = pinRoute[0].flatMap( lon_lat => {
+      return lon_lat.concat(0.0);
+    })
+    let length = [];
+    for (let i=0; i < route.length/3; i++) {
+      length.push( i );
+    }
+
+    // Create Pin Entity
+    const pinEntity = new mapray.MakiPinEntity(uiviewer.viewer.scene);
+    pinEntity.setSize([30, 30]);
+    pinEntity.setBGColor([255/255, 198/255, 191/255]);
+    pinEntity.setFGColor([249/255, 247/255, 241/255]);
+    pinEntity.setMakiId("pitch-15");
+    pinEntity.setPosition(new mapray.GeoPoint(route[0], route[1], route[2]));
+    pinEntity.setAltitudeMode( mapray.AltitudeMode.CLAMP );
+    uiviewer.viewer.scene.addEntity(pinEntity);
+
+    // Create Path Entity
+    const pathEntity = new mapray.PathEntity(uiviewer.viewer.scene);
+    pathEntity.setAltitudeMode( mapray.AltitudeMode.CLAMP );
+    pathEntity.addPoints(route, length);
+    pathEntity.setLineWidth(5);
+    pathEntity.setColor(mapray.GeoMath.createVector3([255/255, 128/255, 174/255]));
+    pathEntity.setUpperLength(0);
+    uiviewer.viewer.scene.addEntity(pathEntity);
+
+    // Create Text Entity
+    const textEntity = new mapray.TextEntity(uiviewer.viewer.scene);
+    textEntity.setColor([131/255, 51/255, 235/255]);
+    textEntity.setFontSize(30);
+    textEntity.setText(String(uiviewer.viewer.getElevation(new mapray.GeoPoint(route[0], route[1]))));
+    textEntity.setPosition(new mapray.GeoPoint(route[0], route[1], route[2]));
+    // エンティティをシーンに追加
+    uiviewer.viewer.scene.addEntity(textEntity);
+
+    // Generate an animation block of the number type associated with the "log" entry.
+    const number = mapray.animation.Type.find( "number" );
+    let block = new mapray.animation.EasyBindingBlock();
+    block.addEntry( "log", [number], null, value => {
+      const position_value = Math.floor(value);
+      if(route.length > position_value*3) {
+        var altitude = uiviewer.viewer.getElevation(new mapray.GeoPoint(route[position_value*3+0], route[position_value*3+1]));
+        const pin_position = new mapray.GeoPoint(route[position_value*3+0], route[position_value*3+1], altitude);
+        const text_position = new mapray.GeoPoint(pin_position.longitude, pin_position.latitude, pin_position.altitude + 1000);
+        pinEntity.setPosition(pin_position);
+        textEntity.setPosition(text_position);
+        textEntity.setText('Altitude:' + Math.floor(altitude) + 'm');
+      }
+      pathEntity.setUpperLength(value);
+    } );
+
+    // Generate Keyframe animation
+    let keyframes = [];
+    keyframes.push(mapray.animation.Time.fromNumber(0));
+    keyframes.push(0);
+    keyframes.push(mapray.animation.Time.fromNumber(120));
+    keyframes.push(route.length/3);
+
+    let curve = new mapray.animation.KFLinearCurve( number );
+    curve.setKeyFrames(keyframes);
+    let updater = new mapray.animation.Updater();
+
+    // When the updater is called, it invokes the value according to the curve for that time.
+    block.bind("log", updater, curve);
+    uiviewer.setUpdater(updater);
+  })();
+
+
+
+
+
+</script>
+

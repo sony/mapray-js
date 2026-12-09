@@ -9,6 +9,7 @@
 
 import { RequestResult } from "../RequestResult";
 import { Area as PrivateArea } from "../AreaUtil";
+import { Attributions } from "../Attribution";
 
 
 namespace TileProvider {
@@ -16,7 +17,7 @@ namespace TileProvider {
     /**
      * ベクトルタイルのメタデータの型
      *
-     * @see [[TileProvider.requestMeta]]
+     * @see {@link TileProvider.requestMeta}
      */
     export interface MetaData {
 
@@ -54,13 +55,20 @@ namespace TileProvider {
          */
         max_level: number;
 
+
+        /**
+         * 著作権情報
+         * @see {@link mapray.AttributionController}
+         */
+        attributions?: Attributions;
+
     }
 
 
     /**
      * ベクトルタイルの地表領域
      *
-     * [[TileProvider.requestTile]] に与えられるベクトルタイルの地表領域を
+     * {@link TileProvider.requestTile} に与えられるベクトルタイルの地表領域を
      * 表す型である。
      *
      * 座標の定義は
@@ -99,8 +107,12 @@ namespace TileProvider {
  * 以下の抽象メソッドは既定の動作がないので、API 利用者はこれらのメソッ
  * ドをオーバライドした具象クラスを使用しなければならない。
  *
- * - [[requestMeta]]
- * - [[requestTile]]
+ * - {@link requestMeta}
+ * - {@link requestTile}
+ *
+ * レンダラーによる呼び出しは下記を満たす
+ * - {@link requestMeta} は、インスタンスにつき一度だけ呼び出される
+ * - {@link requestMeta} が完了しない限り {@link requestTile} が呼び出されることはない
  */
 abstract class TileProvider {
 

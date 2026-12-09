@@ -1,59 +1,38 @@
+import type GpuTexture from "./gpu/GpuTexture";
 import GeoMath, { Vector2, Vector3, Vector4 } from "./GeoMath";
 import GeoPoint from "./GeoPoint";
 import GLEnv from "./GLEnv";
 import Ray from "./Ray";
-import DemProvider from "./DemProvider";
-import FlatDemProvider from "./FlatDemProvider";
+import DemLayer from "./DemLayer";
 import DemBinary from "./DemBinary";
 import FlakeMesh from "./FlakeMesh";
 import FlakeRenderObject from "./FlakeRenderObject";
 import UpdatedTileArea from "./UpdatedTileArea";
-import Mesh, { MeshData } from "./Mesh";
+import Mesh from "./Mesh";
 import Entity from "./Entity";
-import AvgHeightMaps from "./AvgHeightMaps";
-import type { Area } from "./AreaUtil";
-import type { PoleInfo } from "./Viewer";
+import AreaUtil, { Area } from "./AreaUtil";
+import type * as ViewerDefs from "./ViewerDefs";
 import { StyleFlake } from "./vectile/style_flake";
 import type { StyleManager } from "./vectile/style_manager";
+import Util from "./util/Util";
 import { cfa_assert } from "./util/assertion";
+import DemLayerCollection from "./DemLayerCollection";
+import DemBinaryManager from "./DemBinaryManager";
+import DemSamplerMixer from "./DemSamplerMixer";
+import DemSampler, { DemSamplerProvider, NanState } from "./DemSampler";
+import GeoRegion from "./GeoRegion";
+import ImageProvider from "./ImageProvider";
+
+import type GlobeDebugPlugin from "./debug/GlobeDebugPlugin";
 
 
 /**
  * 地表形状の管理
+ * @internal
  */
 class Globe {
 
     public readonly glenv: GLEnv;
-
-    /**
-     * 主要領域の DEM プロバイダ
-     */
-    public readonly dem_provider: DemProvider;
-
-    /**
-     * @internal
-     */
-    public rho!: number;
-
-    private _north_height: number;
-
-    private _south_height: number;
-
-    /**
-     * 北側極地の DEM プロバイダ
-     *
-     * @internal
-     */
-    public _npole_provider!: DemProvider;
-    get npole_provider() { return this._npole_provider; }
-
-    /**
-     * 南側極地の DEM プロバイダ
-     *
-     * @internal
-     */
-    public _spole_provider!: DemProvider;
-    get spole_provider() { return this._spole_provider; }
 
     /**
      * Globe の状態
@@ -80,15 +59,14 @@ class Globe {
      */
     private readonly _belts: Belt[];
 
-    // Bbox
-    geo_bbox_visibility: boolean = false;
-    gocs_bbox_visibility: boolean = false;
+    /**
+     * DemLayerCollection インスタンス
+     */
+    private readonly _dem_layers: DemLayerCollection;
 
-    private _bbox_target_area_id_max: number = 0;
-    readonly bbox_target_area_map: Map<number, Area> = new Map<number, Area>();
+    private _debug_plugin?: GlobeDebugPlugin;
 
-    private _bbox_target_point_id_max: number = 0;
-    readonly bbox_target_point_map: Map<number, Vector2> = new Map<number, Vector2>();
+    private readonly _init = Util.withResolvers<void>();
 
     /**
      * @internal
@@ -102,16 +80,14 @@ class Globe {
      * @param options      - 生成オプション
      */
     constructor( glenv: GLEnv,
-                 dem_provider: DemProvider,
+                 dem_layers: DemLayerCollection,
                  options?: Option )
     {
         // 極地オプション
         const pole_opts = options?.pole_info;
 
         this.glenv        = glenv;
-        this.dem_provider = dem_provider;
-        this._north_height = pole_opts?.north_height ?? 0.0;
-        this._south_height = pole_opts?.south_height ?? 0.0;
+        this._dem_layers  = dem_layers;
         this._status      = Globe.Status.NOT_READY;
         this._num_ready_belts = 0;
 
@@ -127,14 +103,13 @@ class Globe {
 
 
     async init() {
-        const info = await this.dem_provider.init();
-        this.rho = info.resolution_power;
-
-        // すべての DEM の ρ を合わせる
-        this._npole_provider = new FlatDemProvider( { rho: this.rho, height: this._north_height } );
-        this._spole_provider = new FlatDemProvider( { rho: this.rho, height: this._south_height } );
-
         await Promise.all( this._belts.map( belt => belt.init() ) );
+    }
+
+
+    get dem_layers(): DemLayerCollection
+    {
+        return this._dem_layers;
     }
 
 
@@ -142,18 +117,10 @@ class Globe {
      * Pole を切り替える
      *
      * @param pole_info Pole情報
+     * @internal
      */
-    async setPole( pole_info: PoleInfo ): Promise<void>
+    async onPoleInfoChanged( pole_info: ViewerDefs.PoleInfo ): Promise<void>
     {
-        // すべての DEM の ρ を合わせる
-        const rho = this.rho;
-
-        // 極地オプション
-        const pole_opts = pole_info;
-
-        this._npole_provider = new FlatDemProvider( { rho, height: pole_opts?.north_height ?? 0.0 } );
-        this._spole_provider = new FlatDemProvider( { rho, height: pole_opts?.south_height ?? 0.0 } );
-
         const pole_enabled = pole_info?.enabled ?? false;
         this._belt_lower_y = pole_enabled ? GLOBE_BELT_LOWER_Y : 0;
         this._belt_upper_y = pole_enabled ? GLOBE_BELT_UPPER_Y : 0;
@@ -204,6 +171,8 @@ class Globe {
      */
     dispose()
     {
+        this.setDebugPlugin( undefined );
+
         for ( let belt of this._belts ) {
             belt.dispose();
         }
@@ -243,7 +212,7 @@ class Globe {
      *
      * @remarks
      *
-     * `y` に指定できる範囲は [[getRootYRange]] により取得することがで
+     * `y` に指定できる範囲は {@link getRootYRange} により取得することがで
      * きる。
      */
     getRootFlake( y: number ): Globe.Flake
@@ -252,7 +221,7 @@ class Globe {
     }
 
     /**
-     * [[getRootFlake]] に指定できる `y` の範囲を取得
+     * {@link getRootFlake} に指定できる `y` の範囲を取得
      *
      * `this` の有効期間は一定の範囲を返す。
      */
@@ -263,13 +232,34 @@ class Globe {
 
 
     /**
+     * @internal
+     */
+    async addLayer( layer_id: number ): Promise<void> {
+        await this._belt( 0 ).addLayer( layer_id );
+    }
+
+
+    /**
+     * @internal
+     */
+    onChangeDemLayerVisibility(): void
+    {
+        this._belt( 0 ).root_flake.onChangeDemLayerVisibility();
+    }
+
+
+    /**
      * 緯度経度に対応する基底タイル座標を取得する
-     * @param point: GeoPoint
+     *
+     * @param point: 変換する位置
+     * @param dst: 結果を代入するベクトル
      * @return 基底タイル座標
      * @internal
      */
-    getTilePos( point: GeoPoint ): Vector2
+    getTilePos( point: GeoPoint, dst?: Vector2 ): Vector2
     {
+        if ( !dst ) dst = GeoMath.createVector2();
+
         const lon = point.longitude;
         const lat = point.latitude;
 
@@ -279,15 +269,75 @@ class Globe {
         const nlon = _lon - 360 - 360 * Math.floor( (_lon - 180) / 360 );               // 正規化緯度 [-180,180)
 
         // 単位球メルカトル座標
-        const xm = nlon * GeoMath.DEGREE;
-        const ym = GeoMath.invGudermannian( nlat * GeoMath.DEGREE );
+        const mx = nlon * GeoMath.DEGREE;
+        const my = GeoMath.invGudermannian( nlat * GeoMath.DEGREE );
 
         // 基底タイル座標 (左上(0, 0)、右下(1, 1))
         const dPI = 2 * Math.PI;
-        return [
-            xm / dPI + 0.5,
-            0.5 - ym / dPI
-        ];
+        dst[0] = mx / dPI + 0.5;
+        dst[1] = 0.5 - my / dPI;
+
+        return dst;
+    }
+
+
+    /**
+     * 基底タイル座標に対応する緯度経度を取得する
+     *
+     * @param pos: 変換する基底タイル座標
+     * @param dst: 結果を代入するGeoPoint
+     * @return 緯度経度
+     * @internal
+     */
+    getPointFromTilePos( pos: Vector2, dst?: GeoPoint ): GeoPoint
+    {
+        if ( !dst ) dst = new GeoPoint();
+
+        // Mercator
+        const mx = ( 2 * pos[0] - 1 ) * Math.PI;
+        const my = ( 1 - 2 * pos[1] ) * Math.PI;
+
+        // Lon,Lat (Degree)
+        dst.longitude = mx / GeoMath.DEGREE;
+        dst.latitude  = GeoMath.gudermannian( my ) / GeoMath.DEGREE;
+        dst.altitude  = 0;
+
+        return dst;
+    }
+
+
+    /**
+     * 指定位置の標高を取得
+     *
+     * 指定した位置の標高を返す。
+     * 現在メモリに存在する DEM データの中で最も正確度が高いデータから標高を計算する。
+     * 引数を適切に指定すると、さらに正確度が高い DEM データがサーバーに存在すれば、それを非同期に読み込む。
+     * そのため時間を置いてこのメソッドを呼び出すと、さらに正確な値が取得できることがある。
+     * @param  point  位置
+     * @param  request  より確度が高いタイルを非同期に読み込むかを指定する (省略したら読み込まない)
+     * @return      標高 (Meters)
+     */
+    getElevation( point: GeoPoint, request: boolean = false ): number
+    {
+        const pos = this.getTilePos( point );
+        if ( pos[1] < 0 || 1 < pos[1] ) {
+            // @ToDo: 各 Belt の処理
+            return 0;
+        }
+        return this._belt( 0 ).root_flake.binary_manager.getElevation( pos, request );
+    }
+
+
+    /**
+     * 決まった細かさの DEM で標高を引く読み手を作る
+     *
+     * 計算結果が DEM の届き方に依ってはいけないとき (水面の汀線マップ) に使う。
+     * @see {@link Globe.FixedDemReader}
+     * @internal
+     */
+    createFixedDemReader(): Globe.FixedDemReader
+    {
+        return new Globe.FixedDemReader( this );
     }
 
 
@@ -323,16 +373,17 @@ class Globe {
     }
 
     /**
-     * リクエスト待ちの DEM タイルの個数を取得
+     * レスポンス待ちのリクエスト数を取得
      *
-     * @return  リクエスト待ちの DEM タイルの個数
+     * @return  レスポンス待ちのリクエスト数
+     * @internal
      */
-    getNumDemWaitingRequests(): number
+    getNumRequested(): number
     {
         let count = 0;
 
         for ( const belt of this._belts ) {
-            count += belt.getNumDemWaitingRequests();
+            count += belt.getNumRequested();
         }
 
         return count;
@@ -340,20 +391,17 @@ class Globe {
 
 
     /**
-     * 正確度が最も高い DEM タイルデータを検索
+     * キャッシュ内にあるFlakeのうち、該当する位置に対応した最も詳細なレベルのFlakeを返す
      *
-     * 基底タイル座標 (左上(0, 0)、右下(1, 1)) [xt, yt] の標高データを
-     * 取得することができる、正確度が最も高い DEM タイルデータを検索す
-     * る。
-     *
-     * サーバーにさらに正確度が高い DEM タイルデータが存在すれば、それ
-     * をリクエストする。
+     * 基底タイル座標 (左上(0, 0)、右下(1, 1)) [xt, yt] の位置を含むflakeの最もzレベルが高いflakeを検索して返す。
      *
      * @param  xt  X 座標 (基底タイル座標系)
      * @param  yt  Y 座標 (基底タイル座標系)
-     * @return DEM タイルデータ (存在しなければ null)
+     * @param  touch  アクセスフレームを更新
+     * @param  limit_level  探索するレベル上限
+     * @return キャッシュ内にある最も詳細なレベルのFlake
      */
-    findHighestAccuracy( xt: number, yt: number ): DemBinary | null
+    findHighestAccuracy( xt: number, yt: number, touch: boolean = true, limit_level: number = 1000 ): Globe.Flake | null
     {
         const yp = Math.floor( yt );  // 対象の Belt を選択
 
@@ -362,8 +410,97 @@ class Globe {
             return null;
         }
 
-        return this._belt( yp ).findHighestAccuracy( xt, yt );
+        return this._belt( yp ).findHighestAccuracy( xt, yt, touch, limit_level );
     }
+
+
+    /**
+     * 指定した Region を包含する最も粗いレベルの DEMを探索し、その標高値の 最小、最大 を返す
+     * max には Region範囲の矢高が加算される
+     * @param region GeoRegion
+     * @internal
+     */
+    findRegionHeightsWithArcHeight( region: GeoRegion ): { min: number, max: number } | null
+    {
+        if ( region.is_empty ) {
+            return null;
+        }
+
+        const southWest = region.getSouthWest();
+        const northEast = region.getNorthEast();
+
+        const swPos = this.getTilePos( southWest );
+        const nePos = this.getTilePos( northEast );
+
+        const pitch = Math.max(
+            Math.abs( nePos[0] - swPos[0] ),
+            Math.abs( nePos[1] - swPos[1] )
+        );
+        let level_pitch = 0;
+        let limit_level = 0;
+        for ( let i = 0; i < 40; ++i ) {
+            const p = Math.pow( 2, -i );
+            if ( p < pitch ) break;
+            level_pitch = p;
+            limit_level = i;
+        }
+        const swLonIndex = Math.floor( swPos[0] / level_pitch );
+        const neLonIndex = Math.floor( nePos[0] / level_pitch );
+        const swLatIndex = Math.floor( swPos[1] / level_pitch );
+        const neLatIndex = Math.floor( nePos[1] / level_pitch );
+
+        const xt_list = [];
+        const yt_list = [];
+
+        xt_list.push( swPos[0] );
+        yt_list.push( swPos[1] );
+
+        if ( swLonIndex !== neLonIndex ) xt_list.push( nePos[0] );
+        if ( swLatIndex !== neLatIndex ) yt_list.push( nePos[1] );
+
+        let max: number | undefined;
+        let min: number | undefined;
+
+        for ( const xt of xt_list ) {
+            for ( const yt of yt_list ) {
+                const flake = this.findHighestAccuracy( xt, yt, false, limit_level );
+                if ( flake ) {
+                    if ( max === undefined || max < flake.height_max ) max = flake.height_max;
+                    if ( min === undefined || min > flake.height_min ) min = flake.height_min;
+                }
+            }
+        }
+
+        if ( max === undefined || min === undefined ) {
+            return null;
+        }
+
+        // add arc height
+        max += Globe.getArcHeight( northEast, southWest ); // @ToDo: remove this
+
+        return { min, max };
+    }
+
+
+    /**
+     * 地表面(高度0)での2地点間の円弧高さを算出
+     *
+     * 円弧の矢高（2地点を結ぶ線分と円弧において、線分上の任意の点pにおいて線分に垂直な方向に伸ばした直線と円弧の交点との距離をdとした時dの最大値）
+     * GeoMath.DEGREE を半径とする真球として計算する。
+     * @internal
+     * @param  from
+     * @param  to
+     * @return arc 高さ(m)
+     */
+    static getArcHeight( from: GeoPoint, to: GeoPoint ): number
+    {
+        const from_vec = from.getAsGocs( GeoMath.createVector3() );
+        const   to_vec = to.getAsGocs( GeoMath.createVector3() );
+        const cross = GeoMath.cross3( from_vec, to_vec, GeoMath.createVector3() );
+        const theta = Math.atan2( GeoMath.length3( cross ), GeoMath.dot3( from_vec, to_vec ) );
+        return GeoMath.EARTH_RADIUS * ( 1.0 - Math.cos( theta / 2.0 ) );
+    }
+
 
     /**
      * 現行の標高 (複数) を取得
@@ -385,12 +522,41 @@ class Globe {
      * @param  dst_stride  出力データのストライド
      * @return dst_array
      *
-     * @see [[Viewer.getExistingElevations]]
+     * @see {@link Viewer.getElevations}
      */
-    getExistingElevations( num_points: number, src_array: number[], src_offset: number, src_stride: number, dst_array: number[], dst_offset: number, dst_stride: number ): number[]
+    getElevations<T extends Float64Array|number[]>( num_points: number, src_array: Float64Array|number[], src_offset: number, src_stride: number, dst_array: T, dst_offset: number, dst_stride: number ): T
     {
-        // todo: 各 Belt の処理
-        return this._belt( 0 ).getExistingElevations( num_points, src_array, src_offset, src_stride, dst_array, dst_offset, dst_stride );
+        const root_binary_manager = this._belt( 0 ).root_flake.binary_manager;
+        let src_index = src_offset;
+        let dst_index = dst_offset;
+
+        if ( this._status !== Globe.Status.READY ) {
+            for ( let i = 0; i < num_points; ++i ) {
+                dst_array[dst_index] = 0;
+                dst_index += dst_stride;
+            }
+            return dst_array;
+        }
+
+        for ( let i = 0; i < num_points; ++i ) {
+            // 経緯度 (Degrees)
+            const lon = src_array[src_index];
+            const lat = src_array[src_index + 1];
+
+            const pos = this.getTilePos( GEO_POINT_BUF.setFromArray( [lon, lat] ) );
+            if ( pos[1] < 0 || 1 < pos[1] ) {
+                // @ToDo: 各 Belt の処理
+                dst_array[dst_index] = 0;
+            }
+            else {
+                dst_array[dst_index] = root_binary_manager.getElevation( pos );
+            }
+
+            src_index += src_stride;
+            dst_index += dst_stride;
+        }
+
+        return dst_array;
     }
 
     /**
@@ -406,20 +572,21 @@ class Globe {
      *
      * @param ray   - `ray.position` を始点として `ray.direction` 方向に伸びる半直線
      * @param limit - この距離までの交点を検索
+     * @param both_sides - 表面、裏面両方の交差判定を行うか
      *
      * @returns `ray.position` から交点までの距離、ただし交差しなかったときは `limit`
      */
-    findRayDistance( ray: Ray,
-                     limit: number ): number
+    findRayDistance( ray: Ray, limit: number, both_sides: boolean = false ): number
     {
         let dmin = limit;
 
         for ( const belt of this._belts ) {
-            dmin = belt.root_flake.findRayDistance( ray, dmin );
+            dmin = belt.root_flake.findRayDistance( ray, dmin, both_sides );
         }
 
         return dmin;
     }
+
 
     /**
      * フレームの最後の処理
@@ -436,7 +603,7 @@ class Globe {
      *
      * @internal
      */
-    public updateStatus( status: Globe.Status ): void
+    public updateStatus( status: Globe.Status, err: unknown | null ): void
     {
         if ( this._status !== Globe.Status.NOT_READY ) {
             // 状態は決定済みなので無視
@@ -449,133 +616,71 @@ class Globe {
             if ( this._num_ready_belts === this._belts.length ) {
                 // 状態は READY に決定
                 this._status = status;
+                this._init.resolve();
             }
         }
         else if ( status === Globe.Status.FAILED ) {
             // 状態は FAILED に決定
             this._status = status;
-        }
-    }
-
-    /** @internal */
-    public setupDebugPickInfo(): void {
-        for ( const belt of this._belts ) {
-            belt.setupDebugPickInfo();
-        }
-    }
-
-    /** @internal */
-    public popDebugPickInfo(): Globe.DebugPickInfo | undefined {
-        // todo: 各 Belt の処理
-        return this._belt( 0 ).popDebugPickInfo();
-    }
-
-
-    /**
-     * 境界箱表示をするflakeかをチェック
-     *
-     * @param flake  Flake インスタンス
-     */
-    isBboxVisible( flake: Globe.Flake ): boolean
-    {
-        for ( const area of this.bbox_target_area_map.values() ) {
-            if ( area.z === flake.z && area.x === flake.x && area.y === flake.y ) {
-                return true;
+            let message = "Failed to load globe";
+            if ( err ) {
+                message += ": " + (err instanceof Error ? err.message : err);
             }
+            this._init.reject( new Error( message ) );
         }
-
-        const size = Math.pow( 2, flake.z );
-        for ( const tile_pos of this.bbox_target_point_map.values() ) {
-            const x = Math.floor( tile_pos[0] * size );
-            const y = Math.floor( tile_pos[1] * size );
-            if ( x === flake.x && y === flake.y ) {
-                return true;
-            }
-        }
-
-        return false;
     }
 
 
     /**
-     * 指定した位置に該当するFlakeの属する全てのFlakeの境界箱を表示
-     *
-     * @param point 境界箱を表示させる緯度経度またはタイル座標
      * @internal
      */
-    addDebugBboxForPoint( point: GeoPoint ): number
-    {
-        const tile_pos = this.getTilePos( point );
-        const id = this._bbox_target_point_id_max++;
-        this.bbox_target_point_map.set( id, tile_pos );
-        return id;
+    public get init_promise() {
+        return this._init.promise;
     }
 
 
     /**
-     * 指定した位置に該当するFlakeの境界箱を表示
+     * デバッグ表示プラグインを装着する
      *
-     * @param area 境界箱を表示させる緯度経度またはタイル座標
+     * `undefined` を指定すると取り外し、プラグインが確保した GL リソースを破棄する。
+     *
      * @internal
      */
-    addDebugBboxForArea( area: Area ): number
+    setDebugPlugin( plugin: GlobeDebugPlugin | undefined ): void
     {
-        const id = this._bbox_target_area_id_max++;
-        this.bbox_target_area_map.set( id, area );
-        return id;
+        if ( this._debug_plugin === plugin ) return;
+
+        this._debug_plugin?._detach();
+        this._debug_plugin = plugin;
+        plugin?._attach( this );
     }
 
 
     /**
-     * エリア境界箱を削除する
-     *
-     * @param id 追加時に返却された境界箱id
-     * @internal
-     */
-    removeDebugBboxForArea( id: number )
-    {
-        this.bbox_target_area_map.delete( id );
-    }
-
-    /**
-     * ポイント境界箱を削除する
-     *
-     * @param id 追加時に返却された境界箱id
-     * @internal
-     */
-    removeDebugBboxForPoint( id: number )
-    {
-        this.bbox_target_point_map.delete( id );
-    }
-
-
-
-    /**
-     * 全てのFlakeの境界箱を削除する
+     * 装着中のデバッグ表示プラグイン
      *
      * @internal
      */
-    removeAllDebugBboxes()
+    get debug_plugin(): GlobeDebugPlugin | undefined
     {
-        this.bbox_target_area_map.clear();
-        this.bbox_target_point_map.clear();
+        return this._debug_plugin;
     }
 }
 
 
 /**
- * [[Globe]] の生成オプションの型
+ * {@link Globe} の生成オプションの型
  *
- * @see [[Globe.constructor]]
+ * @see {@link Globe.constructor}
  */
 export interface Option {
 
     /**
      * 極地情報
      *
-     * @defaultValue [[Viewer.PoleOption]] の既定値
+     * @defaultValue {@link Viewer.PoleOption} の既定値
      */
-    pole_info?: PoleInfo;
+    pole_info?: ViewerDefs.PoleInfo;
 
 }
 
@@ -591,7 +696,7 @@ class Belt {
 
     public readonly glenv: GLEnv;
 
-    public dem_provider!: DemProvider; // init 後に確定する
+    public dem_layer!: DemLayer; // init 後に確定する
 
     public readonly belt_y: number;
 
@@ -625,21 +730,11 @@ class Belt {
 
     private _num_touch_meshes: number;
 
-    private _max_dem_requesteds: number;
-
-    private _num_dem_requesteds: number;
-
     private _frame_counter: number;
 
-    private _root_flake!: Globe.Flake;
-
-    private _avg_height!: AvgHeightMaps;
+    private readonly _root_flake: Globe.Flake;
 
     private _root_cancel_id: AbortController | undefined;
-
-    /** @internal */
-    private _debug_pick_info?: Globe.DebugPickInfo;
-
 
     /**
      * @param globe  - 親 Globe インスタンス
@@ -651,6 +746,7 @@ class Belt {
         this.globe  = globe;
         this.glenv  = globe.glenv;
         this.belt_y = belt_y;
+        this._root_flake = new Flake( this, 0, 0, belt_y );
 
         this._status = Globe.Status.NOT_READY;
         this._dem_area_updated = new UpdatedTileArea();
@@ -660,7 +756,7 @@ class Belt {
 
         this._flake_reduce_thresh = 1.5;  // Flake 削減比率閾値
         this._flake_reduce_factor = 1.2;  // Flake 削減比率係数
-        this._num_cache_flakes    = 0;    // キャッシュ内の Flake 数 (_root_flake と子孫の数)
+        this._num_cache_flakes    = 1;    // キャッシュ内の Flake 数 (_root_flake と子孫の数)
         this._num_touch_flakes    = 0;    // 現行フレームでのアクセス Flake 数
 
         this._mesh_reduce_lower  = 300;   // Mesh 削減下限値
@@ -669,9 +765,6 @@ class Belt {
         this._num_cache_meshes   = 0;     // キャッシュ内の Mesh 数
         this._num_touch_meshes   = 0;     // 現行フレームでのアクセス Mesh 数
 
-        this._max_dem_requesteds = 10;    // 最大 REQUESTED 数
-        this._num_dem_requesteds = 0;     // 現在の REQUESTED 状態の数
-
         this._frame_counter = 0;  // 現行フレーム番号
 
         this._root_cancel_id = undefined;
@@ -679,19 +772,7 @@ class Belt {
 
 
     async init() {
-
-        if ( this.belt_y > 0 )
-            this.dem_provider = this.globe.spole_provider;
-        else if ( this.belt_y < 0 )
-            this.dem_provider = this.globe.npole_provider;
-        else
-            this.dem_provider = this.globe.dem_provider;
-
-        await this.dem_provider.init();
-        this.rho = this.dem_provider.getInfo().resolution_power;
-        this.dem_zbias = GeoMath.LOG2PI - this.rho + 1;  // b = log2(π) - ρ + 1
-
-        await this._requestRoot();
+        await this._setupRoot();
     }
 
 
@@ -724,7 +805,6 @@ class Belt {
             this._root_cancel_id = undefined;
         }
 
-        cfa_assert( this._num_dem_requesteds == 0 );
     }
 
     /**
@@ -790,36 +870,6 @@ class Belt {
         ++this._num_touch_meshes;
     }
 
-    /** num_dem_requesteds を増加 */
-    increment_dem_requesteds(): void
-    {
-        ++this._num_dem_requesteds;
-    }
-
-    /** num_dem_requesteds を減少 */
-    decrement_dem_requesteds(): void
-    {
-        --this._num_dem_requesteds;
-    }
-
-    /** DEM のリクエスト数が最大に達しているか？ */
-    is_reached_limit_dem_request(): boolean
-    {
-        return this._num_dem_requesteds >= this._max_dem_requesteds;
-    }
-
-    /** @internal */
-    get avg_height(): AvgHeightMaps
-    {
-        return this._avg_height;
-    }
-
-    /** @internal */
-    get debug_pick_info(): Globe.DebugPickInfo | undefined
-    {
-        return this._debug_pick_info;
-    }
-
     /**
      * エンティティ情報を更新
      *
@@ -874,43 +924,38 @@ class Belt {
      * リクエスト待ちの DEM タイルの個数を取得
      *
      * @return  リクエスト待ちの DEM タイルの個数
+     * @internal
      */
-    getNumDemWaitingRequests(): number
+    getNumRequested(): number
     {
-        return this._num_dem_requesteds;
+        return this.globe.dem_layers.getNumRequested();
     }
 
 
     /**
-     * 詳細は [[Globe.findHighestAccuracy]] を参照
+     * 詳細は {@link Globe.findHighestAccuracy} を参照
      */
-    findHighestAccuracy( xt: number, yt: number ): DemBinary | null
+    findHighestAccuracy( xt: number, yt: number, touch: boolean, limit_level: number ): Globe.Flake | null
     {
-        var flake = this._root_flake;
+        let flake = this._root_flake;
         if ( !flake ) {
             // まだ基底タイルが読み込まれていない
             return null;
         }
 
-        var      size = 2;  // 2^(flake.z + 1)
-        var        xf = size * xt;
-        var        yf = size * yt;
-        var dem_flake = flake;  // DEM を持った地表断片
+        let      size = 2;  // 2^(flake.z + 1)
+        let        xf = size * xt;
+        let        yf = size * yt;
+        for ( let lv = 0; ; ++lv ) {
+            const     u = GeoMath.clamp( Math.floor( xf ), 0, size - 1 ) % 2;
+            const     v = GeoMath.clamp( Math.floor( yf ), 0, size - 1 ) % 2;
+            const child = flake.children[u + 2*v];
 
-        for (;;) {
-            var     u = GeoMath.clamp( Math.floor( xf ), 0, size - 1 ) % 2;
-            var     v = GeoMath.clamp( Math.floor( yf ), 0, size - 1 ) % 2;
-            var child = flake.children[u + 2*v];
+            if ( touch ) flake.touch();
 
-            flake.touch();
-
-            if ( !child ) {
+            if ( !child || lv === limit_level ) {
                 // これ以上のレベルは存在しない
                 break;
-            }
-            else if ( flake.isDemState( DemState.LOADED ) ) {
-                // より正確度が高い DEM を持つ地表断片に更新
-                dem_flake = flake;
             }
 
             flake = child;
@@ -919,137 +964,22 @@ class Belt {
             yf   *= 2;
         }
 
-        dem_flake.requestHighestAccuracy( xt, yt );
-
-        return dem_flake.getDemBinary();
+        return flake;
     }
 
-    /**
-     * 詳細は [[Globe.getExistingElevations]] を参照
-     */
-    getExistingElevations( num_points: number, src_array: number[], src_offset: number, src_stride: number, dst_array: number[], dst_offset: number, dst_stride: number ): number[]
-    {
-        var dPI = 2 * Math.PI;
-        var demSize = 1 << this.rho;  // 2^ρ
-
-        var src_index = src_offset;
-        var dst_index = dst_offset;
-
-        for ( var i = 0; i < num_points; ++i ) {
-            // 経緯度 (Degrees)
-            var lon = src_array[src_index];
-            var lat = src_array[src_index + 1];
-
-            // 正規化経緯度 (Degrees)
-            var _lon = lon + 180 * Math.floor( (90 - lat) / 360 + Math.floor( (90 + lat) / 360 ) );
-            var nlon = _lon - 360 - 360 * Math.floor( (_lon - 180) / 360 );               // 正規化経度 [-180,180)
-            var nlat = 90 - Math.abs( 90 - lat + 360 * Math.floor( (90 + lat) / 360 ) );  // 正規化緯度 [-90,90]
-
-            // 単位球メルカトル座標
-            var xm = nlon * GeoMath.DEGREE;
-            var ym = GeoMath.invGudermannian( nlat * GeoMath.DEGREE );
-
-            // 基底タイル座標 (左上(0, 0)、右下(1, 1))
-            var xt = xm / dPI + 0.5;
-            var yt = 0.5 - ym / dPI;
-
-            if ( yt >= 0 && yt <= 1 ) {
-                // 通常範囲のとき
-                const dem = this._findHighestAccuracy2( xt, yt );
-                if ( dem ) {
-                    const pow = Math.pow( 2, dem.z );  // 2^ze
-                    const  uf = demSize * (pow * xt - dem.x);
-                    const  vf = demSize * (pow * yt - dem.y);
-                    const  ui = GeoMath.clamp( Math.floor( uf ), 0, demSize - 1 );
-                    const  vi = GeoMath.clamp( Math.floor( vf ), 0, demSize - 1 );
-
-                    const heights = dem.getHeights( ui, vi );
-                    const h00 = heights[0];
-                    const h10 = heights[1];
-                    const h01 = heights[2];
-                    const h11 = heights[3];
-
-                    // 標高を補間
-                    const s = uf - ui;
-                    const t = vf - vi;
-                    dst_array[dst_index] = ( h00 * ( 1 - s ) + h10 * s ) * ( 1 - t ) + ( h01 * ( 1 - s ) + h11 * s ) * t;
-                }
-                else {
-                    // まだ標高を取得することができない
-                    dst_array[dst_index] = 0;
-                }
-            }
-            else {
-                // 緯度が Web メルカトルの範囲外 (極に近い)
-                dst_array[dst_index] = 0;
-            }
-
-            src_index += src_stride;
-            dst_index += dst_stride;
-        }
-
-        return dst_array;
-    }
-
-    /**
-     * 正確度が最も高い DEM タイルデータを検索
-     *
-     * 基底タイル座標 (左上(0, 0)、右下(1, 1)) [xt, yt] の標高データを取得することができる、
-     * 正確度が最も高い DEM タイルデータを検索する。
-     *
-     * @param xt - X 座標 (基底タイル座標系)
-     * @param yt - Y 座標 (基底タイル座標系)
-     *
-     * @returns  DEM タイルデータ (存在しなければ null)
-     */
-    private _findHighestAccuracy2( xt: number, yt: number ): DemBinary | null
-    {
-        var flake = this._root_flake;
-        if ( !flake  ) {
-            // まだ基底タイルが読み込まれていない
-            return null;
-        }
-
-        var      size = 2;  // 2^(flake.z + 1)
-        var        xf = size * xt;
-        var        yf = size * yt;
-        var dem_flake = flake;  // DEM を持った地表断片
-
-        for (;;) {
-            var     u = GeoMath.clamp( Math.floor( xf ), 0, size - 1 ) % 2;
-            var     v = GeoMath.clamp( Math.floor( yf ), 0, size - 1 ) % 2;
-            var child = flake.children[u + 2*v];
-
-            if ( !child ) {
-                // これ以上のレベルは存在しない
-                break;
-            }
-            else if ( flake.isDemState( DemState.LOADED ) ) {
-                // より正確度が高い DEM を持つ地表断片に更新
-                dem_flake = flake;
-            }
-
-            flake = child;
-            size *= 2;
-            xf   *= 2;
-            yf   *= 2;
-        }
-
-        return dem_flake.getDemBinary();
-    }
 
     /**
      * フレームの最後の処理
      */
     endFrame(): void
     {
-        var max_touch_flakes = this._hist_stats.getMaxValue( this._num_touch_flakes );
+        const max_touch_flakes = this._hist_stats.getMaxValue( this._num_touch_flakes );
         if ( this._num_cache_flakes > this._flake_reduce_thresh * max_touch_flakes ) {
             this._reduceFlakes( max_touch_flakes );
         }
 
         if ( this._num_cache_meshes > this._mesh_reduce_lower &&
-             this._num_cache_meshes > this._mesh_reduce_thresh * this._num_touch_meshes ) {
+            this._num_cache_meshes > this._mesh_reduce_thresh * this._num_touch_meshes ) {
             this._reduceMeshes();
         }
 
@@ -1063,32 +993,79 @@ class Belt {
     /**
      * _root_flake, _avg_height, _status を設定するためのリクエスト
      */
-    private async _requestRoot(): Promise<void>
+    private async _setupRoot(): Promise<void>
     {
-        const z = 0;
-        const x = 0;
-        const y = this.belt_y;
-
-        const abortController = new AbortController();
-        this._root_cancel_id = abortController;
-
-        ++this._num_dem_requesteds;
         try {
-            const data = await this.dem_provider.requestTile( z, x, y, { signal: abortController.signal } );
-            const dem = new DemBinary( z, x, y, this.rho, data );
-            this._avg_height = dem.newAvgHeightMaps();
-            this._root_flake = new Flake( null, z, x, y );
-            this._root_flake.setupRoot( this, dem );
+            const { binary_manager } = this._root_flake;
+            const dem_layer = binary_manager.getDemLayer( DemLayerCollection.BASE_ID );
+            await dem_layer.init();
+            this.rho = dem_layer.getResolutionPower();
+            this.dem_zbias = GeoMath.LOG2PI - this.rho + 1;  // b = log2(π) - ρ + 1
+            await this._loadRootFlake( DemLayerCollection.BASE_ID );
             this._status = Globe.Status.READY;
-            this._dem_area_updated.addTileArea( dem );
-            this.globe.updateStatus( this._status );
+            // @ts-ignore
+            this._root_flake._createBbox();
+            this.globe.updateStatus( this._status, null );
         }
         catch ( err ) {
             this._status = Globe.Status.FAILED;
+            this.globe.updateStatus( this._status, err );
+        }
+    }
+
+
+    /**
+     * @internal
+     */
+    async addLayer( layer_id: number ): Promise<void>
+    {
+        cfa_assert( this.belt_y === 0 );
+        try {
+            await this.globe.init_promise;
+            await this._loadRootFlake( layer_id );
+        }
+        catch ( err ) { // データ取得に失敗
+            this._root_flake.binary_manager.removeDemBinaryLayerFromList( layer_id );
+            throw err;
+        }
+    }
+
+
+    private async _loadRootFlake( layer_id: number ): Promise<DemLayer>
+    {
+        const { z, x, y, binary_manager } = this._root_flake;
+
+        const dem_layer = binary_manager.getDemLayer( layer_id );
+        try {
+            await dem_layer.init();
+            const version = dem_layer.getVersion();
+            if ( !DemBinary.SUPPORTED_DEM_VERSIONS.includes( version.major ) ) {
+                throw new Error( `This DEM format version is not supported: ${version.major}.${version.minor}` );
+            }
+            const abortController = new AbortController();
+            this._root_cancel_id = abortController;
+            dem_layer.increment_num_requested();
+            const data = await dem_layer.provider.requestTile( z, x, y, { signal: abortController.signal } );
+            if ( dem_layer.isDisposed() ) {
+                // リクエスト中に削除
+                throw new Error( "disposed" );
+            }
+            const bin = new DemBinary( z, x, y, dem_layer.getResolutionPower(), data, dem_layer.containsNaN(), version );
+            dem_layer.avg_height = bin.newAvgHeightMaps();
+            binary_manager.setupRootBinaryLayer( layer_id, bin );
+            dem_layer.root_status = DemLayer.RootState.READY;
+            this._root_flake.onChangeDemLayerVisibility();
+        }
+        catch ( err ) {
+            dem_layer.root_status = DemLayer.RootState.FAILED;
+            throw err;
+        }
+        finally {
+            dem_layer.decrement_num_requested();
+            this._root_cancel_id = undefined;
         }
 
-        this._root_cancel_id = undefined;
-        --this._num_dem_requesteds;
+        return dem_layer;
     }
 
 
@@ -1117,35 +1094,19 @@ class Belt {
         // assert: this._num_cache_meshes == num_cache_meshes
     }
 
-
-    /** @internal */
-    public setupDebugPickInfo(): void {
-        DEBUG: {
-            this._debug_pick_info = {
-                trace: [] as Globe.Flake[],
-                quads: [] as [Vector3, Vector3, Vector3, Vector3][],
-            };
-        }
-    }
-
-    /** @internal */
-    public popDebugPickInfo(): Globe.DebugPickInfo | undefined {
-        if ( !this._debug_pick_info ) return undefined;
-        const debug_pick_info = this._debug_pick_info;
-        this._debug_pick_info = undefined;
-        return debug_pick_info;
-    }
-
 }
 
 
+/**
+ * @internal
+ */
 namespace Globe {
 
 
 /**
  * Globe 状態の列挙型
  *
- * @see [[Globe.status]]
+ * @see {@link Globe.status}
  */
 export const enum Status {
 
@@ -1177,23 +1138,12 @@ export class Flake implements Area {
     readonly x: number;
     readonly y: number;
 
-    private _parent: Flake | null;
+    private readonly _parent: Flake | null;
 
     readonly children: [Flake | null, Flake | null, Flake | null, Flake | null];
 
     /** @internal */
-    public belt!: Belt;
-
-    /**
-     * DEM バイナリ、または取り消しオブジェクト
-     *
-     * - `_dem_state === DemState.LOADED` のとき:     `DemBinary` インスタンス
-     * - `_dem_state === DemState.REQUESTED` のとき:  取り消しオブジェクト (`unknown` 型)
-     * - それ以外のとき:                              `null`
-     */
-    private _dem_data: DemBinary | AbortController | null;
-
-    private _dem_state: DemState;
+    public readonly belt: Belt;
 
     /** エンティティ辞書 */
     private _entity_map: Map<Entity.FlakePrimitiveProducer, boolean> | null;
@@ -1202,32 +1152,20 @@ export class Flake implements Area {
 
     private _style_flake: StyleFlake | null;
 
-    /**
-     * 標高代表値
-     *
-     * 前回の Za (DemBinary) だだし、標高代表が決定しているときは
-     * `this` である。
-     *
-     * 初期状態は `null` である。
-     */
-    private _prev_Za_dem: DemBinary | Flake | null;
-
-    /**
-     * 標高代表値
-     *
-     * 前回の Zr (DemBinary) である。
-     *
-     * 初期状態は `null` である。
-     */
-    private _prev_Zr_dem: DemBinary | null;
-
     private _base_height: number;
 
-    private _height_min: number;
+    private _height_dem_min: number;
 
-    private _height_max: number;
+    private _height_dem_max: number;
 
-    private _dem_zlimit: number;
+    private _height_entity_min?: number;
+
+    private _height_entity_max?: number;
+
+    private _entity_zlevel_range?: { min: number, max: number };
+
+    private _quad_unit_vectors: Quad<Vector3>;
+    private _center_unit_vector: Vector3;
 
     private _gocs_x_min: number;
     private _gocs_x_max: number;
@@ -1236,34 +1174,44 @@ export class Flake implements Area {
     private _gocs_z_min: number;
     private _gocs_z_max: number;
 
+    private _geo_min: Quad<Vector3>;
+    private _geo_max: Quad<Vector3>;
+
+    private _geo_bbox_planes:[ Vector4, Vector4, Vector4, Vector4, Vector4, Vector4 ]; // top, bottom, left, right, front, back
+
     private _aframe: number;
 
+    readonly binary_manager: DemBinaryManager;
 
-    constructor( parent: Flake | null, z: number, x: number, y: number )
+    private _bbox_changed: boolean;
+
+    public mask: { texture: GpuTexture | null, isDirty: boolean, isCommonData?: boolean } | null = null;
+
+
+    constructor( parent: Flake | Belt, z: number, x: number, y: number )
     {
         // 地表領域
         this.z = z;
         this.x = x;
         this.y = y;
 
-        // Flake 階層
-        this._parent  = parent;
         this.children = [null, null, null, null];
 
         // 起源 Globe
-        if ( parent ) {
+        if ( parent instanceof Flake ) {
+            this._parent = parent;
             this.belt = parent.belt;
+            this._entity_map = null;
         }
         else {
-            // this.belt は setupRoot() で設定
+            this._parent = null;
+            this.belt = parent;
+            this._entity_map = new Map();
         }
 
-        // DEM データ
-        this._dem_data  = null;
-        this._dem_state = DemState.NONE;
+        this.binary_manager = new DemBinaryManager( this );
 
-        // エンティティ辞書
-        this._entity_map = null;
+        this._bbox_changed = false;
 
         // MeshNode
         this._meshes = [];
@@ -1271,14 +1219,14 @@ export class Flake implements Area {
         // ベクトルタイル
         this._style_flake = null;
 
-        // 標高代表値
-        this._prev_Za_dem = null;
-        this._prev_Zr_dem = null;
-
         this._base_height = 0;     // 平均標高 (h~)
-        this._height_min  = 0;     // 最小標高 (h⇓)
-        this._height_max  = 0;     // 最大標高 (h⇑)
-        this._dem_zlimit  = 0;     // メッシュ生成時の DEM Z レベル上限 (Zb)
+        this._height_dem_min = 0;  // 最小標高 (h⇓)
+        this._height_dem_max = 0;  // 最大標高 (h⇑)
+        this._height_entity_min = undefined;
+        this._height_entity_max = undefined;
+
+        this._quad_unit_vectors = Flake._getQuadUnitVectors( this, [ GeoMath.createVector3(), GeoMath.createVector3(), GeoMath.createVector3(), GeoMath.createVector3() ] );
+        this._center_unit_vector = Flake._getCenterUnitVector( this, GeoMath.createVector3() );
 
         // 境界箱 (AABB)
         this._gocs_x_min = 0;
@@ -1287,6 +1235,20 @@ export class Flake implements Area {
         this._gocs_y_max = 0;
         this._gocs_z_min = 0;
         this._gocs_z_max = 0;
+
+        // 境界箱 (Geo)
+        this._geo_min = [ GeoMath.createVector3(), GeoMath.createVector3(), GeoMath.createVector3(), GeoMath.createVector3() ];
+        this._geo_max = [ GeoMath.createVector3(), GeoMath.createVector3(), GeoMath.createVector3(), GeoMath.createVector3() ];
+        this._geo_bbox_planes = [
+            GeoMath.createVector4(),
+            GeoMath.createVector4(),
+            GeoMath.createVector4(),
+            GeoMath.createVector4(),
+            GeoMath.createVector4(),
+            GeoMath.createVector4()
+        ];
+
+        this._bbox_changed = true;
 
         // キャッシュ管理
         this._aframe = -1;
@@ -1311,26 +1273,46 @@ export class Flake implements Area {
         return [ this._gocs_x_max, this._gocs_y_max, this._gocs_z_max ];
     }
 
-
     /**
-     * DemBinary インスタンスを取得する。
+     * GOCS 境界箱の中心と半分寸法を書き込む
      *
-     * DEM 状態は DemState.LOADED であること。
+     * 影キャスタのカスケード錐台カリングなど、毎フレーム多数の断片を
+     * 割当なしで判定したい呼び出し用。`dst[offset+0..2]` に中心 xyz、
+     * `dst[offset+3..5]` に半分寸法 xyz を書き込む。
+     *
+     * @internal
      */
-    getDemBinary(): DemBinary
+    getGocsBoundsCenterExtent( dst: Float64Array, offset: number ): void
     {
-        cfa_assert( this._dem_state === DemState.LOADED );
-        cfa_assert( this._dem_data instanceof DemBinary );
+        dst[offset    ] = 0.5 * ( this._gocs_x_min + this._gocs_x_max );
+        dst[offset + 1] = 0.5 * ( this._gocs_y_min + this._gocs_y_max );
+        dst[offset + 2] = 0.5 * ( this._gocs_z_min + this._gocs_z_max );
+        dst[offset + 3] = 0.5 * ( this._gocs_x_max - this._gocs_x_min );
+        dst[offset + 4] = 0.5 * ( this._gocs_y_max - this._gocs_y_min );
+        dst[offset + 5] = 0.5 * ( this._gocs_z_max - this._gocs_z_min );
+    }
 
-        return this._dem_data;
+    get geo_bbox_min(): Quad<Vector3>
+    {
+        return this._geo_min;
+    }
+
+    get geo_bbox_max(): Quad<Vector3>
+    {
+        return this._geo_max;
     }
 
     /**
-     * DEM 状態が `state` であるかどうかを確認する。
+     * @internal
      */
-    isDemState( state: DemState ): boolean
+    get center_unit_vector(): Vector3
     {
-        return this._dem_state === state;
+        return this._center_unit_vector;
+    }
+
+    get parent(): Flake | null
+    {
+        return this._parent;
     }
 
     /**
@@ -1346,7 +1328,12 @@ export class Flake implements Area {
      */
     get height_min(): number
     {
-        return this._height_min;
+        if ( this._height_entity_min && this._height_entity_min < this._height_dem_min ) {
+            return this._height_entity_min;
+        }
+        else {
+            return this._height_dem_min;
+        }
     }
 
     /**
@@ -1354,21 +1341,25 @@ export class Flake implements Area {
      */
     get height_max(): number
     {
-        return this._height_max;
+        if ( this._height_entity_max && this._height_entity_max > this._height_dem_max ) {
+            return this._height_entity_max;
+        }
+        else {
+            return this._height_dem_max;
+        }
     }
 
+
+
     /**
-     * 基底 Flake 専用の設定
-     * @internal
+     * Flake中央における鉛直上向ベクトルを取得する
+     * @param buf 値を格納するバッファ
+     * @return Flake中央における鉛直上向ベクトル
      */
-    setupRoot( belt: Belt, dem: DemBinary ): void
+    getUpperDirection( buf: Vector3 ): Vector3
     {
-        this.belt       = belt;
-        this._dem_data  = dem;
-        this._dem_state = DemState.LOADED;
-        this._entity_map = new Map();
-        this._estimate();
-        belt.increment_cache_flakes();
+        const pos = AreaUtil.getCenter( this, buf );
+        return GeoMath.normalize3( pos, buf );
     }
 
     /**
@@ -1388,7 +1379,14 @@ export class Flake implements Area {
             this.children[index] = child;
         }
 
-        child._estimate();
+        const updated = (
+            child.binary_manager.estimate() ||
+            child._estimateFromEntity()
+        );
+        if ( updated || child._bbox_changed ) {
+            child._bbox_changed = false;
+            child._createBbox();
+        }
         child.touch();
         return child;
     }
@@ -1398,7 +1396,7 @@ export class Flake implements Area {
      *
      * @param lod  地表詳細レベル (LOD)
      */
-    getRenderObject( lod: number, requireBboxMesh: boolean ): FlakeRenderObject
+    getRenderObject( lod: number ): FlakeRenderObject
     {
         var η = Math.pow( 2, -lod ) * Flake.ε;  // 2^-lod ε
 
@@ -1422,7 +1420,7 @@ export class Flake implements Area {
         var node = this._getMeshNode( lod, cu, cv );
         node.touch();
 
-        return node.getRenderObject( requireBboxMesh );
+        return node.getRenderObject();
     }
 
     /**
@@ -1446,12 +1444,18 @@ export class Flake implements Area {
     addEntityProducer( producer: Entity.FlakePrimitiveProducer ): void
     {
         cfa_assert( this._entity_map !== null );
+        if ( this.mask ) {
+            this.mask.isDirty = true;
+        }
 
         switch ( producer.getAreaStatus( this ) ) {
 
         case Entity.AreaStatus.PARTIAL: {
             // エントリに producer を追加
             this._entity_map.set( producer, false );
+
+            // 標高代表値を計算
+            this._estimateFromEntity();
 
             // this の子孫も同様の処理
             for ( let child of this.children ) {
@@ -1483,9 +1487,15 @@ export class Flake implements Area {
     private _addEntityFullProducer( producer: Entity.FlakePrimitiveProducer ): void
     {
         cfa_assert( this._entity_map !== null );
+        if ( this.mask ) {
+            this.mask.isDirty = true;
+        }
 
         // エントリに producer を追加
         this._entity_map.set( producer, true );
+
+        // 標高代表値を計算
+        this._estimateFromEntity();
 
         // this の子孫も同様の処理
         for ( let child of this.children ) {
@@ -1513,9 +1523,15 @@ export class Flake implements Area {
             // もともと producer は this と this の子孫に存在しない
             return;
         }
+        if ( this.mask ) {
+            this.mask.isDirty = true;
+        }
 
         // エントリから producer を削除
         this._entity_map.delete( producer );
+
+        // 標高代表値を計算
+        this._estimateFromEntity();
 
         // this に producer に対応するメッシュが存在すれば削除
         this._removeEntityMeshes( producer );
@@ -1544,6 +1560,27 @@ export class Flake implements Area {
 
 
     /**
+     * thisを所持するflakeより子孫Flakeにレイヤー情報の変更を伝える
+     */
+    onChangeDemLayerVisibility(): void
+    {
+        this.onChangeBbox();
+        for ( let i = 0; i < 4; ++i ) {
+            const child = this.children[i];
+            if ( child ) {
+                child.onChangeDemLayerVisibility();
+            }
+        }
+    }
+
+
+    onChangeBbox()
+    {
+        this._bbox_changed = true;
+    }
+
+
+    /**
      * 地表断片とレイの交点までの距離を検索
      *
      * 地表断片 this と線分 (ray.position を始点とし、そこから ray.direction 方向に limit 距離未満にある点) との交点の中で、始点から最も近い交点までの距離を返す。
@@ -1554,44 +1591,68 @@ export class Flake implements Area {
      *
      * @param  ray    ray.position を始点として ray.direction 方向に伸びる半直線
      * @param  limit  この距離までの交点を検索
+     * @param  both_sides  表面、裏面両方の交差判定を行うか
      * @return ray.position から交点までの距離、ただし交差しなかったときは limit
      */
-    findRayDistance( ray: Ray, limit: number ): number
+    findRayDistance( ray: Ray, limit: number, both_sides: boolean = false ): number
     {
-        DEBUG: {
-            if ( this.belt.debug_pick_info ) {
-                this.belt.debug_pick_info.trace.push( this );
-            }
+        const isInvisible = !( this.z > 1 ?
+            this._hasIntersectionWithGeoBbox( ray, limit ):
+            this._hasIntersectionWithGocsBbox( ray, limit )
+        );
+
+        if ( isInvisible ) {
+            return limit;
         }
 
-        let dem_flake: Flake;
-        for ( dem_flake = this; dem_flake._dem_state !== DemState.LOADED; ) {
-            // root_flake は DemState.LOADED なので dem_flake は
-            // root_flake ではない -> 親が存在
+        const ids = this.binary_manager.getVisibleLayerIds();
+        // eslint-disable-next-line consistent-this
+        let dem_flake: Flake = this;
+        FIND_DEM_FLAKE: while ( true ) {
+            for ( let i = ids.length - 1; i > -1; i-- ) {
+                const binary_layer = dem_flake.binary_manager.newBinaryLayer( ids[i] );
+                if ( binary_layer.isLoaded() ) {
+                    const data = binary_layer.data as DemBinary;
+                    if ( data.nan_state !== NanState.ALL_NAN ) {
+                        break FIND_DEM_FLAKE;
+                    }
+                }
+            }
+
+            // At least base layer of the root flake must be loaded.
             cfa_assert( dem_flake._parent !== null );
 
             dem_flake = dem_flake._parent;
         }
 
         if ( this.z - dem_flake.z === this.belt.rho ) {
-            return this._findQuadRayDistance( ray, limit, dem_flake );
-        }
-        else if ( this._cullForRayDistance( ray, limit ) ) {
-            return limit;
+            return this._findQuadRayDistance( ray, limit, dem_flake, both_sides );
         }
         else {
             let dmin = limit;
             for ( let v = 0; v < 2; ++ v ) {
                 for ( let u = 0; u < 2; ++ u ) {
-                    dmin = this.newChild( u, v ).findRayDistance( ray, dmin );
+                    dmin = this.newChild( u, v ).findRayDistance( ray, dmin, both_sides );
                 }
             }
             return dmin;
         }
     }
 
+
     /**
-     * [[StyleFlake]] インスタンスを用意する。
+     * DemSampler を生成する
+     * @returns DemSampler
+     */
+    private _newDemSampler(): DemSampler
+    {
+        const dem_binaries = this.binary_manager.getNearestDemBinaries();
+        return new DemSamplerMixer( dem_binaries.map( dem_binary => dem_binary.newSampler( this.z, DemSampler.CoordinateSystem.MERCATOR ) ) );
+    }
+
+
+    /**
+     * {@link StyleFlake} インスタンスを用意する。
      *
      * 対応する DEM データが存在しないときは `null` を返し、必要なら
      * DEM データをリクエストする。
@@ -1606,28 +1667,29 @@ export class Flake implements Area {
         // 直近の非 DemState.NONE の Flake インスタンスを検索
         let near_flake: Flake = this;
 
-        while ( near_flake._dem_state === DemState.NONE ) {
+        while ( near_flake.binary_manager.getBaseBinaryLayer().state === DemState.NONE ) {
             // root_flake は常に DemState.LOADED なので、ここで
             // near_flake は root_flake ではない -> 親が存在する
             cfa_assert( near_flake._parent !== null );
             near_flake = near_flake._parent;
         }
 
-        if ( near_flake._dem_state === DemState.FAILED ||
-             near_flake._dem_state === DemState.REQUESTED ) {
+        const near_layer = near_flake.binary_manager.getBaseBinaryLayer();
+        if ( near_layer.state === DemState.FAILED ||
+             near_layer.state === DemState.REQUESTED ) {
             // - DemState.FAILED のときは諦めて null を返す
             // - DemState.REQUESTED のときは一旦 null を返し、そのタイ
             //   ルを取得してから改めて判断する
             return null;
         }
 
-        cfa_assert( near_flake._dem_state === DemState.LOADED );
-        const near_dem = near_flake.getDemBinary();
+        cfa_assert( near_layer.state === DemState.LOADED );
+        const near_dem = near_layer.data as DemBinary;
 
         if ( near_dem.z === this.z ) {
             // near_dem は自身に完全に一致するので
             cfa_assert( near_flake === this );
-            this._style_flake = new StyleFlake( style_manager, near_dem );
+            this._style_flake = new StyleFlake( style_manager, this._newDemSampler() );
         }
         else {
             cfa_assert( near_flake !== this );
@@ -1637,7 +1699,7 @@ export class Flake implements Area {
             if ( qlevel > 0 ) {
                 // near_dem より相応しい DEM データがプロバイダに存在
                 // するのでリクエスト
-                this._requestAncestorDemTile( Math.min( near_dem.z + qlevel, this.z ) );
+                this.binary_manager.requestBaseDemTile( Math.min( near_dem.z + qlevel, this.z ) );
 
                 // 一旦 null を返し、リクエストしたタイルを取得してか
                 // ら改めて判断する
@@ -1645,7 +1707,7 @@ export class Flake implements Area {
             }
             else {
                 // near_dem は自身に一致しないが、葉タイルなので使用する
-                this._style_flake = new StyleFlake( style_manager, near_dem );
+                this._style_flake = new StyleFlake( style_manager, near_flake._newDemSampler() );
             }
         }
 
@@ -1653,10 +1715,10 @@ export class Flake implements Area {
     }
 
     /**
-     * [[StyleFlake]] のリクエストを取り消してから、`StyleFlake` イン
+     * {@link StyleFlake} のリクエストを取り消してから、`StyleFlake` イン
      * スタンスを消去する。
      *
-     * [[StyleManager.__cancel]] または [[Globe.cancel]] から呼び出される。
+     * {@link StyleManager.__cancel} または {@link Globe.cancel} から呼び出される。
      */
     cancelStyleFlake(): void
     {
@@ -1714,16 +1776,12 @@ export class Flake implements Area {
                 break;
             }
         }
+
+        // @ts-ignore
         this._parent = null;
 
         // DEM リクエストの取り消し
-        if ( this._dem_state === DemState.REQUESTED ) {
-            const abortController = this._dem_data;
-            if ( abortController instanceof AbortController ) {
-                abortController.abort( "Flake disposed" );
-            }
-            belt.decrement_dem_requesteds();
-        }
+        this.binary_manager.dispose();
 
         // StyleFlake インスタンスの消去
         this.cancelStyleFlake();
@@ -1824,6 +1882,21 @@ export class Flake implements Area {
     }
 
     /**
+     * this と先祖のアクセスフレームを更新
+     *
+     * 先祖が追い出されると子孫も一緒に消えるので、描画が辿らない Flake を残したいときは
+     * 先祖まで触る。このフレームで触り済みの先祖に当たったら、そこから上も触り済み。
+     * @package
+     */
+    touchUpward(): void
+    {
+        const frame = this.belt.frame_counter;
+        for ( let flake: Flake | null = this; flake !== null && flake._aframe !== frame; flake = flake._parent ) {
+            flake.touch();
+        }
+    }
+
+    /**
      * メッシュノードを取得
      *
      * @param lod  地表詳細レベル (LOD)
@@ -1834,197 +1907,55 @@ export class Flake implements Area {
      */
     private _getMeshNode( lod: number, cu: number, cv: number ): MeshNode
     {
-        var   dem = this._getMeshDemBinary( lod );
-        var dpows = dem.getDivisionPowers( this, lod, cu, cv );
+        const { binaries, dpows, hash, is_all_leaf } = this.binary_manager.getDemBinarySet( lod, cu, cv );
 
         // キャッシュに存在すれば、それを返す
         const meshes = this._meshes;
         for ( const mesh of meshes ) {
-            if ( mesh.match( dem, dpows ) ) {
+            if ( mesh.match( hash ) ) {
                 return mesh;
             }
         }
 
         // キャッシュに存在しないので新規に生成
-        const node = new MeshNode( this, dem, dpows );
+        const node = new MeshNode( this, dpows, binaries, hash );
+
+        if ( this.z > 1 && is_all_leaf ) {
+            // FlakeMesh 生成時に計算した min_height, max_height, base_height を Bbox 値として利用する
+            this._base_height = node.base_mesh.base_height;
+            this._height_dem_min = node.base_mesh.height_min;
+            this._height_dem_max = node.base_mesh.height_max;
+            this._updateBoundingBox_N();
+            this._updateGeoBbox();
+        }
+
         meshes.unshift( node );  // 検索効率のため先頭に追加
         return node;
     }
 
-    /**
-     * メッシュ用の DEM バイナリを取得
-     * @param  lod        地表詳細レベル (LOD)
-     * @return DEM タイルデータ
-     */
-    private _getMeshDemBinary( lod: number ): DemBinary
-    {
-        var zDesired = GeoMath.clamp( Math.round( lod + this.belt.dem_zbias ),
-                                      0, this._dem_zlimit );
-
-        var dem = this._findNearestDemTile( zDesired );
-
-        // 上のレベルの DEM をリクエスト
-        if ( dem.z < zDesired ) {
-            var qlevel = dem.getQuadLevel( this.z, this.x, this.y );
-            if ( qlevel > 0 ) {
-                this._requestAncestorDemTile( Math.min( dem.z + qlevel, zDesired ) );
-            }
-        }
-
-        return dem;
-    }
 
     /**
-     * 先祖 DEM タイルデータを検索
-     *
-     * this の (レベルが zlimit またはそれ以下の) 祖先の中で、現在キャッ
-     * シュに存在する最大レベルの DEM タイルデータを検索する。
-     *
-     * @param zlimit - 先祖レベルの上限 (>= 0, int)
-     *
-     * @returns 先祖 DEM タイルデータ
-     */
-    private _findNearestDemTile( zlimit: number ): DemBinary
-    {
-        let flake: Flake = this;
-
-        // zlimit の地表断片を検索
-        const count = this.z - zlimit;
-        for ( let i = 0; i < count; ++i ) {
-            // count <= this.z なので、ここで flake は root_flake には
-            // ならない -> 親が存在する
-            cfa_assert( flake._parent !== null );
-
-            flake = flake._parent;
-        }
-
-        // 次の DemBinary を持つ地表断片を検索
-        while ( flake._dem_state !== DemState.LOADED ) {
-            // root_flake は常に DemState.LOADED なので、ここで flake
-            // root_flake ではない -> 親が存在する
-            cfa_assert( flake._parent !== null );
-
-            flake = flake._parent;
-        }
-
-        // 見つけた地表断片の DemBinary を返す
-
-        // DemState.LOADED のとき dem_data は DemBinary
-        cfa_assert( flake._dem_state === DemState.LOADED );
-        cfa_assert( flake._dem_data instanceof DemBinary );
-
-        return flake._dem_data;
-    }
-
-    /**
-     * 地表断片を包含する DEM タイルデータを要求
-     *
-     * this を包含または this と一致する、ズームレベル ze の DEM タイルをサーバーに要求する。
-     *
-     * ただしすでにキャッシュにその DEM タイルが存在、または REQUESTED 状態のときは要求しない。
-     *
-     * FAILED 状態かつ ze > 0 のときは、再帰的に ze - 1 を要求する。
-     *
-     * 要求が最大数に達しているときは無視する。
-     *
-     * @param ze - DEM ズームレベル (>= 0, int)
-     */
-    private _requestAncestorDemTile( ze: number ): void
-    {
-        const belt = this.belt;
-
-        if ( belt.is_reached_limit_dem_request() ) {
-            // 要求が最大数に達しているので受け入れない
-            return;
-        }
-
-        var flake: Flake = this;
-
-        // zlimit の地表断片を検索
-        var count = this.z - ze;
-        for ( var i = 0; i < count; ++i ) {
-            // count <= this.z なので、ここで flake は root_flake には
-            // ならない -> flake には親が存在
-            cfa_assert( flake._parent !== null );
-
-            flake = flake._parent;
-        }
-
-        while ( true ) {
-            var state = flake._dem_state;
-            if ( state === DemState.LOADED || state === DemState.REQUESTED ) {
-                // 要求する必要がない
-                break;
-            }
-            else if ( state === DemState.FAILED ) {
-                // 親でリトライ
-
-                // root_flake は常に DemState.LOADED なので、flake は
-                // root_flake ではない -> flake には親が存在
-                cfa_assert( flake._parent !== null );
-
-                flake = flake._parent;
-                continue;
-            }
-            else {
-                // DEM タイルデータを要求
-                // assert: state === DemState.NONE
-                var provider = belt.dem_provider;
-                const abortController = new AbortController();
-                flake._dem_data = abortController;
-
-                const request = provider.requestTile( flake.z, flake.x, flake.y, { signal: abortController.signal } );
-
-                flake._dem_state = DemState.REQUESTED;
-                belt.increment_dem_requesteds();
-
-                void ( async() => {
-                    try {
-                        const data = await request;
-                        if ( !flake._parent ) {
-                            // すでに破棄済みなので無視
-                            belt.decrement_dem_requesteds();
-                            return;
-                        }
-                        flake._dem_data  = new DemBinary( flake.z, flake.x, flake.y, belt.rho, data );
-                        flake._dem_state = DemState.LOADED;
-                        belt.dem_area_updated.addTileArea( flake );
-                    }
-                    catch(err) {
-                        flake._dem_data  = null;
-                        flake._dem_state = DemState.FAILED;
-                    }
-                    belt.decrement_dem_requesteds();
-                } )();
-
-                break;
-            }
-        }
-    }
-
-
-    /**
-     * カリングするか？
+     * 画面上のFlakeのBboxの表示状態を取得する。
      *
      * @param clip_planes - クリップ平面配列
-     *
-     * @returns 見えないとき `true`, 見えるまたは不明のとき `false`
      */
-    public isInvisible( clip_planes: Vector4[] ): boolean
+    public getGocsBboxVisibilityState( clip_planes: Vector4[] ): BboxVisibilityState
     {
-        var xmin = this._gocs_x_min;
-        var xmax = this._gocs_x_max;
-        var ymin = this._gocs_y_min;
-        var ymax = this._gocs_y_max;
-        var zmin = this._gocs_z_min;
-        var zmax = this._gocs_z_max;
+        const xmin = this._gocs_x_min;
+        const xmax = this._gocs_x_max;
+        const ymin = this._gocs_y_min;
+        const ymax = this._gocs_y_max;
+        const zmin = this._gocs_z_min;
+        const zmax = this._gocs_z_max;
 
-        for ( var i = 0; i < clip_planes.length; ++i ) {
-            var  p = clip_planes[i];
-            var px = p[0];
-            var py = p[1];
-            var pz = p[2];
-            var pw = p[3];
+        let fully_visible = true;
+
+        for ( let i = 0; i < clip_planes.length; ++i ) {
+            const  p = clip_planes[i];
+            const px = p[0];
+            const py = p[1];
+            const pz = p[2];
+            const pw = p[3];
 
             // 以下がすべて成り立つとボックス全体は平面の裏側にある
             //   px*xmin + py*ymin + pz*zmin + pw < 0
@@ -2036,22 +1967,193 @@ export class Flake implements Area {
             //   px*xmin + py*ymax + pz*zmax + pw < 0
             //   px*xmax + py*ymax + pz*zmax + pw < 0
 
-            var c0 =  px*xmin + py*ymin;
-            var c1 =  px*xmax + py*ymin;
-            var c2 =  px*xmin + py*ymax;
-            var c3 =  px*xmax + py*ymax;
-            var c4 = -pz*zmin - pw;
-            var c5 = -pz*zmax - pw;
+            const c0 =  px*xmin + py*ymin;
+            const c1 =  px*xmax + py*ymin;
+            const c2 =  px*xmin + py*ymax;
+            const c3 =  px*xmax + py*ymax;
+            const c4 = -pz*zmin - pw;
+            const c5 = -pz*zmax - pw;
 
             if ( c0 < c4 && c1 < c4 && c2 < c4 && c3 < c4 &&
                  c0 < c5 && c1 < c5 && c2 < c5 && c3 < c5 ) {
                 // ボックス全体が平面の裏側にあるので見えない
-                return true;
+                return BboxVisibilityState.INVISIBLE;
+            }
+            else if ( c0 >= c4 && c1 >= c4 && c2 >= c4 && c3 >= c4 &&
+                      c0 >= c5 && c1 >= c5 && c2 >= c5 && c3 >= c5 ) {
+                // ボックス全体が平面の表側にある
+            }
+            else {
+                // ボックスが平面の表側、裏側に跨っている
+                fully_visible = false;
             }
         }
 
-        return false;  // 見えている可能性がある
+        return fully_visible ? BboxVisibilityState.FULLY_VISIBLE : BboxVisibilityState.PARTIALLY_VISIBLE;
     }
+
+
+    /**
+     * 画面上のFlakeのBboxの表示状態を取得する。
+     *
+     * @param clip_planes - クリップ平面配列
+     */
+    public getGeoBboxVisibilityState( clip_planes: Vector4[] ): BboxVisibilityState
+    {
+        let min, max: Quad<Vector3>;
+
+        if ( this.z < 2 ) {
+            min = [
+                GeoMath.createVector3([ this._gocs_x_min, this._gocs_y_min, this._gocs_z_min ]),
+                GeoMath.createVector3([ this._gocs_x_max, this._gocs_y_min, this._gocs_z_min ]),
+                GeoMath.createVector3([ this._gocs_x_max, this._gocs_y_max, this._gocs_z_min ]),
+                GeoMath.createVector3([ this._gocs_x_min, this._gocs_y_max, this._gocs_z_min ])
+            ];
+            max = [
+                GeoMath.createVector3([ this._gocs_x_min, this._gocs_y_min, this._gocs_z_max ]),
+                GeoMath.createVector3([ this._gocs_x_max, this._gocs_y_min, this._gocs_z_max ]),
+                GeoMath.createVector3([ this._gocs_x_max, this._gocs_y_max, this._gocs_z_max ]),
+                GeoMath.createVector3([ this._gocs_x_min, this._gocs_y_max, this._gocs_z_max ])
+            ];
+        }
+        else {
+            min = this._geo_min;
+            max = this._geo_max;
+        }
+
+        let completely_in_view = true;
+
+        for ( let i = 1; i < clip_planes.length; ++i ) {
+            const [ px, py, pz, pw ] = clip_planes[i];
+            let bits = 0;
+            for ( let j=0; j<4; j++ ) {
+                if ( px * min[j][0] + py * min[j][1] + pz * min[j][2] + pw < 0 ) bits |= 1 << j;
+                if ( px * max[j][0] + py * max[j][1] + pz * max[j][2] + pw < 0 ) bits |= 1 << j + 4;
+            }
+            if ( bits === 0xff ) {
+                return BboxVisibilityState.INVISIBLE;
+            }
+            else if ( completely_in_view ) {
+                if ( bits !== 0x00 ) {
+                    completely_in_view = false;
+                }
+            }
+        }
+
+        return completely_in_view ? BboxVisibilityState.FULLY_VISIBLE : BboxVisibilityState.PARTIALLY_VISIBLE;
+    }
+
+
+    /**
+     * Flake 4隅の Gocs 位置を計算する
+     *
+     * @param heights 4隅の標高
+     */
+    getQuadGocsPositions( heights: Quad<number>, dst: Quad<Vector3> ): Quad<Vector3>
+    {
+        for ( let i = 0; i < 4; i++ ) {
+            const radius = GeoMath.EARTH_RADIUS + heights[i];
+            GeoMath.scale3( radius, this._quad_unit_vectors[i], dst[i] );
+        }
+        return dst;
+    }
+
+
+    /**
+     * Flake 4隅の Gocs 位置を計算する
+     *
+     * @param area 対象Area
+     * @param heights 4隅の標高
+     * @param dst 結果代入
+     */
+    private static _getQuadGocsPositions( area: Area, heights: Quad<number>, dst: Quad<Vector3> ) {
+        Flake._getQuadUnitVectors( area, dst );
+        for ( let i = 0; i < 4; i++ ) {
+            const radius = GeoMath.EARTH_RADIUS + heights[i];
+            GeoMath.scale3( radius, dst[i], dst[i] );
+        }
+        return dst;
+    }
+
+
+    private static _getGocsCenter( area: Area, height: number, dst: Vector3 ) {
+        Flake._getCenterUnitVector( area, dst );
+        return GeoMath.scale3( GeoMath.EARTH_RADIUS + height, dst, dst );
+    }
+
+
+    private static _getQuadUnitVectors( area: Area, dst: Quad<Vector3> ) {
+        const msize = Math.pow( 2, 1 - area.z ) * Math.PI;
+        const   mx0 = area.x * msize - Math.PI;
+        const   my0 = Math.PI - area.y * msize;
+
+        let index = 0;
+        for ( let iv = 0, my = my0; iv < 2; ++iv, my -= msize ) {
+            const ey    = Math.exp( my );
+            const ey2   = ey * ey;
+            const sinφ = (ey2 - 1) / (ey2 + 1);
+            const cosφ =   2 * ey  / (ey2 + 1);
+            for ( let iu = 0, mx = mx0; iu < 2; ++iu, mx += msize ) {
+                const sinλ = Math.sin( mx );
+                const cosλ = Math.cos( mx );
+
+                const pos = dst[index];
+                pos[0] = cosφ * cosλ;
+                pos[1] = cosφ * sinλ;
+                pos[2] = sinφ;
+
+                index++;
+            }
+        }
+
+        return dst;
+    }
+
+
+    private static _getCenterUnitVector( area: Area, dst: Vector3 ) {
+        const msize = Math.pow( 2, 1 - area.z ) * Math.PI;
+        const mx = (area.x + 0.5) * msize - Math.PI;
+        const my = Math.PI - (area.y + 0.5) * msize;
+
+        const ey = Math.exp( my );
+        const ey2 = ey * ey;
+        const sinφ = (ey2 - 1) / (ey2 + 1);
+        const cosφ =   2 * ey  / (ey2 + 1);
+
+        const sinλ = Math.sin( mx );
+        const cosλ = Math.cos( mx );
+
+        dst[0] = cosφ * cosλ;
+        dst[1] = cosφ * sinλ;
+        dst[2] = sinφ;
+        return dst;
+    }
+
+
+    /**
+     * 矢高の概算値を計算
+     *
+     * @internal
+     */
+    getSphericalHeightError(): number
+    {
+        if ( this.z === 0 ) return 2 * GeoMath.EARTH_RADIUS;
+        let value = Flake._max_spherical_height_error[this.z];
+        if ( value === undefined ) {
+            const area = {
+                z: this.z,
+                x: 1 << ( this.z - 1 ),
+                y: 1 << ( this.z - 1 ),
+            };
+            const [top_left, top_right, bottom_left, bottom_right] = Flake._getQuadGocsPositions( area, ZERO_HEIGHTS, VECTOR3_BUF );
+            const sum = GeoMath.add3( top_left, top_right, top_left ); // re-use top_left for the sum
+            GeoMath.add3( sum, bottom_left,  sum );
+            GeoMath.add3( sum, bottom_right, sum );
+            value = Flake._max_spherical_height_error[this.z] = GeoMath.EARTH_RADIUS - 0.25 * GeoMath.length3( sum );
+        }
+        return value;
+    }
+
 
     /**
      * 領域内で絶対値が最小の緯度に対する余弦
@@ -2074,203 +2176,95 @@ export class Flake implements Area {
         }
     }
 
+
     /**
-     * 標高代表値と境界箱を更新
+     * 地表断片上の Entity のズームレベルの範囲
      */
-    private _estimate(): void
+    getEntityZlevelRange(): { min: number, max: number } | undefined
     {
-        if ( this._prev_Za_dem === this ) {
-            // 代表値は決定済みなので何もしない
-            return;
-        }
+        return this._entity_zlevel_range;
+    }
 
-        var zg = this.z;
-        var rho = this.belt.rho;
-        var zr_dem: DemBinary;
 
-        if ( zg < rho ) {
-            zr_dem = this._findNearestDemTile( zg );
-            if ( zr_dem === this._prev_Zr_dem ) {
-                // 前回と代表値が変わらないので何もしない
-                return;
+    /**
+     * this に交差する FlakePrimitiveProducer から標高代表値を計算する
+     */
+    private _estimateFromEntity(): boolean
+    {
+        let height_min = undefined;
+        let height_max = undefined;
+        let min: number | undefined = undefined;
+        let max: number | undefined = undefined;
+        let updated = false;
+
+        const getZoomLevelRange = ( provider: ImageProvider ) => {
+            const range = provider.getInfo().zoom_level_range;
+            min = min ? Math.min( min, range.min ) : range.min;
+            max = max ? Math.max( max, range.max ) : range.max;
+        };
+
+        for ( const producer of this.getEntityProducers() ) {
+            // @ts-ignore
+            const props = producer._properties as {
+                height_min?: number;
+                height_max?: number;
+                base_colormap?: { provider: ImageProvider };
+                colormaps?:     { provider: ImageProvider }[];
+                heightmaps?:    { provider: ImageProvider }[];
+            } | undefined;
+
+            if ( !props ) continue;
+            if ( props.height_min ) height_min = height_min ? Math.min( height_min, props.height_min ) : props.height_min;
+            if ( props.height_max ) height_max = height_max ? Math.max( height_max, props.height_max ) : props.height_max;
+
+            if ( props.base_colormap ) {
+                getZoomLevelRange( props.base_colormap.provider );
             }
-            this._prev_Zr_dem = zr_dem;
-            this._estimate_low( zr_dem );
-            this._dem_zlimit  = zg;
-        }
-        else {
-            var za_dem = this._findNearestDemTile( zg - rho );
-
-            if ( za_dem.isLeaf( zg, this.x, this.y ) ) {
-                this._estimate_leaf( za_dem );
-            }
-            else {
-                zr_dem = this._findNearestDemTile( za_dem.z + rho );
-                if ( za_dem === this._prev_Za_dem && zr_dem === this._prev_Zr_dem ) {
-                    // 前回と代表値が変わらないので何もしない
-                    return;
+            if ( props.colormaps ) {
+                for ( const colormap of props.colormaps ) {
+                    getZoomLevelRange( colormap.provider );
                 }
-                this._prev_Za_dem = za_dem;
-                this._prev_Zr_dem = zr_dem;
-                this._estimate_high( za_dem, zr_dem );
             }
-            this._dem_zlimit = za_dem.z + rho;
+            if ( props.heightmaps ) {
+                for ( const heightmap of props.heightmaps ) {
+                    getZoomLevelRange( heightmap.provider );
+                }
+            }
         }
 
-        // 境界箱の更新
-        switch ( zg ) {
-        case 0:  this._updateBoundingBox_0(); break;
-        case 1:  this._updateBoundingBox_1(); break;
-        default: this._updateBoundingBox_N(); break;
+        if ( this._height_entity_min !== height_min || this._height_entity_max !== height_max ) {
+            this._height_entity_min = height_min;
+            this._height_entity_max = height_max;
+            updated = true;
         }
+        const zlevel_range = min !== undefined && max !== undefined ? { min, max } : undefined;
+        if ( this._entity_zlevel_range !== zlevel_range ) {
+            this._entity_zlevel_range = zlevel_range;
+        }
+        return updated;
     }
+
 
     /**
-     * 標高代表値を計算 (Zg < ρ)
-     *
-     * @param zr_dem  レベルが Zr の DEM
+     * 標高代表値を基に境界箱を更新
      */
-    private _estimate_low( zr_dem: DemBinary ): void
+    private _createBbox(): void
     {
-        cfa_assert( this.z < this.belt.rho );
+        const { base_height, height_min, height_max } = this.binary_manager.getDemLayerRepresentative();
+        cfa_assert( !isNaN( base_height ) );
+        this._base_height = base_height;
+        this._height_dem_min = height_min;
+        this._height_dem_max = height_max;
 
-        const zg = this.z;
-        const xg = this.x;
-        const yg = this.y;
-        const α = this._calcAlpha();
-
-        // avg_height 用の領域 y 座標に変換
-        // ya = yg - 2^zg Floor[yg / 2^zg]
-        // zg は ρ 未満なのでシフト演算で十分
-        const ya = yg - (1 << zg) * Math.floor( yg / (1 << zg) );
-
-        this._base_height = this.belt.avg_height.sample( zg, xg, ya );
-        this._height_min  = Math.max( this._base_height + α * Flake.Fm, zr_dem.height_min );
-        this._height_max  = Math.min( this._base_height + α * Flake.Fp, zr_dem.height_max );
-
-        if ( zr_dem.z == zg || zr_dem.isLeaf( zg, xg, yg ) ) {
-            // 標高代表値が確定した
-            this._prev_Za_dem = this;
+        switch ( this.z ) {
+            case 0:  this._updateBoundingBox_0(); break;
+            case 1:  this._updateBoundingBox_1(); break;
+            default: this._updateBoundingBox_N(); break;
         }
+
+        this._updateGeoBbox();
     }
 
-    /**
-     * 標高代表値を計算 (Zg >= ρ && !L(Za))
-     *
-     * @param za_dem  レベルが Za の DEM
-     * @param zr_dem  レベルが Zr の DEM
-     */
-    private _estimate_high( za_dem: DemBinary, zr_dem: DemBinary ): void
-    {
-        const belt = this.belt;
-        var zg = this.z;
-        var xg = this.x;
-        var yg = this.y;
-
-        var ze = za_dem.z;  // -> za
-        var xe = za_dem.x;
-        var ye = za_dem.y;
-
-        var  rho = belt.rho;
-        var  pow = Math.pow( 2, ze - zg );
-        var size = 1 << rho;
-
-        var    u = Math.floor( size * ((xg + 0.5) * pow - xe) );
-        var    v = Math.floor( size * ((yg + 0.5) * pow - ye) );
-
-        var smin = size * ( xg      * pow - xe) - u;
-        var smax = size * ((xg + 1) * pow - xe) - u;
-        var tmin = size * ( yg      * pow - ye) - v;
-        var tmax = size * ((yg + 1) * pow - ye) - v;
-
-        var heights = za_dem.getHeights( u, v );
-        var h00 = heights[0];
-        var h10 = heights[1];
-        var h01 = heights[2];
-        var h11 = heights[3];
-
-        var h0 = (h00 * (1 - smin) + h10 * smin) * (1 - tmin) + (h01 * (1 - smin) + h11 * smin) * tmin;
-        var h1 = (h00 * (1 - smax) + h10 * smax) * (1 - tmin) + (h01 * (1 - smax) + h11 * smax) * tmin;
-        var h2 = (h00 * (1 - smin) + h10 * smin) * (1 - tmax) + (h01 * (1 - smin) + h11 * smin) * tmax;
-        var h3 = (h00 * (1 - smax) + h10 * smax) * (1 - tmax) + (h01 * (1 - smax) + h11 * smax) * tmax;
-
-        var α = this._calcAlpha();
-
-        this._base_height = 0.25 * (h0 + h1 + h2 + h3);
-        this._height_min  = Math.max( this._base_height + α * Flake.Fm, zr_dem.height_min );
-        this._height_max  = Math.min( this._base_height + α * Flake.Fp, zr_dem.height_max );
-
-        if ( ze < zg - rho ) {
-            // 上のレベルの DEM をリクエスト
-            var qlevel = za_dem.getQuadLevel( zg, xg, yg );
-            // assert: qlevel > 0
-            this._requestAncestorDemTile( Math.min( ze + qlevel, zg - rho ) );
-        }
-        else if ( zr_dem.z == zg || zr_dem.isLeaf( zg, xg, yg ) ) {
-            // 標高代表値が確定した
-            // assert: ze == zg - ρ
-            this._prev_Za_dem = this;
-        }
-    }
-
-    /**
-     * 標高代表値を計算 (Zg >= ρ && L(Za))
-     *
-     * @param za_dem  レベルが Za の DEM
-     */
-    private _estimate_leaf( za_dem: DemBinary ): void
-    {
-        var zg = this.z;
-        var xg = this.x;
-        var yg = this.y;
-
-        var ze = za_dem.z;  // -> za
-        var xe = za_dem.x;
-        var ye = za_dem.y;
-
-        var  pow = Math.pow( 2, ze - zg );
-        var size = 1 << this.belt.rho;
-
-        var    u = Math.floor( size * ((xg + 0.5) * pow - xe) );
-        var    v = Math.floor( size * ((yg + 0.5) * pow - ye) );
-
-        var smin = size * ( xg      * pow - xe) - u;
-        var smax = size * ((xg + 1) * pow - xe) - u;
-        var tmin = size * ( yg      * pow - ye) - v;
-        var tmax = size * ((yg + 1) * pow - ye) - v;
-
-        var heights = za_dem.getHeights( u, v );
-        var h00 = heights[0];
-        var h10 = heights[1];
-        var h01 = heights[2];
-        var h11 = heights[3];
-
-        // Hi = Di( Za )
-        var h0 = (h00 * (1 - smin) + h10 * smin) * (1 - tmin) + (h01 * (1 - smin) + h11 * smin) * tmin;
-        var h1 = (h00 * (1 - smax) + h10 * smax) * (1 - tmin) + (h01 * (1 - smax) + h11 * smax) * tmin;
-        var h2 = (h00 * (1 - smin) + h10 * smin) * (1 - tmax) + (h01 * (1 - smin) + h11 * smin) * tmax;
-        var h3 = (h00 * (1 - smax) + h10 * smax) * (1 - tmax) + (h01 * (1 - smax) + h11 * smax) * tmax;
-
-        this._base_height = 0.25 * (h0 + h1 + h2 + h3);
-        this._height_min  = Math.min( h0, h1, h2, h3 );
-        this._height_max  = Math.max( h0, h1, h2, h3 );
-
-        // 標高代表値が確定した
-        this._prev_Za_dem = this;
-    }
-
-    /**
-     * α を計算
-     *
-     * 中間緯度の標高 0 での緯線の長さを示す値 α を計算する。
-     *
-     * @return  α
-     */
-    private _calcAlpha(): number
-    {
-        var pow = Math.pow( 2, 1 - this.z );
-        return pow * Flake.πr / Math.cosh( (1 - pow * (this.y + 0.5)) * Math.PI );
-    }
 
     /**
      * 境界箱を更新 (Z == 0)
@@ -2349,8 +2343,8 @@ export class Flake implements Area {
         const sinφmax = (e2max - 1) / (e2max + 1);
 
         // 地心からの距離範囲
-        const r_min = GeoMath.EARTH_RADIUS + this._height_min;
-        const r_max = GeoMath.EARTH_RADIUS + this._height_max;
+        const r_min = GeoMath.EARTH_RADIUS + this._height_dem_min;
+        const r_max = GeoMath.EARTH_RADIUS + this._height_dem_max;
 
         if ( this.y < 0 ) {
             // φ_min >= 0
@@ -2499,8 +2493,8 @@ export class Flake implements Area {
         const sinφmax = (e2max - 1) / (e2max + 1);
 
         // 地心からの距離範囲
-        const r_min = GeoMath.EARTH_RADIUS + this._height_min;
-        const r_max = GeoMath.EARTH_RADIUS + this._height_max;
+        const r_min = GeoMath.EARTH_RADIUS + this._height_dem_min;
+        const r_max = GeoMath.EARTH_RADIUS + this._height_dem_max;
 
         if ( my_min + my_max < 0 ) {
             // φ_min < 0  (南半球側)
@@ -2585,8 +2579,8 @@ export class Flake implements Area {
         //   Sin[λ]: [ 0 → -1] [-1 → 0] [0 → 1] [1 →  0]
         //   Cos[λ]: [-1 →  0] [ 0 → 1] [1 → 0] [0 → -1]
 
-        var     rmin = GeoMath.EARTH_RADIUS + this._height_min;
-        var     rmax = GeoMath.EARTH_RADIUS + this._height_max;
+        var     rmin = GeoMath.EARTH_RADIUS + this.height_min;
+        var     rmax = GeoMath.EARTH_RADIUS + this.height_max;
         var cosφmin = 2 * emin / (e2min + 1);
         var cosφmax = 2 * emax / (e2max + 1);
 
@@ -2681,39 +2675,81 @@ export class Flake implements Area {
         }
     }
 
+
     /**
-     * サーバーにさらに正確度が高い DEM タイルデータが存在すれば、それをリクエストする。
-     * @param xt X 座標 (基底タイル座標系)
-     * @param yt Y 座標 (基底タイル座標系)
-     * @internal
+     * 境界箱(GeoBbox)を更新
      */
-    requestHighestAccuracy( xt: number, yt: number ): void
+    private _updateGeoBbox(): void
     {
-        cfa_assert( this._dem_state === DemState.LOADED );
-        cfa_assert( this._dem_data instanceof DemBinary );
+        const positions = this.getQuadGocsPositions( ZERO_HEIGHTS, VECTOR3_BUF );
 
-        var qlevel = this._dem_data.getQuadLevelDirect( xt, yt );
-        if ( qlevel == 0 ) {
-            // さらに正確度が高い DEM タイルデータは存在しない
-            return;
+        // 北半球か南半球かで補正する辺が変わる
+        const is_north = positions[0][2] + positions[2][2] > 0;
+        const side = is_north ? [ positions[2], positions[3] ] : [ positions[0], positions[1] ];
+
+        const geo = new GeoPoint().setFromGocs( side[0] );
+        const half_lon = Math.PI * Math.pow( 2, -this.z );
+
+        const α = Math.abs( geo.latitude * GeoMath.DEGREE );
+        const L = GeoMath.EARTH_RADIUS * Math.cos( α );
+        const M = GeoMath.EARTH_RADIUS * Math.sin( α );
+        const S = L / Math.cos( half_lon );
+        const P = Math.sqrt( M * M + S * S );
+        const β = Math.acos( M / P );
+        const ω = β + α - Math.PI / 2;
+        const lat_ω = ω / GeoMath.DEGREE;
+
+        // 経線方向の角度
+        const lon1 = GeoMath.normalize3( side[0], GeoMath.createVector3() );
+        const lon2 = GeoMath.normalize3( side[1], GeoMath.createVector3() );
+        const dot_lon = GeoMath.clamp( GeoMath.dot3( lon1, lon2 ), -1.0, 1.0 );
+        const theta_lon = Math.acos( dot_lon );
+        const val_lon = 1 / Math.cos( theta_lon / 2 );
+
+        // 緯線方向の角度
+        const lat1 = GeoMath.normalize3( positions[0], GeoMath.createVector3() );
+        const lat2 = GeoMath.normalize3( positions[2], GeoMath.createVector3() );
+        const dot_lat = GeoMath.clamp( GeoMath.dot3( lat1, lat2 ), -1.0, 1.0 );
+        const theta_lat = Math.acos( dot_lat );
+        const val_lat = 1 / Math.cos( ( theta_lat + ω ) / 2 );
+
+        // 緯線方向の補正
+        const correct_h = this.z < 2 ? 0.0 : (val_lat * val_lon - 1.0) * GeoMath.EARTH_RADIUS;
+
+        const gp = GeoMath.createVector3();
+        for ( const param of [{ height: this.height_min, bbox: this._geo_min }, { height: this.height_max + correct_h, bbox: this._geo_max }] ) {
+            for ( let i = 0; i < positions.length; i++ ) {
+                geo.setFromGocs( positions[i] );
+                geo.altitude = param.height;
+                if ( is_north && i > 1 ) {
+                    geo.latitude -= lat_ω;
+                }
+                else if ( !is_north && i < 2 ) {
+                    geo.latitude += lat_ω;
+                }
+                geo.getAsGocs( gp );
+                GeoMath.copyVector3( gp, param.bbox[i] );
+            }
         }
 
-        var flake: Flake = this;
-        var  size = Math.round( Math.pow( 2, this.z + 1 ) );
-        var    xf = size * xt;
-        var    yf = size * yt;
+        // 各面の法線ベクトルと内積値を算出
+        const surfaces: [ Vector3, Vector3, Vector3 ][] = [
+            [ this._geo_max[0], this._geo_max[1], this._geo_max[2] ], // top
+            [ this._geo_min[1], this._geo_min[0], this._geo_min[3] ], // bottom
+            [ this._geo_max[0], this._geo_max[2], this._geo_min[0] ], // left
+            [ this._geo_max[3], this._geo_max[1], this._geo_min[3] ], // right
+            [ this._geo_max[2], this._geo_max[3], this._geo_min[2] ], // front
+            [ this._geo_max[1], this._geo_max[0], this._geo_min[1] ]  // back
+        ];
 
-        for ( var i = 0; i < qlevel; ++i ) {
-            var u = GeoMath.clamp( Math.floor( xf ), 0, size - 1 ) % 2;
-            var v = GeoMath.clamp( Math.floor( yf ), 0, size - 1 ) % 2;
-            flake = flake.newChild( u, v );
-            size *= 2;
-            xf   *= 2;
-            yf   *= 2;
+        const [ v1, v2, normal ] = VECTOR3_BUF;
+        for ( let i = 0; i < surfaces.length; i++ ) {
+            const [ p1, p2, p3 ] = surfaces[i];
+            GeoMath.normalize3( GeoMath.cross3( GeoMath.sub3( p3, p1, v2 ), GeoMath.sub3( p2, p1, v1 ), normal ), normal );
+            this._geo_bbox_planes[i] = GeoMath.createVector4( [ normal[0], normal[1], normal[2], GeoMath.dot3( normal, p1 ) ] );
         }
-
-        flake._requestAncestorDemTile( flake.z );
     }
+
 
     /**
      * 地表断片とレイの交点までの距離を検索
@@ -2722,23 +2758,19 @@ export class Flake implements Area {
      *
      * ただし地表断片と線分が交差しないときは limit を返す。
      */
-    private _findQuadRayDistance( ray: Ray, limit: number, dem_flake: Flake ): number
+    private _findQuadRayDistance( ray: Ray, limit: number, dem_flake: Flake, both_sides: boolean = false ): number
     {
-        const  pts = this.getQuadPositions( dem_flake, VECTOR3_BUF );
+        const heights = this.binary_manager.findHighestQuadHeights( dem_flake );
+        const pts = this.getQuadGocsPositions( heights, VECTOR3_BUF );
 
-        DEBUG: {
-            if ( this.belt.debug_pick_info ) {
-                this.belt.debug_pick_info.quads.push([
-                        GeoMath.copyVector3( pts[0], GeoMath.createVector3() ),
-                        GeoMath.copyVector3( pts[1], GeoMath.createVector3() ),
-                        GeoMath.copyVector3( pts[2], GeoMath.createVector3() ),
-                        GeoMath.copyVector3( pts[3], GeoMath.createVector3() ),
-                ]);
-            }
-        }
-        var dist = Flake._findTriRayDistance( ray, limit, pts[0], pts[2], pts[1] );
-        return (dist === limit) ? Flake._findTriRayDistance( ray, limit, pts[1], pts[2], pts[3] ) : dist;
+        let dist: number;
+        if ( ( dist = Flake._findTriRayDistance( ray, limit, pts[0], pts[2], pts[1] ) ) !== limit ) return dist;
+        if ( ( dist = Flake._findTriRayDistance( ray, limit, pts[1], pts[2], pts[3] ) ) !== limit ) return dist;
+        if ( !both_sides ) return dist;
+        if ( ( dist = Flake._findTriRayDistance( ray, limit, pts[0], pts[1], pts[2] ) ) !== limit ) return dist;
+        return Flake._findTriRayDistance( ray, limit, pts[1], pts[3], pts[2] );
     }
+
 
     /**
      * 三角形とレイの交点までの距離を検索
@@ -2822,92 +2854,35 @@ export class Flake implements Area {
         return limit;
     }
 
-    /**
-     * 四隅の位置を取得
-     *
-     * @param height_src  高さ情報
-     * @param positions  結果の格納先
-     *
-     * @returns  [左上, 右上, 左下, 右下]
-     */
-    getQuadPositions( height_src: Flake | number[], positions: [Vector3, Vector3, Vector3, Vector3] ): [Vector3, Vector3, Vector3, Vector3]
-    {
-        const xg = this.x;
-        const yg = this.y;
-
-        let heights;
-        if ( height_src instanceof Flake ) {
-            cfa_assert( height_src._dem_state === DemState.LOADED );
-            cfa_assert( height_src._dem_data instanceof DemBinary );
-            const xe = height_src.x;
-            const ye = height_src.y;
-            const size = 1 << this.belt.rho;
-            heights = height_src._dem_data.getHeights( xg - size * xe, yg - size * ye );
-        }
-        else {
-            heights = height_src;
-        }
-
-        const msize = Math.pow( 2, 1 - this.z ) * Math.PI;
-        const   mx0 = xg * msize - Math.PI;
-        const   my0 = Math.PI - yg * msize;
-
-        for ( let iv = 0, my = my0; iv < 2; ++iv, my -= msize ) {
-            const ey    = Math.exp( my );
-            const ey2   = ey * ey;
-            const sinφ = (ey2 - 1) / (ey2 + 1);
-            const cosφ =   2 * ey  / (ey2 + 1);
-            for ( let iu = 0, mx = mx0; iu < 2; ++iu, mx += msize ) {
-                const  index = iu + 2*iv;
-                const radius = GeoMath.EARTH_RADIUS + heights[index];
-                const  sinλ = Math.sin( mx );
-                const  cosλ = Math.cos( mx );
-
-                const pos = positions[index];
-                pos[0] = radius * cosφ * cosλ;
-                pos[1] = radius * cosφ * sinλ;
-                pos[2] = radius * sinφ;
-            }
-        }
-
-        return positions;
-    }
 
     /**
-     * 地表断片とレイの交点までの距離を検索
-     *
-     * 地表断片 this と線分 (ray.position を始点とし、そこから ray.direction 方向に limit 距離未満にある点) が交差しないときは true, 交差するまたは不明のとき false を返す。
+     * 地表断片の GOCS Bounding Box と レイが交点を持つかを計算する
+     * @return 交点を持つ場合に true となる
      */
-    private _cullForRayDistance( ray: Ray, limit: number ): boolean
+    private _hasIntersectionWithGocsBbox( ray: Ray, limit: number ): boolean
     {
-        var q  = ray.position;
-        var qx = q[0];
-        var qy = q[1];
-        var qz = q[2];
+        const [qx, qy, qz] = ray.position;
 
-        var xmin = this._gocs_x_min;
-        var xmax = this._gocs_x_max;
-        var ymin = this._gocs_y_min;
-        var ymax = this._gocs_y_max;
-        var zmin = this._gocs_z_min;
-        var zmax = this._gocs_z_max;
+        const xmin = this._gocs_x_min;
+        const xmax = this._gocs_x_max;
+        const ymin = this._gocs_y_min;
+        const ymax = this._gocs_y_max;
+        const zmin = this._gocs_z_min;
+        const zmax = this._gocs_z_max;
 
         if ( xmin <= qx && qx <= xmax &&
              ymin <= qy && qy <= ymax &&
              zmin <= qz && qz <= zmax ) {
-            // ray の始点が AABB の表面または内部 -> 交差する可能性がある
-            return false;
+            // ray の始点が AABB の表面または内部
+            return true;
         }
 
-        var v  = ray.direction;
-        var vx = v[0];
-        var vy = v[1];
-        var vz = v[2];
+        const [vx, vy, vz] = ray.direction;
 
-        var t;
-        var px;
-        var py;
-        var pz;
+        let t: number;
+        let px: number;
+        let py: number;
+        let pz: number;
 
         // yz
         if ( qx < xmin && vx > 0 ) {
@@ -2918,7 +2893,7 @@ export class Flake implements Area {
                 if ( ymin <= py && py <= ymax &&
                      zmin <= pz && pz <= zmax ) {
                     // ray 線分は AABB の xmin 面内で交差
-                    return false;
+                    return true;
                 }
             }
         }
@@ -2930,7 +2905,7 @@ export class Flake implements Area {
                 if ( ymin <= py && py <= ymax &&
                      zmin <= pz && pz <= zmax ) {
                     // ray 線分は AABB の xmax 面内で交差
-                    return false;
+                    return true;
                 }
             }
         }
@@ -2944,7 +2919,7 @@ export class Flake implements Area {
                 if ( xmin <= px && px <= xmax &&
                      zmin <= pz && pz <= zmax ) {
                     // ray 線分は AABB の ymin 面内で交差
-                    return false;
+                    return true;
                 }
             }
         }
@@ -2956,7 +2931,7 @@ export class Flake implements Area {
                 if ( xmin <= px && px <= xmax &&
                      zmin <= pz && pz <= zmax ) {
                     // ray 線分は AABB の ymax 面内で交差
-                    return false;
+                    return true;
                 }
             }
         }
@@ -2970,7 +2945,7 @@ export class Flake implements Area {
                 if ( xmin <= px && px <= xmax &&
                      ymin <= py && py <= ymax ) {
                     // ray 線分は AABB の zmin 面内で交差
-                    return false;
+                    return true;
                 }
             }
         }
@@ -2982,13 +2957,68 @@ export class Flake implements Area {
                 if ( xmin <= px && px <= xmax &&
                      ymin <= py && py <= ymax ) {
                     // ray 線分は AABB の zmax 面内で交差
-                    return false;
+                    return true;
                 }
             }
         }
 
         // ray 線分と AABB は交差しない
-        return true;
+        return false;
+    }
+
+
+    /**
+     * 地表断片の GEO Bounding Box と レイが交点を持たないかを計算する
+     * @return 交点を持たない場合に true となる
+     */
+    private _hasIntersectionWithGeoBbox( ray: Ray, limit: number ): boolean
+    {
+        CHECK_RAY_ORIGIN_IS_IN_BBOX: {
+            for ( const plane of this._geo_bbox_planes ) {
+                const d = GeoMath.dot3( plane as Vector3, ray.position ) - plane[3];
+                if ( d > 0 ) {
+                    break CHECK_RAY_ORIGIN_IS_IN_BBOX;
+                }
+            }
+            return true;
+        }
+
+        const plane_verts = [
+            this._geo_max, // top
+            [ this._geo_min[1], this._geo_min[0], this._geo_min[3], this._geo_min[2] ], // bottom
+            [ this._geo_max[0], this._geo_max[2], this._geo_min[0], this._geo_min[2] ], // left
+            [ this._geo_max[3], this._geo_max[1], this._geo_min[3], this._geo_min[1] ], // right
+            [ this._geo_max[2], this._geo_max[3], this._geo_min[2], this._geo_min[3] ], // front
+            [ this._geo_max[1], this._geo_max[0], this._geo_min[1], this._geo_min[0] ], // back
+        ];
+
+        const [ s1, s2, s3, s4 ] = VECTOR3_BUF;
+
+        for ( let i = 0; i < plane_verts.length; i++ ) {
+            const [p1, p2, p3, p4] = plane_verts[i];
+            const plane = this._geo_bbox_planes[i];
+
+            const normal = GeoMath.createVector3( plane as Vector3 );
+            const denom = GeoMath.dot3( normal, ray.direction );
+            if ( denom === 0 ) continue;
+
+            const t = ( plane[3] - GeoMath.dot3( normal, ray.position ) ) / denom;
+            if ( t < 0 || t > limit ) continue;
+
+            const p = ray.getPoint( t, s1 );
+            const flag = (
+                GeoMath.dot3( normal, GeoMath.cross3( GeoMath.sub3( p, p1, s3 ), GeoMath.sub3( p2, p1, s2 ), s4 ) ) >= 0 &&
+                GeoMath.dot3( normal, GeoMath.cross3( GeoMath.sub3( p, p2, s3 ), GeoMath.sub3( p4, p2, s2 ), s4 ) ) >= 0 &&
+                GeoMath.dot3( normal, GeoMath.cross3( GeoMath.sub3( p, p3, s3 ), GeoMath.sub3( p1, p3, s2 ), s4 ) ) >= 0 &&
+                GeoMath.dot3( normal, GeoMath.cross3( GeoMath.sub3( p, p4, s3 ), GeoMath.sub3( p3, p4, s2 ), s4 ) ) >= 0
+            );
+            if ( flag ) {
+                return true;
+            }
+        }
+
+        return false;
+
     }
 
 
@@ -3064,8 +3094,10 @@ export class Flake implements Area {
     static readonly Fp = 2.0;
 
 
-    private static readonly πr = Math.PI * GeoMath.EARTH_RADIUS;
-
+    /**
+     * zレベルごとに、矢高による誤差値が最大となるタイルの誤差値を記憶する
+     */
+    private static readonly _max_spherical_height_error: number[] = [];
 
     private static readonly _temp_ray_1  = GeoMath.createVector3();
     private static readonly _temp_ray_2  = GeoMath.createVector3();
@@ -3078,6 +3110,263 @@ export class Flake implements Area {
     private static readonly _temp_ray_9  = GeoMath.createVector3();
     private static readonly _temp_ray_10 = GeoMath.createVector3();
     private static readonly _temp_ray_11 = GeoMath.createVector3();
+
+}
+
+
+/**
+ * 決まった細かさの DEM で標高を引く読み手
+ *
+ * {@link Globe.getElevation} は今メモリにある最も細かい DEM を使うので、同じ点でも
+ * タイルの届き方とキャッシュの追い出しで値が変わる。こちらは求める細かさから DEM の
+ * レベルを決め、それより細かいタイルは読まない。そのレベルのタイル (DEM がそこまで
+ * 無い点では最も細かいタイル) が揃えば、値は読み込みの順序に依らない。
+ *
+ * 揃っていない点では今ある DEM の値を返し、足りないタイルを要求して覚えておく。
+ * 読んだタイルは {@link hold} を呼ぶ間キャッシュに残す。テクスチャを作る処理はタイル数百枚を
+ * 数秒かけて読むので、描画が辿らないタイルは読み終わる前に追い出され、読み直すと
+ * また足りなくなる。
+ *
+ * @internal
+ */
+export class FixedDemReader {
+
+    constructor( globe: Globe )
+    {
+        this._globe = globe;
+    }
+
+
+    /**
+     * 標高を引く
+     *
+     * @param point       位置 (高さは見ない)
+     * @param resolution  求める細かさ (m)。DEM の標高点の間隔がこれに最も近いレベルを読む
+     * @return  標高 (m)
+     */
+    getElevation( point: GeoPoint, resolution: number ): number
+    {
+        const globe = this._globe;
+        if ( globe.status !== Globe.Status.READY ) {
+            this._globe_waiting = true;
+            return 0;
+        }
+        const pos = globe.getTilePos( point, this._pos );
+        if ( pos[1] < 0 || 1 < pos[1] ) {
+            return 0;   // Globe.getElevation と同じく、中央の Belt の外は扱わない
+        }
+        const width = 2.0 * Math.PI * GeoMath.EARTH_RADIUS * Math.cos( point.latitude * GeoMath.DEGREE );
+        const rho = globe.root_flake.belt.rho;
+        const z = GeoMath.clamp( Math.round( Math.log2( width / resolution ) ) - rho, 0, FixedDemReader.MAX_LEVEL );
+        return this._read( pos[0], pos[1], isFinite( z ) ? z : FixedDemReader.MAX_LEVEL );
+    }
+
+
+    /**
+     * 前回の {@link reset} から読んだ点のすべてで、決まったレベルのタイルが揃っていたか
+     */
+    get complete(): boolean
+    {
+        return !this._globe_waiting && this._missing.size === 0;
+    }
+
+
+    /**
+     * 揃っていなかった点を読み直し、まだ足りないタイルを要求し直す
+     *
+     * 一度に出せる DEM の要求には上限があり、超えたぶんは捨てられるので、揃うまで
+     * 繰り返し呼ぶ。
+     *
+     * @return  すべて揃ったら true
+     */
+    refresh(): boolean
+    {
+        if ( this._globe_waiting ) {
+            if ( this._globe.status !== Globe.Status.READY ) {
+                return false;
+            }
+            // Globe が使えなかった間に読んだ点は覚えていない。呼び出し側は読み直す。
+            this._globe_waiting = false;
+        }
+        // 読み直すと、同じ点がより細かい Flake を鍵にして入り直す。
+        for ( const [ flake, p ] of Array.from( this._missing ) ) {
+            this._missing.delete( flake );
+            this._read( p[0], p[1], p[2] );
+        }
+        return this._missing.size === 0;
+    }
+
+
+    /**
+     * 読んだタイルと要求中のタイルを、このフレームでキャッシュから追い出されないようにする
+     */
+    hold(): void
+    {
+        for ( const flake of this._held ) {
+            if ( flake.parent === null && flake.z > 0 ) {
+                this._held.delete( flake );     // 破棄済み
+                continue;
+            }
+            flake.touchUpward();
+        }
+    }
+
+
+    /**
+     * {@link complete} を数え直す
+     *
+     * 読んだタイルの保持は残す。読み直しの間に追い出されると、また足りなくなる。
+     */
+    reset(): void
+    {
+        this._missing.clear();
+        this._globe_waiting = false;
+    }
+
+
+    /**
+     * 保持も含めてすべて手放す
+     */
+    clear(): void
+    {
+        this.reset();
+        this._held.clear();
+        this._last_held = null;
+    }
+
+
+    /**
+     * 基底タイル座標 [xt, yt] の標高を、レベル z_fixed までの DEM から引く
+     */
+    private _read( xt: number, yt: number, z_fixed: number ): number
+    {
+        const root = this._globe.root_flake;
+        const ids = root.binary_manager.getVisibleLayerIds();
+        const n = ids.length;
+        const data = this._data;
+        const holders = this._holders;
+        data.length = n;
+        holders.length = n;
+        for ( let i = 0; i < n; ++i ) {
+            data[i] = null;
+            holders[i] = null;
+        }
+
+        // DemBinaryManager.findHighestDemList と同じ辿り方で、z_fixed で止める。
+        let flake: Flake | null = root;
+        let size = 2;  // 2^(flake.z + 1)
+        let xf = size * xt;
+        let yf = size * yt;
+        while ( flake !== null && flake.z <= z_fixed ) {
+            for ( let i = 0; i < n; ++i ) {
+                const binary_layer = flake.binary_manager.newBinaryLayer( ids[i] );
+                if ( binary_layer.isLoaded() ) {
+                    data[i] = binary_layer.data;
+                    holders[i] = flake;
+                }
+            }
+            const u = GeoMath.clamp( Math.floor( xf ), 0, size - 1 ) % 2;
+            const v = GeoMath.clamp( Math.floor( yf ), 0, size - 1 ) % 2;
+            flake = flake.children[u + 2*v];
+            size *= 2;
+            xf   *= 2;
+            yf   *= 2;
+        }
+
+        for ( let i = 0; i < n; ++i ) {
+            const bin = data[i];
+            const holder = holders[i];
+            if ( bin === null || holder === null ) {
+                continue;
+            }
+            this._hold( holder );
+            if ( bin.z >= z_fixed ) {
+                continue;
+            }
+            const qlevel = bin.getQuadLevelDirect( xt, yt );
+            if ( qlevel === 0 ) {
+                continue;   // これより細かい DEM は存在しない
+            }
+            const target = FixedDemReader._request( holder, xt, yt, ids[i], Math.min( bin.z + qlevel, z_fixed ) );
+            if ( target.binary_manager.newBinaryLayer( ids[i] ).state === DemState.FAILED ) {
+                continue;   // 届かないタイルを待ち続けない
+            }
+            this._hold( target );
+            if ( !this._missing.has( target ) ) {
+                this._missing.set( target, [ xt, yt, z_fixed ] );
+            }
+        }
+
+        for ( let i = n - 1; i >= 0; --i ) {
+            const bin = data[i];
+            if ( bin === null ) {
+                continue;
+            }
+            const value = bin.newLinearSampler( DemSampler.CoordinateSystem.ALCS ).sample( xt, yt );
+            if ( !isNaN( value ) ) {
+                return value;
+            }
+        }
+        return 0;
+    }
+
+
+    private _hold( flake: Flake ): void
+    {
+        // 格子の標本は隣どうしで同じタイルを読むことが多い。
+        if ( flake !== this._last_held ) {
+            this._held.add( flake );
+            this._last_held = flake;
+        }
+    }
+
+
+    /**
+     * flake の子孫でレベル ze のタイルを要求する。要求した Flake を返す
+     *
+     * DemBinaryManager.requestHighestAccuracy と同じだが、DEM が持つ最も細かいレベルではなく
+     * ze で止める。
+     */
+    private static _request( flake: Flake, xt: number, yt: number, layer_id: number, ze: number ): Flake
+    {
+        let size = Math.round( Math.pow( 2, flake.z + 1 ) );
+        let   xf = size * xt;
+        let   yf = size * yt;
+        while ( flake.z < ze ) {
+            const u = GeoMath.clamp( Math.floor( xf ), 0, size - 1 ) % 2;
+            const v = GeoMath.clamp( Math.floor( yf ), 0, size - 1 ) % 2;
+            flake = flake.newChild( u, v );
+            size *= 2;
+            xf   *= 2;
+            yf   *= 2;
+        }
+        flake.binary_manager.requestAncestorDemTile( layer_id, flake.z );
+        return flake;
+    }
+
+
+    private readonly _globe: Globe;
+
+    /** 読んだ Flake と要求した Flake。{@link hold} で触る。 */
+    private readonly _held = new Set<Flake>();
+
+    private _last_held: Flake | null = null;
+
+    /** 揃っていない点。要求した Flake ごとに 1 点 ([xt, yt, z_fixed])。 */
+    private readonly _missing = new Map<Flake, [number, number, number]>();
+
+    /** Globe がまだ使えないときに読んだか。 */
+    private _globe_waiting: boolean = false;
+
+    private readonly _pos: Vector2 = GeoMath.createVector2();
+    private readonly _data: ( DemBinary | null )[] = [];
+    private readonly _holders: ( Flake | null )[] = [];
+
+    /**
+     * レベルの上限。細かさ 0 や極端に小さい値で Flake を際限なく作らないため。
+     * DEM がそこまで無い点では qlevel で止まるので、実際に読むのはもっと浅い。
+     */
+    private static readonly MAX_LEVEL = 24;
 
 }
 
@@ -3164,17 +3453,18 @@ class MeshNode {
 
     private _flake: Globe.Flake;
 
-    private _dem: DemBinary;
-
     private _dpows: [number, number];
 
     private _aframe: number;
 
     private _base_mesh: FlakeMesh;
 
-    private _flake_bbox_info: Globe.FlakeBboxMeshInfo | null;
-
     private _entity_meshes: Map<Entity.FlakePrimitiveProducer, Mesh | 'CACHED_EMPTY_MESH'>;
+
+    private _sampler_provider: DemSamplerProvider;
+
+    private _hash: string;
+
 
 
     /**
@@ -3183,17 +3473,25 @@ class MeshNode {
      * @param dem    DEM バイナリ
      * @param dpows  分割指数
      */
-    constructor( flake: Globe.Flake, dem: DemBinary, dpows: [number, number] )
+    constructor( flake: Globe.Flake, dpows: [number, number], binaries: DemBinary[], hash: string )
     {
         this._flake  = flake;
-        this._dem    = dem;
         this._dpows  = [...dpows];
+        this._hash   = hash;
         this._aframe = -1;
 
-        // 地表のメッシュ
-        this._base_mesh = new FlakeMesh( flake.globe.glenv, flake, dpows, dem );
+        let linear_sampler: DemSamplerMixer;
+        this._sampler_provider = {
+            newSampler: ( z: number, cs: DemSampler.CoordinateSystem = DemSampler.CoordinateSystem.MERCATOR ) => {
+                return new DemSamplerMixer( binaries.map( dem_binary => dem_binary.newSampler( z, cs ) ) );
+            },
+            newLinearSampler: ( cs: DemSampler.CoordinateSystem = DemSampler.CoordinateSystem.MERCATOR ) => {
+                return linear_sampler ?? ( linear_sampler = new DemSamplerMixer( binaries.map( dem_binary => dem_binary.newLinearSampler( cs ) ) ) );
+            },
+        };
 
-        this._flake_bbox_info = null;
+        // 地表のメッシュ
+        this._base_mesh = new FlakeMesh( flake.globe.glenv, flake, dpows, this._sampler_provider );
 
         // エンティティのメッシュ
         this._entity_meshes = new Map();
@@ -3203,24 +3501,18 @@ class MeshNode {
     }
 
 
-    _getBboxMesh(): Globe.FlakeBboxMeshInfo
-    {
-        return this._flake_bbox_info ?? ( this._flake_bbox_info = this.createBboxInfo() );
+    get base_mesh(): FlakeMesh {
+        return this._base_mesh;
     }
 
 
     /**
      * FlakeRenderObject インスタンスを取得
      */
-    getRenderObject( requireBboxMesh: boolean ): FlakeRenderObject
+    getRenderObject(): FlakeRenderObject
     {
         let flake = this._flake;
         let   fro = new FlakeRenderObject( flake, flake.globe.glenv, this._base_mesh );
-
-        if ( requireBboxMesh ) {
-            const { gocs_bbox, geo_bbox} = this._getBboxMesh();
-            fro.setDebugMesh( gocs_bbox, geo_bbox );
-        }
 
         // fro にエンティティ毎のデータを追加
         for ( let producer of flake.getEntityProducers() ) {
@@ -3234,7 +3526,7 @@ class MeshNode {
 
             if ( mesh === undefined ) {
                 // メッシュがキャッシュに存在しないので、メッシュを生成してキャッシュする
-                mesh = producer.createMesh( flake, this._dpows, this._dem ) ?? 'CACHED_EMPTY_MESH';
+                mesh = producer.createMesh( flake, this._dpows, this._sampler_provider, this._base_mesh ) ?? 'CACHED_EMPTY_MESH';
                 this._setEntityMesh( producer, mesh );
 
                 if ( mesh === 'CACHED_EMPTY_MESH' ) {
@@ -3251,14 +3543,13 @@ class MeshNode {
     }
 
     /**
-     * 一致するか？
-     * @param  dem    DEM バイナリ
-     * @param  dpows  分割指数
+     * 複数のdemBinaryからなるハッシュ値を比較する
+     * @param  hash DEM Sampler合成用オブジェクト
      * @return 一致するとき true, 一致しないとき false
      */
-    match( dem: DemBinary, dpows: [number, number] ): boolean
+    match( hash: string ): boolean
     {
-        return (this._dem === dem) && (this._dpows[0] === dpows[0]) && (this._dpows[1] === dpows[1]);
+        return  this._hash === hash;
     }
 
     /**
@@ -3297,13 +3588,6 @@ class MeshNode {
             if ( mesh instanceof Mesh ) {
                 mesh.dispose();
             }
-        }
-
-        // Bboxメッシュを破棄
-        if ( this._flake_bbox_info ) {
-            this._flake_bbox_info.geo_bbox.dispose();
-            this._flake_bbox_info.gocs_bbox.dispose();
-            this._flake_bbox_info = null;
         }
 
         // メッシュ数をカウントダウン
@@ -3365,94 +3649,6 @@ class MeshNode {
         this._entity_meshes.set( producer, mesh );
     }
 
-
-    /**
-     * 境界箱メッシュ情報を作成
-     */
-    private createBboxInfo(): Globe.FlakeBboxMeshInfo
-    {
-        return {
-            gocs_bbox: this._createGocsBbox(),
-            geo_bbox: this._createGeoBbox(),
-        }
-    }
-
-
-    /**
-     * GOCS座標系における境界箱メッシュを作成
-     */
-    private _createGocsBbox(): Mesh
-    {
-        const offset = this._base_mesh.center;
-        const min = this._flake.bbox_min;
-        const max = this._flake.bbox_max;
-
-        const vertices = [];
-        for ( const z of [min[2], max[2]] ) {
-            for ( const x of [min[0], max[0]] ) {
-                for ( const y of [min[1], max[1]] ) {
-                    vertices.push( x - offset[0], y - offset[1], z - offset[2] );
-                }
-            }
-        }
-
-        const indices = [
-            0, 1, 1, 3, 3, 2, 2, 0,
-            4, 5, 5, 7, 7, 6, 6, 4,
-            0, 4, 1, 5, 3, 7, 2, 6,
-        ];
-
-        const mesh_data: MeshData = {
-            vtype: [
-                { name: "a_position", size: 3 }
-            ],
-            ptype: "lines",
-            vertices: vertices,
-            indices: indices
-        };
-        return new Mesh( this._flake.globe.glenv, mesh_data );
-    }
-
-
-    /**
-     * 緯度,経度,高度における境界箱メッシュを作成
-     */
-    private _createGeoBbox(): Mesh
-    {
-        const offset = this._base_mesh.center;
-        const flake = this._flake;
-        const positions = flake.getQuadPositions( [0, 0, 0, 0], VECTOR3_BUF );
-
-        const vertices = [];
-        const geo = new GeoPoint();
-        const gp = GeoMath.createVector3();
-        for ( const height of [flake.height_min, flake.base_height, flake.height_max] ) {
-            for ( const pos of positions ) {
-                geo.setFromGocs( pos );
-                geo.altitude = height;
-                geo.getAsGocs( gp );
-                vertices.push( gp[0] - offset[0], gp[1] - offset[1], gp[2] - offset[2]);
-            }
-        }
-
-        const indices  = [
-            0, 1, 1, 3, 3, 2, 2, 0,
-            4, 5, 5, 7, 7, 6, 6, 4,
-            8, 9, 9, 11, 11, 10, 10, 8,
-            0, 8, 1, 9, 3, 11, 2, 10,
-        ];
-
-        const mesh_data: MeshData = {
-            vtype: [
-                { name: "a_position", size: 3 }
-            ],
-            ptype: "lines",
-            vertices: vertices,
-            indices: indices
-        };
-        return new Mesh( flake.globe.glenv, mesh_data );
-    }
-
 }
 
 
@@ -3482,29 +3678,22 @@ export const enum DemState {
 };
 
 
-namespace Globe {
+export const enum BboxVisibilityState {
+    /**
+     * FlakeのBboxが全て画面外
+     */
+    INVISIBLE = '@@_INVISIBLE',
 
+    /**
+     * FlakeのBboxが全て画面内
+     */
+    FULLY_VISIBLE = '@@_FULLY_VISIBLE',
 
-export interface DebugPickInfo {
-    ray?: Ray;
-    distance?: number;
-    trace: Globe.Flake[];
-    quads: [Vector3, Vector3, Vector3, Vector3][];
+    /**
+     * FlakeのBboxが一部画面内
+     */
+    PARTIALLY_VISIBLE = '@@_PARTIALLY_VISIBLE',
 }
-
-
-/**
- * @internal
- * 境界箱メッシュ情報
- */
-export interface FlakeBboxMeshInfo {
-    gocs_bbox: Mesh;
-    geo_bbox: Mesh;
-}
-
-
-
-} // namespace Globe
 
 
 /**
@@ -3523,14 +3712,22 @@ export const GLOBE_BELT_LOWER_Y = -3;
 export const GLOBE_BELT_UPPER_Y = +3;
 
 
-const VECTOR3_BUF: [ Vector3, Vector3, Vector3, Vector3 ] = [
+const VECTOR3_BUF: Quad<Vector3> = [
     GeoMath.createVector3(),
     GeoMath.createVector3(),
     GeoMath.createVector3(),
     GeoMath.createVector3(),
 ];
 
+const GEO_POINT_BUF: GeoPoint = new GeoPoint();
+
+const ZERO_HEIGHTS: Quad<number> = [0, 0, 0, 0];
+
+/**
+ * Quad タイプ
+ */
+export type Quad<T> = [top_left: T, top_right: T, bottom_left: T, bottom_right: T];
+
 
 const Flake = Globe.Flake;
-export { Flake };
 export default Globe;

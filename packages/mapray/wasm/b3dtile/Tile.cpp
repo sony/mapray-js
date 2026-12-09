@@ -11,6 +11,7 @@ namespace b3dtile {
 
 Tile::Tile( size_t size )
     : data_{ new byte_t[size] }
+    , size_{ size }
 {
     // バイナリデータをコピー (JS の ArrayBuffer から data_ へ)
     binary_copy_( data_ );
@@ -38,13 +39,20 @@ void
 Tile::clip( float    x,
             float    y,
             float    z,
-            float size ) const
+            float size,
+            bool     load_custom_attribute,
+            bool load_feature_id_attribute ) const
 {
     assert( size > 0 );
 
     const auto clip_rect = Base::rect_t::create_cube( { x, y, z }, size );
 
-    const Analyzer analyzer{ data_ };
+    const Analyzer analyzer{ data_, size_, load_custom_attribute, load_feature_id_attribute };
+    if ( !analyzer.parse_ok ) {
+        // 壊れたタイルは空結果 (OOB write/read より安全)
+        clip_result_( 0, 0, nullptr );
+        return;
+    }
 
     if ( clip_rect.includes( Base::TILE_RECT ) ) {
         /* タイルは clip_rect に包含されている */
@@ -67,7 +75,11 @@ Tile::find_ray_distance( const coords_t<double, DIM>& ray_pos,
                          double                         limit,
                          const Rect<float, DIM>&        lrect ) const
 {
-    const Analyzer analyzer{ data_ };
+    const Analyzer analyzer{ data_, size_ };
+    if ( !analyzer.parse_ok ) {
+        ray_result_( limit, 0, 0 );
+        return;
+    }
 
     RaySolver{ analyzer, ray_pos, ray_dir, limit, lrect }.run();
 }

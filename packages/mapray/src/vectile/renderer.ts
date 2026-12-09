@@ -1,6 +1,16 @@
-import GLEnv from "../GLEnv";
 import Primitive from "../Primitive";
 import RenderStage from "../RenderStage";
+import RenderState from "../gpu/RenderState";
+
+
+/** 不透明プリミティブのレンダーステート */
+const OPAQUE_STATE = new RenderState( { blend: null, depth_write: true } );
+
+/** 半透明プリミティブ (SCENE) のレンダーステート。前乗算の式 (C = Cs + (1 - As) Cd、α は変えない) */
+const TRANSLUCENT_STATE = new RenderState( { blend: RenderState.PREMULTIPLIED_BLEND, depth_write: false } );
+
+/** 半透明プリミティブ (RID) のレンダーステート。半透明のマテリアルでもブレンドしない */
+const TRANSLUCENT_RID_STATE = new RenderState( { blend: null, depth_write: false } );
 
 
 /**
@@ -35,7 +45,6 @@ export class Renderer {
         }
 
         // プロパティを初期化
-        this._glenv = stage.glenv;
         this._op_primitives = op_prims;
         this._tp_primitives = tp_prims;
     }
@@ -46,28 +55,8 @@ export class Renderer {
      */
     run( stage: RenderStage ): void
     {
-        this._draw_opaque_primitives( stage );
+        stage.encodeOpaquePrimitives( this._op_primitives, OPAQUE_STATE );
         this._draw_translucent_primitives( stage );
-    }
-
-
-    /**
-     * 不透明プリミティブを整列してから描画
-     */
-    private _draw_opaque_primitives( stage: RenderStage ): void
-    {
-        const primitives = this._op_primitives;
-
-        // 不透明プリミティブの整列: 近接 -> 遠方 (Z 降順)
-        primitives.sort( function( a, b ) { return b.sort_z - a.sort_z; } );
-
-        const gl = this._glenv.context;
-        gl.disable( gl.BLEND );
-        gl.depthMask( true );
-
-        for ( const primitive of primitives ) {
-            primitive.draw( stage );
-        }
     }
 
 
@@ -81,32 +70,13 @@ export class Renderer {
         // 半透明プリミティブの整列: 遠方 -> 近接 (Z 昇順)
         primitives.sort( function( a, b ) { return a.sort_z - b.sort_z; } );
 
-        const gl = this._glenv.context;
-
-        // C = Cs + (1 - As) Cd
-        gl.blendFuncSeparate( gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE );
-
-        if ( stage.getRenderTarget() === RenderStage.RenderTarget.SCENE ) {
-            gl.enable( gl.BLEND );
-        }
-        else {
-            gl.disable( gl.BLEND );
-        }
-
-        gl.depthMask( false );
-
+        const scene = stage.getRenderTarget() === RenderStage.RenderTarget.SCENE;
+        const state = scene ? TRANSLUCENT_STATE : TRANSLUCENT_RID_STATE;
         for ( const primitive of primitives ) {
-            primitive.draw( stage );
+            stage.encodeOrSkipPrimitive( primitive, state );
         }
-
-        // 既定状態に戻す
-        gl.blendFuncSeparate( gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE );
-        gl.disable( gl.BLEND );
-        gl.depthMask( true );
     }
 
-
-    private readonly _glenv: GLEnv;
 
     // 不透明プリミティブ
     private readonly _op_primitives: Primitive[];

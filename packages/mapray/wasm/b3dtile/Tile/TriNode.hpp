@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "Base.hpp"
 #include <cassert>
@@ -7,34 +7,45 @@
 namespace b3dtile {
 
 /** @brief 三角形ツリーのノード
+ *
+ *  ノードは [data, end) の領域に収まっていなければならない。信頼できないタイル
+ *  のためにこの領域を出る読み込みを拒否し、拒否したことを is_valid() で伝える。
  */
 class Tile::TriNode : Base {
 
-    enum class Type {
-        NONE   = 0,
-        BRANCH = 1,
-        LEAF   = 2,
-    };
-
   public:
-    /** @brief 初期化
+    /** @brief 初期化 (最上位ノード)
+     *
+     *  @param data  最上位ノードの先頭
+     *  @param size  data から読み込めるバイト数
      */
-    explicit
-    TriNode( const byte_t* data )
-        : type_{ Type::BRANCH },
-          data_{ data } {}
+    TriNode( const byte_t* data,
+             size_t        size )
+        : type_{ TriNodeType::BRANCH },
+          data_{ data },
+          end_{ data + size },
+          valid_{ true } {}
+
+
+    /** @brief ノードを読めたか
+     *
+     *  タイルが不正で境界検査に失敗したとき false。このとき種類とデータは
+     *  意味を持たない。
+     */
+    bool
+    is_valid() const { return valid_; }
 
 
     bool
-    is_none() const { return type_ == Type::NONE; }
+    is_none() const { return type_ == TriNodeType::NONE; }
 
 
     bool
-    is_branch_type() const { return type_ == Type::BRANCH; }
+    is_branch_type() const { return type_ == TriNodeType::BRANCH; }
 
 
     bool
-    is_leaf_type() const { return type_ == Type::LEAF; }
+    is_leaf_type() const { return type_ == TriNodeType::LEAF; }
 
 
     /** @brief 子ノードを取得
@@ -49,118 +60,86 @@ class Tile::TriNode : Base {
     {
         assert( is_branch_type() );
 
-        const byte_t* cursor = data_;
+        TriBranch branch;
 
-        // TREE_SIZE
-        size_t tree_size = read_value<uint16_t>( cursor );
-
-        // CHILDREN
-        const unsigned children = read_value<uint16_t>( cursor );
-
-        if ( tree_size == 0 ) {
-            // TREE_SIZE_EX
-            tree_size = read_value<uint32_t>( cursor );
+        if ( !read_tri_branch( data_, end_, branch ) ) {
+            return invalid_node();
         }
+
+        const byte_t* cursor = branch.contents;
 
         // cindex より前の子を読み飛ばす
         for ( size_t i = 0; i < cindex; ++i ) {
-            const auto cnode_type = static_cast<Type>( (children >> (2 * i)) & 0b11u );
-            if ( cnode_type == Type::BRANCH ) {
-                cursor = skip_branch( cursor );
+            const auto cnode_type = get_tri_child_type( branch.children, i );
+
+            if ( cnode_type == TriNodeType::BRANCH ) {
+                TriBranch sibling;
+                if ( !read_tri_branch( cursor, branch.subtree_end, sibling ) ) {
+                    return invalid_node();
+                }
+                cursor = sibling.subtree_end;
             }
-            else if ( cnode_type == Type::LEAF ) {
-                cursor = skip_leaf<BiType>( cursor );
+            else if ( cnode_type == TriNodeType::LEAF ) {
+                TriLeaf sibling;
+                if ( !read_tri_leaf( cursor, branch.subtree_end, sizeof( BiType ), sibling ) ) {
+                    return invalid_node();
+                }
+                cursor = sibling.leaf_end;
             }
-            else {
-                assert( cnode_type == Type::NONE );
+            else if ( cnode_type != TriNodeType::NONE ) {
+                // 未定義のノード種類
+                return invalid_node();
             }
         }
 
-        const auto type = static_cast<Type>( (children >> (2 * cindex)) & 0b11u );
-        return TriNode{ type, cursor };
-    }
-
-
-    /** @brief 三角形ブロック数を取得
-     */
-    size_t
-    num_tblocks() const
-    {
-        assert( is_leaf_type() );
-
-        const byte_t* cursor = data_;
-
-        // NUM_BLOCKS
-        const size_t num_blocks = read_value<uint32_t>( cursor );
-
-        return num_blocks;
+        return TriNode{ get_tri_child_type( branch.children, cindex ),
+                        cursor,
+                        branch.subtree_end };
     }
 
 
     /** @brief 三角形ブロックのインデックス配列を取得
+     *
+     *  @tparam BiType  三角形ブロックインデックスの型
+     *
+     *  @param[out] out  BLOCK_INDICES の位置と要素数 (成功時のみ有効)
+     *
+     *  @return 境界検査に成功したとき true
      */
     template<typename BiType>
-    const BiType*
-    get_tblock_indices() const
+    bool
+    get_tblocks( TriLeaf& out ) const
     {
         assert( is_leaf_type() );
 
-        const auto offset = sizeof( uint32_t );
-
-        return get_pointer<BiType>( data_, offset );
+        return read_tri_leaf( data_, end_, sizeof( BiType ), out );
     }
 
 
   private:
-    TriNode( Type          type,
-             const byte_t* data )
+    TriNode( TriNodeType   type,
+             const byte_t* data,
+             const byte_t*  end )
         : type_{ type },
-          data_{ data } {}
+          data_{ data },
+          end_{ end },
+          valid_{ true } {}
 
 
-    /** @brief 枝ノードを読み飛ばし
-     */
-    static const byte_t*
-    skip_branch( const byte_t* data )
+    static TriNode
+    invalid_node()
     {
-        const byte_t* cursor = data;
-
-        // TREE_SIZE
-        size_t tree_size = read_value<uint16_t>( cursor );
-
-        // CHILDREN
-        read_value<uint16_t>( cursor );
-
-        if ( tree_size == 0 ) {
-            // TREE_SIZE_EX
-            tree_size = read_value<uint32_t>( cursor );
-        }
-
-        return data + WORD_SIZE * tree_size;
-    }
-
-
-    /** @brief 葉ノードを読み飛ばし
-     */
-    template<typename BiType>
-    static const byte_t*
-    skip_leaf( const byte_t* data )
-    {
-        const byte_t* cursor = data;
-
-        // NUM_BLOCKS
-        const size_t num_blocks = read_value<uint32_t>( cursor );
-
-        // BLOCK_INDICES
-        cursor += get_aligned<4>( sizeof( BiType ) * num_blocks );
-
-        return cursor;
+        TriNode node{ TriNodeType::NONE, nullptr, nullptr };
+        node.valid_ = false;
+        return node;
     }
 
 
   private:
-    Type          type_;
+    TriNodeType   type_;
     const byte_t* data_;
+    const byte_t*  end_;  // data_ から読み込める領域の終端
+    bool         valid_;
 
 };
 

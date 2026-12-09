@@ -312,11 +312,11 @@ export class PointFeature extends Feature {
 export class LineStringFeature extends Feature {
 
     /**
-     * これは 1 個以上の [[GeometryPart]] インスタンスの配列である。
+     * これは 1 個以上の {@link GeometryPart} インスタンスの配列である。
      *
-     * 個々の [[GeometryPart]] インスタンスは 2 個以上の頂点を持つ。
+     * 個々の {@link GeometryPart} インスタンスは 2 個以上の頂点を持つ。
      *
-     * [[GeometryPart]] インスタンス内の隣り合う点は線分で結ばれている
+     * {@link GeometryPart} インスタンス内の隣り合う点は線分で結ばれている
      * と考える。
      */
     readonly geom_parts: GeometryPart[];
@@ -434,7 +434,7 @@ export class PolygonFeature extends Feature {
      *
      * 1 つまたは複数の多角形を表現する。
      *
-     * [[GeometryPart]] インスタンスは 3 個以上の頂点を持ち、外側境界
+     * {@link GeometryPart} インスタンスは 3 個以上の頂点を持ち、外側境界
      * または内側境界を表現する多角形である。
      *
      * 内側境界は、ある外側境界の内側に包含され、その外側境界の多角形

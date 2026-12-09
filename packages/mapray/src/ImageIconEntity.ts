@@ -1,9 +1,10 @@
-import Entity from "./Entity";
+import Entity, { isJsonValueGiven, isRequiredJsonEntryValueGiven, getLastJsonEntry } from "./Entity";
 import Primitive from "./Primitive";
 import Scene from "./Scene";
 import Mesh from "./Mesh";
 import GLEnv from "./GLEnv";
-import Texture, { Option as TextureOption } from "./Texture";
+import Texture from "./Texture";
+import SamplerState from "./gpu/SamplerState";
 import ImageIconMaterial from "./ImageIconMaterial";
 import GeoMath, { Vector2, Vector3, Matrix } from "./GeoMath";
 import GeoPoint from "./GeoPoint";
@@ -13,19 +14,68 @@ import EntityRegion from "./EntityRegion";
 import { ImageIconLoader, IconLoaderItem } from "./IconLoader";
 import Dom from "./util/Dom";
 import Color from "./util/Color";
-import BindingBlock from "./animation/BindingBlock";
 import EasyBindingBlock from "./animation/EasyBindingBlock";
 import Curve from "./animation/Curve";
 import Type from "./animation/Type";
 import AnimUtil from "./animation/AnimUtil";
 import Resource, { URLResource } from "./Resource";
 import AbstractPointEntity from "./AbstractPointEntity";
+import { TextureSizeLimit, TextureSize } from "./TextureSizeLimit";
+import { MaprayError, LogCode, LogLevel, LogSource, describeValue } from "./MaprayError";
+import { hasFiniteComponents, reportVector } from "./RenderValueGuard";
 
 
 /**
  * 画像アイコンエンティティ
+ *
+ * 1 つのエンティティは 1 つの画像を 1 つの位置に表示する。
+ * 画像を {@link setImage}、位置を {@link setPosition} で設定し、両方がそろった時点で描画の対象になる。
+ *
+ * @animationBinding
+ *
+ * | Name        | Type                      |
+ * | ----------- | ------------------------- |
+ * | position    | vector3                   |
+ * | size        | vector2, number           |
+ * | image       | string                    |
+ *
+ * @example
+ * ```ts
+ * const icon = new mapray.ImageIconEntity( viewer.scene );
+ * icon.setImage( "./icon.png" );
+ * icon.setSize( [ 32, 32 ] );
+ * icon.setPosition( new mapray.GeoPoint( 139.7, 35.6, 100 ) );
+ * viewer.scene.addEntity( icon );
+ * ```
  */
-class ImageIconEntity extends AbstractPointEntity<ImageIconEntity.ImageEntry> {
+class ImageIconEntity extends AbstractPointEntity {
+
+    /** 描画に使う entry。位置と画像の両方が設定されるまでは空で、そろった後は 1 件 */
+    private _entries: ImageIconEntity.ImageEntry[] = [];
+
+    private _image: string | HTMLImageElement | HTMLCanvasElement | null = null;
+
+    /** {@link _setImageResource} で {@link _image} に使ったローダー。{@link setImage} で設定した画像では `null` */
+    private _image_loader: ImageIconLoader | null = null;
+
+    /** {@link _setImageResource} で設定した {@link _image} の Resource を得られなかったか */
+    private _image_unresolved: boolean = false;
+
+    /** {@link _image} の読み込みを {@link ImageIconEntity.ImageUsage.isCanceled} で捨てたか。真なら同じ画像を設定し直したときに読み込み直す */
+    private _image_discarded: boolean = false;
+
+    /** {@link _switchIcon} を呼んだ回数。同じアイコンに登録した古い呼び出しの onEnd を見分ける */
+    private _image_set_count: number = 0;
+
+    /** 描画に使う値。setter で値が変わったら null にし、次に読むときに作り直す */
+    private _draw_values: ImageIconEntity.DrawValues | null = null;
+
+    private _icon: IconLoaderItem | null = null;
+
+    /** 最後に設定した画像のうち、読み込みを待っているもの。読み込み終えるまで {@link icon} は直前の画像のまま */
+    private _pending_icon: IconLoaderItem | null = null;
+
+    private _transform?: Resource.TransformCallback;
 
     private _primitive_producer: ImageIconEntity.PrimitiveProducer;
 
@@ -35,7 +85,10 @@ class ImageIconEntity extends AbstractPointEntity<ImageIconEntity.ImageEntry> {
 
     private _alpha_clip_threshold: number;
 
-    private _mask_color?: Vector3;
+    private _mask_color?: Readonly<Vector3>;
+
+    /** {@link _mask_color} を指定したオプションの名前 */
+    private _mask_color_feature: string;
 
 
     /**
@@ -47,30 +100,29 @@ class ImageIconEntity extends AbstractPointEntity<ImageIconEntity.ImageEntry> {
         super( scene, opts );
 
         // 親プロパティ
-        this._parent_props = {
-            size: undefined,
-            origin: undefined,
-        };
+        this._parent_props = {};
 
         this._alpha_clipping = opts.alpha_clipping ?? true;
         this._alpha_clip_threshold = opts.alpha_clip_threshold ?? ImageIconEntity.DEFAULT_ALPHA_CLIP_THRESHOLD;
 
         if ( opts.mask_color ) {
             this._mask_color = Color.createOpaqueColorFromBytes( opts.mask_color );
+            this._mask_color_feature = "ImageIconEntity.Option.mask_color";
         }
         else if ( opts.mask_color_normalized ) {
-            this._mask_color = opts.mask_color_normalized;
+            this._mask_color = GeoMath.copyVector3( opts.mask_color_normalized, GeoMath.createVector3f() );
+            this._mask_color_feature = "ImageIconEntity.Option.mask_color_normalized";
         }
         else {
             this._mask_color = undefined;
+            this._mask_color_feature = "ImageIconEntity.Option.mask_color";
         }
+
+        this._transform = opts.transform;
 
         // Entity.PrimitiveProducer インスタンス
         this._primitive_producer = new ImageIconEntity.PrimitiveProducer( this );
 
-        // @ts-ignore
-        const block = this._animation as EasyBindingBlock;
-        block.addDescendantUnbinder( () => { this._unbindDescendantAnimations(); } );
         this._setupAnimationBindingBlock();
 
         // 生成情報から設定
@@ -80,23 +132,10 @@ class ImageIconEntity extends AbstractPointEntity<ImageIconEntity.ImageEntry> {
     }
 
 
-    /**
-     */
+    /** @internal */
     getPrimitiveProducer(): ImageIconEntity.PrimitiveProducer
     {
         return this._primitive_producer;
-    }
-
-
-    /**
-     * EasyBindingBlock.DescendantUnbinder 処理
-     */
-    private _unbindDescendantAnimations()
-    {
-        // すべてのエントリーを解除
-        for ( let entry of this._entries ) {
-            entry.animation.unbindAllRecursively();
-        }
     }
 
 
@@ -105,10 +144,10 @@ class ImageIconEntity extends AbstractPointEntity<ImageIconEntity.ImageEntry> {
      */
     private _setupAnimationBindingBlock()
     {
-        // @ts-ignore
         const block = this._animation as EasyBindingBlock;  // 実体は EasyBindingBlock
 
         const number = Type.find( "number" );
+        const string = Type.find( "string" );
         const vector2 = Type.find( "vector2" );
 
         // パラメータ名: size
@@ -133,12 +172,29 @@ class ImageIconEntity extends AbstractPointEntity<ImageIconEntity.ImageEntry> {
                 this.setSize( size_temp );
             }
         } );
+
+        // パラメータ名: image
+        // パラメータ型: string
+        //   画像の URL。空文字列は使えず、相対 URL は `/` を含むものに限る。使えない値はログに出して読み飛ばす
+        block.addEntry( "image", [string], null, (value: string) => {
+            const error = this._setImageOrCatch( value );
+            if ( error === undefined ) {
+                this.__clearRenderValueLog( IMAGE_ANIMATION_SUBJECT );
+            }
+            else {
+                this.__logRenderValueOnce( "ImageIconEntity.setImage()", IMAGE_ANIMATION_SUBJECT, LogLevel.WARNING, MaprayError.codeOf( error, LogCode.INVALID_VALUE ),
+                    MaprayError.messageOf( error ) + "; " + IMAGE_ANIMATION_SUBJECT + " is ignored", toLogUrl( value ) );
+            }
+        } );
     }
 
 
     /**
      * アイコンのサイズを指定
-     * @param size  アイコンのピクセルサイズ
+     *
+     * 未設定なら画像の大きさで表示する。
+     *
+     * @param size  アイコンのピクセルサイズ。各要素は 0 以上の有限の数
      */
     setSize( size: Vector2 ) {
         this._setVector2Property( "size", size );
@@ -147,10 +203,96 @@ class ImageIconEntity extends AbstractPointEntity<ImageIconEntity.ImageEntry> {
 
     /**
      * アイコンの原点位置を指定
-     * @param origin  アイコンの原点位置
+     *
+     * @param origin  アイコンの原点位置。左上を (0, 0)、右下を (1, 1) とする。各要素は有限の数
      */
     setOrigin( origin: Vector2 ) {
         this._setVector2Property( "origin", origin );
+    }
+
+
+    /**
+     * 描画に使う値を取得
+     *
+     * setter とオプションで保持した値のうち、描画を壊す値を既定値に置き換えたもの。
+     * setter で値が変わった後の最初の呼び出しで作り、次に値が変わるまで同じものを返す。
+     *
+     * @internal
+     */
+    getDrawValues(): ImageIconEntity.DrawValues
+    {
+        return this._draw_values ??= this._resolveDrawValues();
+    }
+
+
+    /**
+     * setter とオプションで保持した値から描画に使う値を作る
+     *
+     * @internal
+     */
+    private _resolveDrawValues(): ImageIconEntity.DrawValues
+    {
+        const props = this._parent_props;
+
+        const size = props.size !== undefined && isUsableSize( props.size ) ? props.size : null;
+
+        const origin = props.origin !== undefined && hasFiniteComponents( props.origin, 2 ) ? props.origin : ImageIconEntity.DEFAULT_ORIGIN;
+
+        const alpha_clip_threshold = isFiniteFloat32( this._alpha_clip_threshold ) ? this._alpha_clip_threshold : ImageIconEntity.DEFAULT_ALPHA_CLIP_THRESHOLD;
+
+        const mask = this._mask_color;
+        const mask_color = mask !== undefined && isFiniteFloat32( mask[0] ) && isFiniteFloat32( mask[1] ) && isFiniteFloat32( mask[2] ) ? mask : undefined;
+
+        return { size, origin, alpha_clip_threshold, mask_color };
+    }
+
+
+    /**
+     * 描画に使う値のうち、既定値に置き換えたものを warning でログに出す
+     *
+     * 描画の準備で、位置を確かめた後に呼ぶ。
+     *
+     * @internal
+     */
+    reportDrawValues(): void
+    {
+        const props  = this._parent_props;
+        const values = this.getDrawValues();
+
+        const size = props.size;
+        if ( size !== undefined && values.size === null ) {
+            const reason = hasFiniteComponents( size, 2 ) ? "which canvas cannot draw" : "which rendering cannot compute";
+            this.__logRenderValueOnce( "ImageIconEntity.setSize()", SIZE_SUBJECT, LogLevel.WARNING, LogCode.INVALID_VALUE,
+                SIZE_SUBJECT + " is [" + size[0] + ", " + size[1] + "], " + reason + "; the size of the image is used instead" );
+        }
+        else {
+            this.__clearRenderValueLog( SIZE_SUBJECT );
+        }
+
+        if ( props.origin !== undefined ) {
+            reportVector( this, "ImageIconEntity.setOrigin()", ORIGIN_SUBJECT, props.origin, values.origin );
+        }
+        else {
+            this.__clearRenderValueLog( ORIGIN_SUBJECT );
+        }
+
+        const threshold = this._alpha_clip_threshold;
+        if ( values.alpha_clip_threshold !== threshold ) {
+            this.__logRenderValueOnce( "ImageIconEntity.Option.alpha_clip_threshold", ALPHA_CLIP_THRESHOLD_SUBJECT, LogLevel.WARNING, LogCode.INVALID_VALUE,
+                ALPHA_CLIP_THRESHOLD_SUBJECT + " is " + threshold + ", which rendering cannot compute; " + values.alpha_clip_threshold + " is used instead" );
+        }
+        else {
+            this.__clearRenderValueLog( ALPHA_CLIP_THRESHOLD_SUBJECT );
+        }
+
+        const mask = this._mask_color;
+        if ( mask !== undefined && values.mask_color === undefined ) {
+            this.__logRenderValueOnce( this._mask_color_feature, MASK_COLOR_SUBJECT, LogLevel.WARNING, LogCode.INVALID_VALUE,
+                MASK_COLOR_SUBJECT + " is [" + mask[0] + ", " + mask[1] + ", " + mask[2] + "], which rendering cannot compute; no mask color is used instead" );
+        }
+        else {
+            this.__clearRenderValueLog( MASK_COLOR_SUBJECT );
+        }
     }
 
 
@@ -163,40 +305,269 @@ class ImageIconEntity extends AbstractPointEntity<ImageIconEntity.ImageEntry> {
 
 
     /**
-     * Add Image Icon
-     * @param image_src    画像
-     * @param position     位置
-     * @param props        プロパティ
-     * @return 追加したEntry
+     * 描画に使う entry
+     *
+     * @internal
      */
-    addImageIcon( image_src: string | HTMLImageElement | HTMLCanvasElement, position: GeoPoint, props: ImageIconEntity.ImageEntryOption = {} ): ImageIconEntity.ImageEntry
+    get entries(): ImageIconEntity.ImageEntry[] {
+        return this._entries;
+    }
+
+
+    /**
+     * 表示する画像
+     *
+     * 未設定なら `null`。{@link setImage} に渡した値をそのまま返す。
+     */
+    get image(): string | HTMLImageElement | HTMLCanvasElement | null
     {
-        var entry = new ImageIconEntity.ImageEntry( this, image_src, position, props );
-        this._entries.push( entry );
-        this._primitive_producer.onAddEntry();
-        return entry;
+        return this._image;
+    }
+
+
+    /**
+     * 表示する画像を設定
+     *
+     * 値の種類ごとに、次のように画像を用意する。
+     *
+     * - URL (文字列)
+     *   - その URL から読み込む。
+     *   - 空文字列は指定できない。
+     *   - 相対 URL は `./icon.png` のように `/` を含むものに限る。
+     *   - {@link ImageIconEntity.Option.transform} があれば、URL をそれで変換してから読み込む。
+     * - `HTMLImageElement`・`HTMLCanvasElement`
+     *   - 呼び出した時点の画素を使う。後から内容を変えても表示は変わらない。
+     *   - 画素を読めるもの (CORS を許可されていない別オリジンの画像を含まないもの) に限る。
+     *   - {@link ImageIconEntity.Option.transform} があれば、画素から作った data URL をそれで変換してから読み込む。
+     *   - `HTMLImageElement` は読み込みを終えたもの (`complete` が true のもの) に限り、`naturalWidth`・`naturalHeight` の大きさの画素を使う。`HTMLCanvasElement` は `width`・`height` の大きさの画素を使う。
+     *
+     * どの種類の値でも、次のように振る舞う。
+     *
+     * - 直前と同じ値なら何もしない。
+     * - 表示中の画像があれば、新しい画像を読み込み終えるまでその画像を表示し続け、読み込み終えた時点で切り替える。
+     * - 読み込みの途中で再び呼び出されたら、最後の画像だけに切り替える。
+     * - 新しい画像を読み込めなかったら何も表示せず、Viewer のログに出す。
+     *
+     * @param image  画像の URL、`HTMLImageElement`、または `HTMLCanvasElement`
+     *
+     * @throws MaprayError   `image` が空文字列か `/` を含まない相対 URL、読み込みを終えていないか大きさの無い `HTMLImageElement`、または画素の無い要素の場合 (画像は変わらない)
+     * @throws DOMException  `image` が画素を読めない要素の場合。`name` は `"SecurityError"` (画像は変わらない)
+     * @throws Error         `HTMLImageElement` の画素を読むための canvas の 2D コンテキストを作れない場合 (画像は変わらない)
+     */
+    setImage( image: string | HTMLImageElement | HTMLCanvasElement ): void
+    {
+        if ( this._image === image && !this._image_discarded ) {
+            return;
+        }
+
+        const resource = this._createImageResource( image );
+        this._image = image;
+        this._image_loader = null;
+        this._image_unresolved = false;
+        this._image_discarded = false;
+
+        this._switchIcon( getPageIconLoader( this._transform ).load( resource ) );
+    }
+
+
+    /**
+     * 解決済みの Resource から画像を読み込んで表示する
+     *
+     * {@link setImage} と同じく、新しい画像を読み込み終えるまで表示中の画像を表示し続け、最後に設定した画像だけに切り替える。
+     * 直前と同じ `image` を同じ `loader` で設定し、Resource を得られたかどうかも同じなら何もせず、その画像のアイコンを返す。
+     *
+     * @param image   {@link image} が返す値
+     * @param source  画像の Resource。読み込む前に失敗が分かった場合はその理由
+     * @param loader  `source` を読み込むローダー
+     * @param usage   読み込みを終えた画像を反映するか、失敗をログに出すかの判定。省略時は常に反映し、ログに出す
+     * @returns `image` のアイコン
+     *
+     * @internal
+     */
+    _setImageResource( image: string, source: Resource | Error, loader: ImageIconLoader, usage?: ImageIconEntity.ImageUsage ): IconLoaderItem
+    {
+        const unresolved = source instanceof Error;
+        if ( this._image === image && this._image_loader === loader && this._image_unresolved === unresolved && !this._image_discarded ) {
+            const current = this._pending_icon ?? this._icon;
+            if ( current !== null ) {
+                return current;
+            }
+        }
+
+        this._image = image;
+        this._image_loader = loader;
+        this._image_unresolved = unresolved;
+        this._image_discarded = false;
+
+        const icon = source instanceof Error ? IconLoaderItem.createAborted( source ) : loader.load( source );
+        this._switchIcon( icon, usage );
+        return icon;
+    }
+
+
+    /**
+     * 最後に設定した画像のアイコンに切り替える
+     *
+     * 表示中の画像があれば、`icon` を読み込み終えるまでその画像を表示し続ける。
+     *
+     * @internal
+     */
+    private _switchIcon( icon: IconLoaderItem, usage?: ImageIconEntity.ImageUsage ): void
+    {
+        const set_count = ++this._image_set_count;
+
+        if ( this._icon !== null && this._icon.isLoaded() ) {
+            this._pending_icon = icon;
+            icon.onEnd( () => {
+                const latest = set_count === this._image_set_count;
+                if ( usage?.isCanceled() ) {
+                    if ( latest && this._pending_icon === icon ) {
+                        this._pending_icon = null;
+                        this._image_discarded = true;
+                    }
+                    return;
+                }
+                if ( latest && this._pending_icon === icon ) {
+                    this._pending_icon = null;
+                    this._icon = icon;
+                    this._primitive_producer.onImageLoaded( icon );
+                }
+                if ( !usage?.isFailureLogSuppressed() ) {
+                    this._logIfFailed( icon, set_count );
+                }
+            } );
+            return;
+        }
+
+        this._pending_icon = null;
+        this._icon = icon;
+        icon.onEnd( () => {
+            const latest = set_count === this._image_set_count;
+            if ( usage?.isCanceled() ) {
+                // 画像を共有する他の Entity のため icon は中断せず、この Entity の参照だけを描かない項目にする
+                if ( latest && this._icon === icon ) {
+                    this._icon = IconLoaderItem.createAborted( new Error( "the image is no longer used" ) );
+                    this._image_discarded = true;
+                }
+                return;
+            }
+            if ( latest && this._icon === icon ) {
+                this._primitive_producer.onImageLoaded( icon );
+            }
+            if ( !usage?.isFailureLogSuppressed() ) {
+                this._logIfFailed( icon, set_count );
+            }
+        } );
+
+        this._ensureEntry();
+        this._primitive_producer.onChangeChildProperty();
+    }
+
+
+    /**
+     * 画像を読み込む Resource を作る
+     *
+     * 読み込みの準備ができない値なら、その理由を書いた例外を投げる。
+     */
+    private _createImageResource( image: string | HTMLImageElement | HTMLCanvasElement ): URLResource
+    {
+        if ( typeof image === "string" ) {
+            // URLResource は空文字列を現在のページの URL として扱う
+            if ( image === "" ) {
+                throw new MaprayError( LogCode.INVALID_VALUE, "the image URL is empty; give a URL such as \"./icon.png\"", { feature: "image" } );
+            }
+            try {
+                return new URLResource( image, { transform: this._transform } );
+            }
+            catch ( error ) {
+                throw new MaprayError( LogCode.UNSUPPORTED_FEATURE, "the image URL " + JSON.stringify( image ) + " is not supported (" + MaprayError.messageOf( error ) + "); give a URL that contains \"/\", such as \"./icon.png\"", { feature: "image", url: toLogUrl( image ) } );
+            }
+        }
+
+        if ( image instanceof HTMLImageElement && ( !image.complete || image.naturalWidth === 0 ) ) {
+            throw new MaprayError( LogCode.INVALID_VALUE, "the image element has not been loaded or has no size", { feature: "image" } );
+        }
+
+        // 画素を読めない要素の SecurityError はそのまま伝える
+        const url = Dom.toBase64String( image );
+        try {
+            return new URLResource( url, { transform: this._transform } );
+        }
+        catch {
+            throw new MaprayError( LogCode.INVALID_VALUE, "the image element has no pixels", { feature: "image" } );
+        }
+    }
+
+
+    /**
+     * 最後に画像を設定したときに始めた読み込みに失敗していたら、1 回ログに出す
+     *
+     * @param set_count  `icon` に切り替えた呼び出しでの {@link _image_set_count}
+     */
+    private _logIfFailed( icon: IconLoaderItem, set_count: number ): void
+    {
+        // 後から別の値を設定していれば、この読み込みの画像はもう使わないので出さない
+        if ( icon.status !== IconLoaderItem.Status.ABORTED || set_count !== this._image_set_count ) {
+            return;
+        }
+        const image = this._image;
+        const url = toLogUrl( image );
+        const reason  = icon.error !== undefined ? " (" + MaprayError.messageOf( icon.error ) + ")" : "";
+        const source  = url !== undefined ? JSON.stringify( url ) : typeof image === "string" ? "of the data URL" : "of the element";
+        const message = "the image " + source + " cannot be loaded" + reason + "; nothing is shown";
+        const code = MaprayError.codeOf( icon.error, LogCode.FETCH_ERROR );
+        this.scene.log( new MaprayError( code, message, { level: LogLevel.ERROR, feature: "image", url, target: this } ), LogSource.ENTITY );
+    }
+
+
+    /**
+     * 描画に使うアイコン画像
+     *
+     * @internal
+     */
+    get icon(): IconLoaderItem | null
+    {
+        return this._icon;
+    }
+
+
+    /** @internal */
+    protected override onChangeAltitudeMode( _prev_mode: AltitudeMode ): void
+    {
+        this._primitive_producer.onChangeAltitudeMode();
+    }
+
+
+    /** @internal */
+    protected override onChangePosition(): void
+    {
+        this._ensureEntry();
+        this._primitive_producer.onChangeChildProperty();
+    }
+
+
+    private _ensureEntry()
+    {
+        if ( this._entries.length === 0 && this.has_position && this._icon !== null ) {
+            this._entries.push( new ImageIconEntity.ImageEntry( this ) );
+        }
     }
 
 
     /**
      * 専用マテリアルを取得
+     *
+     * @internal
      */
-    private _getMaterial( render_target: RenderStage.RenderTarget )
+    _getMaterial( render_target: RenderStage.RenderTarget )
     {
-        var scene = this.scene;
+        const scene = this.scene;
+        const material_cache = scene.viewer.material_cache;
         if ( render_target === RenderStage.RenderTarget.SCENE ) {
-            if ( !scene._ImageEntity_image_material ) {
-                // scene にマテリアルをキャッシュ
-                scene._ImageEntity_image_material = new ImageIconMaterial( scene.glenv );
-            }
-            return scene._ImageEntity_image_material;
+            return material_cache.image_icon_material ??= new ImageIconMaterial( scene.glenv );
         }
         else if (render_target === RenderStage.RenderTarget.RID) {
-            if ( !scene._ImageEntity_image_material_pick ) {
-                // scene にマテリアルをキャッシュ
-                scene._ImageEntity_image_material_pick = new ImageIconMaterial( scene.glenv, { ridMaterial: true } );
-            }
-            return scene._ImageEntity_image_material_pick;
+            return material_cache.image_icon_pick_material ??= new ImageIconMaterial( scene.glenv, { ridMaterial: true } );
         }
         else {
             throw new Error("unknown render target: " + render_target);
@@ -204,50 +575,81 @@ class ImageIconEntity extends AbstractPointEntity<ImageIconEntity.ImageEntry> {
     }
 
 
-    private _setValueProperty( name: string, value: any )
+    private _setVector2Property( name: "size" | "origin", value: Vector2 )
     {
-        var props = this._parent_props;
-        if ( props[name] != value ) {
-            props[name] = value;
-            this._primitive_producer.onChangeParentProperty();
+        const dst = this._parent_props[name];
+        if ( dst === undefined ) {
+            this._parent_props[name] = GeoMath.copyVector2( value, GeoMath.createVector2f() );
         }
-    }
-
-    private _setVector2Property( name: string, value: Vector2 )
-    {
-        var dst = this._parent_props[name];
-        if ( !dst ) {
-            this._parent_props[name] = GeoMath.createVector2f( value );
-            this._primitive_producer.onChangeParentProperty();
-        }
-        else if ( dst[0] !== value[0] || dst[1] !== value[1] ) {
+        // 保持する値は float32 なので、float32 にした値で比べる (そのまま比べると同じ値でも変わったことになる)
+        else if ( dst[0] !== Math.fround( value[0] ) || dst[1] !== Math.fround( value[1] ) ) {
             GeoMath.copyVector2( value, dst );
-            this._primitive_producer.onChangeParentProperty();
         }
+        else {
+            return;
+        }
+        this._draw_values = null;
+        this._primitive_producer.onChangeParentProperty();
     }
 
     private _setupByJson( json: ImageIconEntity.Json )
     {
-        var position = new GeoPoint();
+        // 派生クラスの初期化前に呼ばれるので、派生クラスが override できる setSize()・setOrigin() は通さない
+        if ( isJsonValueGiven( this, "size",   json.size,   "an array" ) ) this._setVector2Property( "size",   json.size );
+        if ( isJsonValueGiven( this, "origin", json.origin, "an array" ) ) this._setVector2Property( "origin", json.origin );
 
-        for ( let entry of json.entries ) {
-            position.setFromArray( entry.position );
-            this.addImageIcon( entry.image_src, position, entry );
+        const entry = getLastJsonEntry<ImageIconEntity.ImageIconJson>( this, json.entries );
+        if ( entry === undefined ) {
+            return;
         }
-
-        if ( json.size )     this.setSize( json.size );
-        if ( json.origin )   this.setOrigin( json.origin );
+        // entry の値を後に設定して、json の直下の値より優先する
+        if ( isJsonValueGiven( this, "size",   entry.size,   "an array" ) ) this._setVector2Property( "size",   entry.size );
+        if ( isJsonValueGiven( this, "origin", entry.origin, "an array" ) ) this._setVector2Property( "origin", entry.origin );
+        if ( isJsonValueGiven( this, "transform", entry.transform, "a function" ) ) this._transform ??= entry.transform;
+        const image_src: unknown = entry.image_src;
+        if ( isRequiredJsonEntryValueGiven( this, "image_src", image_src, "a string", "nothing is shown" ) ) {
+            if ( typeof image_src !== "string" ) {
+                this._logJsonImageProblem( LogCode.INVALID_VALUE, "image_src " + describeValue( image_src ) + " of the entry is not a string; nothing is shown", undefined );
+            }
+            else {
+                const error = this._setImageOrCatch( image_src );
+                if ( error !== undefined ) {
+                    this._logJsonImageProblem( MaprayError.codeOf( error, LogCode.INVALID_VALUE ), MaprayError.messageOf( error ) + "; nothing is shown", toLogUrl( image_src ) );
+                }
+            }
+        }
+        this._setPositionByJson( entry.position );
     }
 
-    
+
     /**
-     * IDでEntryを取得
-     * @param id  ID
-     * @return IDが一致するEntry（無ければundefined）
+     * {@link setImage} で画像を設定する
+     *
+     * @returns {@link setImage} が投げた `MaprayError`。設定できたら `undefined`
      */
-    getEntry( id: string ): ImageIconEntity.ImageEntry | undefined
+    private _setImageOrCatch( image: string ): MaprayError | undefined
     {
-        return this._entries.find((entry) => entry.id === id);
+        try {
+            this.setImage( image );
+            return undefined;
+        }
+        catch ( error ) {
+            if ( error instanceof MaprayError ) {
+                return error;
+            }
+            throw error;
+        }
+    }
+
+
+    /**
+     * json の entry の画像を設定できなかったことをログに出す
+     *
+     * `feature` は json のほかのキーと同じくキーの名前にする。読み込みの失敗は json から設定した画像でも {@link setImage} と同じ `image`。
+     */
+    private _logJsonImageProblem( code: LogCode, message: string, url: string | undefined ): void
+    {
+        this.scene.log( new MaprayError( code, message, { level: LogLevel.WARNING, feature: "image_src", url, target: this } ), LogSource.ENTITY );
     }
 
 
@@ -272,7 +674,7 @@ class ImageIconEntity extends AbstractPointEntity<ImageIconEntity.ImageEntry> {
     /**
      * @internal
      */
-    getMaskColor(): Vector3 | undefined
+    getMaskColor(): Readonly<Vector3> | undefined
     {
         return this._mask_color;
     }
@@ -294,13 +696,52 @@ export const DEFAULT_ORIGIN      = GeoMath.createVector2f( [ 0.5, 0.5 ] );
 export const DEFAULT_ALPHA_CLIP_THRESHOLD = 0.5;
 
 
+/**
+ * {@link ImageIconEntity._setImageResource} で設定した画像の使われ方
+ *
+ * @internal
+ */
+export class ImageUsage {
+
+    private readonly _check_canceled: () => boolean;
+
+    private readonly _is_failure_log_suppressed: () => boolean;
+
+    private _canceled: boolean = false;
+
+    /**
+     * @param check_canceled             画像の読み込みを取り消したかの判定
+     * @param is_failure_log_suppressed  {@link isFailureLogSuppressed} の判定
+     */
+    constructor( check_canceled: () => boolean, is_failure_log_suppressed: () => boolean )
+    {
+        this._check_canceled            = check_canceled;
+        this._is_failure_log_suppressed = is_failure_log_suppressed;
+    }
+
+    /**
+     * 読み込みを取り消したか。真なら読み込みを終えた画像を表示に反映せず、失敗もログに出さない
+     *
+     * `check_canceled` が一度真を返したら、以後は判定を呼ばず真を返し続ける。
+     */
+    isCanceled(): boolean
+    {
+        return this._canceled ||= this._check_canceled();
+    }
+
+    /** 読み込みの失敗をログに出さないか。取り消しと違い、偽に戻ることがある */
+    isFailureLogSuppressed(): boolean
+    {
+        return this._is_failure_log_suppressed();
+    }
+}
+
 
 export interface Option extends Entity.Option {
     json?: ImageIconEntity.Json;
    
     /**
      * アルファクリップ有効フラグ
-     * 追加した画像全てに適応されます
      * 省略時はtrue
      */
     alpha_clipping?: boolean;
@@ -313,30 +754,61 @@ export interface Option extends Entity.Option {
 
     /**
      * マスク色(0 ~ 255)
-     * 追加した画像全てに適応されます
      */
     mask_color?: Vector3;
 
     /**
      * マスク色(0.0 ~ 1.0)
-     * 追加した画像全てに適応されます
      */
     mask_color_normalized?: Vector3;
+
+    /**
+     * URL 変換関数
+     *
+     * {@link ImageIconEntity.setImage} に渡した画像を読み込むときに、その URL の変換に使う。
+     */
+    transform?: Resource.TransformCallback;
 }
 
 
 
-export class Props {
-    json?: ImageIconEntity.Json;
+/**
+ * {@link ImageIconEntity.setSize} と {@link ImageIconEntity.setOrigin} で設定した値
+ *
+ * @internal
+ */
+export interface Props {
+    size?: Vector2;
 
-    transform?: Resource.TransformCallback;
+    origin?: Vector2;
+}
 
-    [key: string]: any;
+
+
+/**
+ * 描画に使う値 ({@link ImageIconEntity.getDrawValues})
+ *
+ * @internal
+ */
+export interface DrawValues {
+    /** アイコンの大きさ。`null` なら画像の大きさ */
+    size: Readonly<Vector2> | null;
+
+    origin: Readonly<Vector2>;
+
+    alpha_clip_threshold: number;
+
+    mask_color: Readonly<Vector3> | undefined;
+
 }
 
 
 
 export interface Json extends Entity.Json {
+
+    /**
+     * 複数の要素を与えた場合は最後の要素だけを使う。
+     */
     entries: ImageIconJson[];
 
     size?: Vector2;
@@ -353,43 +825,19 @@ export interface ImageIconJson {
     /** アイコンサイズ */
     size?: Vector2;
 
-    /** Entryを識別するID */
-    id?: string;
-
-    /** URL変換関数 */
-    transform?: Resource.TransformCallback;
-}
-
-
-
-export interface ImageEntryProps {
-    /** アイコンサイズ */
-    size?: Vector2;
-
-    /** Entryを識別するID */
-    id?: string;
-
-    /** URL変換関数 */
-    transform?: Resource.TransformCallback;
-
+    /** アイコンの原点位置 */
     origin?: Vector2;
 
-    [ key: string ]: any;
-}
-
-
-
-export interface ImageEntryOption {
-    /** アイコンサイズ */
-    size?: Vector2;
-
-    /** Entryを識別するID */
+    /** シーン JSON のスキーマにあるキー。値は使わない */
     id?: string;
 
-    /** URL変換関数 */
+    /**
+     * URL 変換関数
+     *
+     * {@link ImageIconEntity.Option.transform} を指定しなかったときだけ使う。
+     * 関数なのでシーンファイルには書けず、JavaScript から json を渡すときだけ使える。
+     */
     transform?: Resource.TransformCallback;
-
-    origin?: Vector2;
 }
 
 
@@ -412,7 +860,7 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
         image: null | Texture,
         alpha_clipping: boolean,
         alpha_clip_threshold: number,
-        mask_color: Vector3 | undefined,
+        mask_color: Readonly<Vector3> | undefined,
     };
 
     private _primitive: Primitive;
@@ -425,6 +873,8 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
 
     private _transform: Matrix;
 
+    private readonly _texture_limit: TextureSizeLimit;
+
 
     /**
      * @param entity
@@ -434,6 +884,7 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
         super( entity );
 
         this._glenv = entity.scene.glenv;
+        this._texture_limit = new TextureSizeLimit( this._glenv );
         this._dirty = true;
 
         // プリミティブの要素
@@ -446,12 +897,10 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
         };
 
         // プリミティブ
-        // @ts-ignore
         var primitive = new Primitive( this._glenv, null, entity._getMaterial( RenderStage.RenderTarget.SCENE ), this._transform );
         primitive.properties = this._properties;
         this._primitive = primitive;
 
-        // @ts-ignore
         var pickPrimitive = new Primitive( this._glenv, null, entity._getMaterial( RenderStage.RenderTarget.RID ), this._transform );
         pickPrimitive.properties = this._properties;
         this._pickPrimitive = pickPrimitive;
@@ -472,7 +921,8 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
     {
         const region = new EntityRegion();
 
-        for ( let {position} of this.getEntity().entries ) {
+        const position = this.getEntity().getPositionRef();
+        if ( position !== null ) {
             region.addPoint( position );
         }
 
@@ -525,17 +975,6 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
 
 
     /**
-     * エントリが追加されたことを通知
-     */
-    onAddEntry()
-    {
-        // 変化した可能性がある
-        this.needToCreateRegions();
-        this._dirty = true;
-    }
-
-
-    /**
      * 
      */
     onImageLoaded( image: IconLoaderItem ) {
@@ -552,7 +991,7 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
      * プリミティブの更新
      *
      * 入力:
-     *   this.entity._entries
+     *   this.entity.entries
      *   this._dirty
      * 出力:
      *   this._transform
@@ -571,12 +1010,18 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
             return;
         }
 
-        if ( this.getEntity().entries.length == 0 ) {
+        const entity = this.getEntity();
+        if ( entity.entries.length == 0 || !entity.checkPositionForDraw() ) {
             this._primitives = [];
             this._pickPrimitives = [];
             this._dirty = false;
             return;
         }
+
+        entity.reportDrawValues();
+        const values = entity.getDrawValues();
+        this._properties.alpha_clip_threshold = values.alpha_clip_threshold;
+        this._properties.mask_color           = values.mask_color;
 
         // 各エントリーの GOCS 位置を生成 (平坦化配列)
         var gocs_array = this._createFlatGocsArray();
@@ -585,14 +1030,25 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
         //   primitive.transform
         this._updateTransform( gocs_array );
 
-        var layout = new Layout( this, gocs_array );
+        var layout = new Layout( this, gocs_array, this._texture_limit );
         if ( !layout.isValid() ) {
-            // 更新に失敗
+            const oversized = layout.oversized_size;
+            if ( oversized !== null ) {
+                entity.__clearRenderValueLog( TEXTURE_WIDTH_SUBJECT );
+                this._texture_limit.logExceeded( entity, "ImageIconEntity texture size", TEXTURE_SIZE_SUBJECT, oversized );
+            }
+            else if ( layout.canceled_width > 0 ) {
+                const message = TEXTURE_WIDTH_SUBJECT + " is " + layout.canceled_width + " pixels, more than the limit " + ImageIconEntity.MAX_IMAGE_WIDTH + "; the entity is not drawn";
+                entity.__clearRenderValueLog( TEXTURE_SIZE_SUBJECT );
+                entity.__logRenderValueOnce( "ImageIconEntity texture width", TEXTURE_WIDTH_SUBJECT, LogLevel.ERROR, LogCode.EXCEEDED_LIMIT, message );
+            }
             this._primitives = [];
             this._pickPrimitives = [];
             this._dirty = false;
             return;
         }
+        entity.__clearRenderValueLog( TEXTURE_WIDTH_SUBJECT );
+        entity.__clearRenderValueLog( TEXTURE_SIZE_SUBJECT );
 
         // テクスチャ設定
         var properties = this._properties;
@@ -638,9 +1094,9 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
      * プリミティブの更新
      *
      * 条件:
-     *   this.entity._entries.length > 0
+     *   this.entity.entries.length > 0
      * 入力:
-     *   this.entity._entries.length
+     *   this.entity.entries.length
      * 出力:
      *   this._transform
      *
@@ -671,7 +1127,7 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
     /**
      * GOCS 平坦化配列を取得
      *
-     * 入力: this.entity._entries
+     * 入力: this.entity.entries
      *
      * @return GOCS 平坦化配列
      */
@@ -686,7 +1142,7 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
     /**
      * GeoPoint 平坦化配列を取得 (絶対高度)
      *
-     * 入力: this.entity._entries
+     * 入力: this.entity.entries
      *
      * @return GeoPoint 平坦化配列
      */
@@ -699,7 +1155,7 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
 
         // flat_array[] に経度要素と緯度要素を設定
         for ( let i = 0; i < num_points; ++i ) {
-            let pos = entries[i].position;
+            let pos = entries[i].getPosition();
             flat_array[3*i]     = pos.longitude;
             flat_array[3*i + 1] = pos.latitude;
         }
@@ -708,12 +1164,12 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
         case AltitudeMode.RELATIVE:
         case AltitudeMode.CLAMP:
             // flat_array[] の高度要素に現在の標高を設定
-            owner.scene.viewer.getExistingElevations( num_points, flat_array, 0, 3, flat_array, 2, 3 );
+            owner.scene.viewer.getElevations( num_points, flat_array, 0, 3, flat_array, 2, 3 );
 
             if ( owner.altitude_mode === AltitudeMode.RELATIVE ) {
                 // flat_array[] の高度要素に絶対高度を設定
                 for ( let i = 0; i < num_points; ++i ) {
-                    flat_array[3*i + 2] += entries[i].position.altitude;
+                    flat_array[3*i + 2] += entries[i].getPosition().altitude;
                 }
             }
             break;
@@ -721,7 +1177,7 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
         default: // AltitudeMode.ABSOLUTE
             // flat_array[] の高度要素に絶対高度を設定
             for ( let i = 0; i < num_points; ++i ) {
-                flat_array[3*i + 2] = entries[i].position.altitude;
+                flat_array[3*i + 2] = entries[i].getPosition().altitude;
             }
             break;
         }
@@ -734,266 +1190,81 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
 
 
 /**
- * 要素
+ * 描画に使う画像アイコンの entry
+ *
+ * 描画に使う値はすべて owner の ImageIconEntity から読む。
+ *
+ * @internal
  */
-export class ImageEntry extends AbstractPointEntity.Entry {
+export class ImageEntry {
 
     private _owner: ImageIconEntity;
 
-    private _position: GeoPoint;
-
-    private _props: ImageIconEntity.ImageEntryProps;
-
-    private _icon!: IconLoaderItem;
-
-    private _image_src!: string | HTMLImageElement | HTMLCanvasElement;
-
-    private _animation: BindingBlock;
-
+    /** 大きさが未設定のときに {@link getSize} が返す画像の大きさ */
+    private readonly _image_size = GeoMath.createVector2f();
 
     /**
-     * @param owner        所有者
-     * @param image_src    アイコン画像
-     * @param position     位置
-     * @param props        プロパティ
+     * @param owner  この entry を持つ ImageIconEntity
      */
-    constructor( owner: ImageIconEntity, image_src: string | HTMLImageElement | HTMLCanvasElement, position: GeoPoint, props: ImageEntryOption )
-    {
-        super();
+    constructor( owner: ImageIconEntity ) {
         this._owner = owner;
-        this._position = position.clone();
-
-        // animation.BindingBlock
-        // @ts-ignore
-        this._animation = new EasyBindingBlock();
-
-        this._setupAnimationBindingBlock();
-
-        this._props = Object.assign( {}, props );  // props の複製
-        this._copyPropertyVector2f( "size" );      // deep copy
-        this._copyPropertyVector2f( "origin" );    // deep copy
-
-        this.setImage( image_src );
     }
 
-    // @ts-ignore
-    override get animation(): BindingBlock {
-        return this._animation;
-    }
 
     /**
      * 位置
-     * @internal
      */
-    get position(): GeoPoint
+    getPosition(): Readonly<GeoPoint>
     {
-        return this._position;
+        // 描画の準備で checkPositionForDraw() が true を返した後にだけ呼ばれるので null にならない
+        return this._owner.getPositionRef() as Readonly<GeoPoint>;
     }
 
+
     /**
-     * ID
+     * アイコン画像
      */
-    get id(): string
+    get icon(): IconLoaderItem
     {
-        return this._props.id || "";
+        return this._owner.icon as IconLoaderItem;
     }
+
 
     /**
      * アイコンサイズ (Pixels)
-     * @internal
      */
-    get size(): Vector2
+    getSize(): Readonly<Vector2>
     {
-        const props = this._props;
-        const parent = this._owner.parent_props;
-        const icon = this._icon;
-        return (
-            props.size || parent.size ||
-            (icon ?
-                GeoMath.createVector2f( [ icon.width, icon.height ] ):
-                GeoMath.createVector2f( [ 0, 0 ] )
-            )
-        );
-    }
-
-    /**
-     * アイコンオリジン位置 (左上を(0, 0)、右下を(1, 1)としする数字を指定する。)
-     * @internal
-     */
-    get origin(): Vector2
-    {
-        const props = this._props;
-        const parent = this._owner.parent_props;
-        return props.origin || parent.origin || ImageIconEntity.DEFAULT_ORIGIN;
-    }
-
-    /**
-     * アニメーションの BindingBlock を初期化
-     */
-    private _setupAnimationBindingBlock()
-    {
-        // @ts-ignore
-        const block = this.animation as EasyBindingBlock;
-
-        const number  = Type.find( "number"  );
-        const string  = Type.find( "string"  );
-        const vector2 = Type.find( "vector2" );
-        const vector3 = Type.find( "vector3" );
-        
-        // パラメータ名: image_src
-        // パラメータ型: string
-        //   画像のパス
-        block.addEntry( "image_src", [string], null, (value: string) => {
-            this.setImage( value );
-        } );
-
-        // パラメータ名: position
-        // パラメータ型: vector3
-        //   ベクトルの要素が longitude, latitude, altitude 順であると解釈
-        const position_temp = new GeoPoint();
-
-        block.addEntry( "position", [vector3], null, (value: Vector3) => {
-            position_temp.setFromArray( value );  // Vector3 -> GeoPoint
-            this.setPosition( position_temp );
-        } );
-
-        // パラメータ名: size
-        // パラメータ型: vector2 | number
-        //   型が vector2 のとき アイコンのピクセルサイズX, Y 順であると解釈
-        //   型が number のとき アイコンのピクセルサイズX, Y は同値
-        const size_temp = GeoMath.createVector2();
-        let   size_type: Type | null;
-
-        let size_tsolver = (curve: Curve) => {
-            size_type = AnimUtil.findFirstTypeSupported( curve, [vector2, number] );
-            return size_type;
-        };
-
-        block.addEntry( "size", [vector2, number], size_tsolver, (value: Vector2 | number) => {
-            if ( size_type === vector2 ) {
-                this.setSize( value as Vector2 );
-            }
-            else { // size_type === number
-                size_temp[0] = value as number;
-                size_temp[1] = value as number;
-                this.setSize( size_temp );
-            }
-        } );
-    }
-
-
-    /**
-     * 画像のパスを設定
-     * @param image_src  画像のパス
-     */
-    setImage( image_src: HTMLCanvasElement | HTMLImageElement | string )
-    {
-        if ( this._image_src !== image_src ) {
-            // 画像のパスが変更された
-            this._image_src = image_src;
-            const resource = (
-                // image_src instanceof Resource ? image_src :
-                typeof (image_src) === "string" ? new URLResource( image_src, { transform: this._props.transform }) :
-                new URLResource( Dom.toBase64String( image_src ), { transform: this._props.transform })
-            );
-            this._icon = ImageIconEntity.iconLoader.load( resource );
-            this._icon.onEnd((item: IconLoaderItem) => {
-                    const primitiveProducer = this._owner.getPrimitiveProducer();
-                    if ( primitiveProducer ) {
-                        primitiveProducer.onImageLoaded( this._icon );
-                    }
-            });
+        const size = this._owner.getDrawValues().size;
+        if ( size !== null ) {
+            return size;
         }
+        const icon = this.icon;
+        this._image_size[0] = icon.width;
+        this._image_size[1] = icon.height;
+        return this._image_size;
     }
 
+
     /**
-     * テキスト原点位置を設定
-     *
-     * @param position  テキスト原点の位置
+     * アイコンオリジン位置 (左上を(0, 0)、右下を(1, 1)とする数字を指定する。)
      */
-    setPosition( position: GeoPoint )
+    getOrigin(): Readonly<Vector2>
     {
-        if ( this._position.longitude !== position.longitude ||
-             this._position.latitude  !== position.latitude  ||
-             this._position.altitude  !== position.altitude ) {
-            // 位置が変更された
-            this._position.assign( position );
-            const primitiveProducer = this._owner.getPrimitiveProducer();
-            if ( primitiveProducer ) {
-                primitiveProducer.onChangeChildProperty();
-            }
-        }
+        return this._owner.getDrawValues().origin;
     }
 
-    /**
-     * アイコンのサイズを指定
-     * @param size  アイコンのピクセルサイズ
-     */
-    setSize( size: Vector2 ) {
-        this._setVector2Property( "size", size );
-    }
-
-
-    /**
-     */
-    private _copyPropertyVector3f( name: string )
-    {
-        var props = this._props;
-        if ( props.hasOwnProperty( name ) ) {
-            // @ts-ignore
-            props[name] = GeoMath.createVector3f( props[name] );
-        }
-    }
-
-    /**
-     */
-    private _copyPropertyVector2f( name: string )
-    {
-        var props = this._props;
-        if ( props.hasOwnProperty( name ) ) {
-            const value = props[name] as Vector2;
-            const arrValue = typeof( value ) === 'number' ? [ value, value ] : value;
-            // @ts-ignore
-            props[name] = GeoMath.createVector2f( value );
-        }
-    }
-
-    /**
-     */
-    private _setVector2Property( name: string, value: Vector2 )
-    {
-        // @ts-ignore
-        var dst = this._props[name];
-        if ( !dst ) {
-            // @ts-ignore
-            this._props[name] = GeoMath.createVector2f( value );
-            const primitiveProducer = this._owner.getPrimitiveProducer();
-            if ( primitiveProducer ) {
-                primitiveProducer.onChangeChildProperty();
-            }
-        }
-        else if ( dst[0] !== value[0] || dst[1] !== value[1] ) {
-            // @ts-ignore
-            GeoMath.copyVector2( value, dst );
-            const primitiveProducer = this._owner.getPrimitiveProducer();
-            if ( primitiveProducer ) {
-                primitiveProducer.onChangeChildProperty();
-            }
-        }
-    }
 
     isLoaded() {
-        return this._icon.isLoaded();
+        return this.icon.isLoaded();
     }
 
-    get icon() {
-        return this._icon;
-    }
 
     draw( context: CanvasRenderingContext2D, x: number, y: number, width: number, height: number ) {
-        this._icon.draw( context, x, y, width, height );
+        this.icon.draw( context, x, y, width, height );
     }
 }
+
 
 
 
@@ -1003,14 +1274,12 @@ export const iconLoader = new ImageIconLoader();
 
 
 /**
- * Pin画像を Canvas 上にレイアウト
+ * 画像を Canvas 上に配置し、テクスチャと頂点を作る
  * @internal
  */
 class Layout {
 
     private _owner: PrimitiveProducer;
-
-    private _items: LItem[];
 
     private _is_valid: boolean;
 
@@ -1020,6 +1289,16 @@ class Layout {
 
     private _indices: number[];
 
+    /**
+     * 大きすぎて描かない画像の横画素数 (左右のマージンを含む)。描く場合と画像を読み込んでいない場合は 0
+     */
+    readonly canceled_width: number;
+
+    /**
+     * キャンバスの幅か高さがデバイスの上限を超えたときのキャンバスの大きさ。超えていなければ `null`
+     */
+    readonly oversized_size: Readonly<TextureSize> | null = null;
+
 
     /**
      * 入力:
@@ -1027,30 +1306,41 @@ class Layout {
      *   owner.entity._entries
      *   owner._transform
      *
-     * @param owner       所有者
-     * @param gocs_array  GOCS 平坦化配列
+     * @param owner          所有者
+     * @param gocs_array     GOCS 平坦化配列
+     * @param texture_limit  デバイスが作れるテクスチャの大きさ
      */
-    constructor( owner: PrimitiveProducer, gocs_array: Float64Array )
+    constructor( owner: PrimitiveProducer, gocs_array: Float64Array, texture_limit: TextureSizeLimit )
     {
         this._owner = owner;
-        this._items = this._createItemList();
-        this._is_valid = true;
+        this._is_valid = false;
+        this._vertices = [];
+        this._indices = [];
+        this.canceled_width = 0;
 
-        var row_layouts = this._createRowLayouts();
-        if ( row_layouts.length == 0 ) {
-            // 有効なテキストが1つも無い
-            this._is_valid = false;
-            this._vertices = [];
-            this._indices = [];
+        const entry = owner.getEntity().entries[0];
+        if ( !entry.isLoaded() ) {
             return;
         }
 
-        // アイテムの配置の設定とキャンバスサイズの決定
-        var size = this._setupLocation( row_layouts );
+        const size = entry.getSize();
+        const margin = ImageIconEntity.SAFETY_PIXEL_MARGIN;
+        const width  = Math.ceil( size[0] ) + 2 * margin;
+        const height = Math.ceil( size[1] ) + 2 * margin;
+        if ( width > ImageIconEntity.MAX_IMAGE_WIDTH ) {
+            this.canceled_width = width;
+            return;
+        }
+        const canvas_size = { width, height };
+        if ( texture_limit.exceeds( canvas_size ) ) {
+            this.oversized_size = canvas_size;
+            return;
+        }
 
-        this._texture  = this._createTexture( size.width, size.height );
-        this._vertices = this._createVertices( size.width, size.height, gocs_array );
-        this._indices  = this._createIndices();
+        this._is_valid = true;
+        this._texture  = this._createTexture( entry, width, height, size );
+        this._vertices = this._createVertices( entry, width, height, size, gocs_array );
+        this._indices  = [ 0, 1, 2, 0, 2, 3 ];
     }
 
 
@@ -1074,14 +1364,9 @@ class Layout {
         return this._texture;
     }
 
+
     /**
      * 頂点配列
-     *
-     * 条件:
-     *   this._entries.length > 0
-     * 入力:
-     *   this._entries
-     *   this._transform
      */
     get vertices(): number[]
     {
@@ -1099,100 +1384,47 @@ class Layout {
 
 
     /**
-     * レイアウトアイテムのリストを生成
-     */
-    private _createItemList(): LItem[]
-    {
-        const map = new Map();
-
-        const items = [];
-        let counter = 0;
-        for ( let entry of this._owner.getEntity().entries ) {
-            if ( entry.isLoaded() ) {
-                let item = map.get( entry.icon );
-                if ( !item ) {
-                    map.set( entry.icon, item = new LItem( this ) );
-                    items.push( item );
-                }
-                item.add( counter++, entry );
-            }
-        }
-
-        return items;
-    }
-
-    /**
-     * RowLayout のリストを生成
-     */
-    private _createRowLayouts(): RowLayout[]
-    {
-        // アイテムリストの複製
-        var items = this._items.slice();
-
-        // RowLayout 内であまり高さに差が出ないように、アイテムリストを高さで整列
-        items.sort( function( a, b ) { return a.height_pixel - b.height_pixel; } );
-
-        // リストを生成
-        var row_layouts = [];
-        while ( items.length > 0 ) {
-            var row_layout = new RowLayout( items );
-            if ( row_layout.isValid() ) {
-                row_layouts.push( row_layout );
-            }
-        }
-
-        return row_layouts;
-    }
-
-
-    /**
      * テクスチャを生成
-     * @param  width    横幅
-     * @param  height   高さ
-     * @return テキストテクスチャ
+     *
+     * @param entry   描く entry
+     * @param width   キャンバスの横幅
+     * @param height  キャンバスの高さ
+     * @param size    画像の大きさ
      */
-    private _createTexture( width: number, height: number ): Texture
+    private _createTexture( entry: ImageEntry, width: number, height: number, size: Readonly<Vector2> ): Texture
     {
-        var context = Dom.createCanvasContext( width, height );
+        const context = Dom.createCanvasContext( width, height );
 
-        var items = this._items;
-        for ( var i = 0; i < items.length; ++i ) {
-            var item = items[i];
-            if ( item.is_canceled ) continue;
-            item.draw( context );
-        }
+        const margin = ImageIconEntity.SAFETY_PIXEL_MARGIN;
+        entry.draw( context, margin, margin, size[0], size[1] );
 
         const entity = this._owner.getEntity();
-        const maskColor = entity.getMaskColor();
+        const maskColor = entity.getDrawValues().mask_color;
 
         const glenv = entity.scene.glenv;
-        const gl = glenv.context;
-        const opts: TextureOption = {
-            usage: Texture.Usage.ICON,
-            mag_filter: maskColor ? gl.NEAREST : gl.LINEAR,
-            min_filter: maskColor ? gl.NEAREST : gl.LINEAR,
-        };
-        return new Texture( glenv, context.canvas, opts );
+        return new Texture( glenv, context.canvas, {
+            sampler: maskColor ? SamplerState.NEAREST_CLAMP : SamplerState.LINEAR_CLAMP,
+        } );
     }
 
 
     /**
      * 頂点配列を生成
      *
-     * @param  width       横幅
-     * @param  height      高さ
+     * @param  entry       描く entry
+     * @param  width       キャンバスの横幅
+     * @param  height      キャンバスの高さ
+     * @param  size        画像の大きさ
      * @param  gocs_array  GOCS 平坦化配列
-     * @return 頂点配列 [左下0, 右下0, 左上0, 右上0, ...]
+     * @return 頂点配列 [左上, 左下, 右下, 右上]
      */
-    private _createVertices( width: number, height: number, gocs_array: Float64Array ): number[]
+    private _createVertices( entry: ImageEntry, width: number, height: number, size: Readonly<Vector2>, gocs_array: Float64Array ): number[]
     {
-        var vertices = [];
-
-        // テキスト集合の原点 (GOCS)
-        var transform = this._owner.transform;
-        var xo = transform[12];
-        var yo = transform[13];
-        var zo = transform[14];
+        // 画像の原点 (GOCS)
+        const transform = this._owner.transform;
+        const xo = transform[12];
+        const yo = transform[13];
+        const zo = transform[14];
 
         /*
 
@@ -1213,367 +1445,110 @@ class Layout {
         |<--------->|            origin[0]
         */
 
-        var xn = 1 / width;
-        var yn = 1 / height;
+        const origin = entry.getOrigin();
 
-        var items = this._items;
-        for ( var i = 0; i < items.length; ++i ) {
-            var item = items[i];
-            if ( item.is_canceled ) continue;
+        // Relativize based on (xo, yo, zo)
+        const xm = gocs_array[0] - xo;
+        const ym = gocs_array[1] - yo;
+        const zm = gocs_array[2] - zo;
 
-            for ( var ie = 0; ie < item.entries.length; ie++ ) {
-                var eitem = item.entries[ie];
-                var entry = eitem.entry;
-                var size = entry.size;
-                var origin = entry.origin;
+        // Image dimensions (Image Coordinate)
+        const xc = ImageIconEntity.SAFETY_PIXEL_MARGIN;
+        const yc = ImageIconEntity.SAFETY_PIXEL_MARGIN;
+        const xsize = size[0];
+        const ysize = size[1];
 
-                // Relativize based on (xo, yo, zo)
-                var ibase = eitem.index * 3;
-                var xm = gocs_array[ibase]     - xo;
-                var ym = gocs_array[ibase + 1] - yo;
-                var zm = gocs_array[ibase + 2] - zo;
+        const xn = 1 / width;
+        const yn = 1 / height;
 
-                // Image dimensions (Image Coordinate)
-                var xc = item.pos_x;
-                var yc = item.pos_y;
-                var xsize = item.width;
-                var ysize = item.height;
+        return [
+            // p0
+            xm, ym, zm,                                         // a_position
+            -origin[0]*size[0], (origin[1])*size[1],            // a_offset
+            xc * xn, 1.0 - yc * yn,                             // a_texcoord
 
-                // p0
-                vertices.push( xm, ym, zm );                                     // a_position
-                vertices.push( -origin[0]*size[0], (origin[1])*size[1] );        // a_offset
-                vertices.push( xc * xn, 1.0 - yc * yn );                         // a_texcoord
+            // p1
+            xm, ym, zm,                                         // a_position
+            -origin[0]*size[0], -(1-origin[1])*size[1],         // a_offset
+            xc * xn, 1 - (yc + ysize) * yn,                     // a_texcoord
 
-                // p1
-                vertices.push( xm, ym, zm );                                    // a_position
-                vertices.push( -origin[0]*size[0], -(1-origin[1])*size[1] );    // a_offset
-                vertices.push( xc * xn, 1 - (yc + ysize) * yn );                // a_texcoord
+            // p2
+            xm, ym, zm,                                         // a_position
+            (1-origin[0])*size[0], -(1-origin[1])*size[1],      // a_offset
+            (xc + xsize) * xn, 1 - (yc + ysize) * yn,           // a_texcoord
 
-                // p2
-                vertices.push( xm, ym, zm );                                    // a_position
-                vertices.push( (1-origin[0])*size[0], -(1-origin[1])*size[1] ); // a_offset
-                vertices.push( (xc + xsize) * xn, 1 - (yc + ysize) * yn );      // a_texcoord
-
-                // p3
-                vertices.push( xm, ym, zm );                                    // a_position
-                vertices.push( (1-origin[0])*size[0], origin[1]*size[1] );      // a_offset
-                vertices.push( (xc + xsize) * xn, 1 - yc * yn );                // a_texcoord
-            }
-        }
-
-        return vertices;
+            // p3
+            xm, ym, zm,                                         // a_position
+            (1-origin[0])*size[0], origin[1]*size[1],           // a_offset
+            (xc + xsize) * xn, 1 - yc * yn,                     // a_texcoord
+        ];
     }
-
-
-    /**
-     * インデックス配列を生成
-     * @return インデックス配列 []
-     */
-    private _createIndices(): number[]
-    {
-        var indices = [];
-
-        var items = this._items;
-        for ( var i = 0; i < items.length; ++i ) {
-            var item = items[i];
-            if ( item.is_canceled ) continue;
-
-            for ( var ie = 0; ie < item.entries.length; ie++ ) {
-                var eitem = item.entries[ie];
-                var base = 4 * eitem.index;
-
-                var p = base;
-                indices.push( p, p+1, p+2 );
-                indices.push( p, p+2, p+3 );
-            }
-        }
-
-        return indices;
-    }
-
-
-    /**
-     * アイテムの配置を設定
-     * @param  row_layouts
-     * @return キャンバスサイズ
-     */
-    private _setupLocation( row_layouts: RowLayout[] ): { width: number, height: number }
-    {
-        var width  = 0;
-        var height = 0;
-
-        height += ImageIconEntity.SAFETY_PIXEL_MARGIN;
-
-        for ( var i = 0; i < row_layouts.length; ++i ) {
-            var row_layout = row_layouts[i];
-            row_layout.locate( height );
-            width   = Math.max( row_layout.width_assumed, width );
-            height += row_layout.height_pixel + ImageIconEntity.SAFETY_PIXEL_MARGIN;
-        }
-
-        return {
-            width:  width,
-            height: height
-        };
-    }
-}
-
-
-
-/**
- * レイアウト対象
- * @internal
- */
-class LItem {
-
-    entries: { index: number, entry: ImageEntry }[];
-
-    /** テキストの基点（左端） */
-    private _pos_x: number;
-
-    /** テキストの基点（ベースライン） */
-    private _pos_y: number;
-
-    private _height?: number;
-
-    private _width?: number;
-
-    private _is_canceled: boolean;
-
-    /**
-     * @param {mapray.ImageIconEntity.Layout} layout   所有者
-     * @param {mapray.ImageIconEntity.Entry}  entry    ImageIconEntityのエントリ
-     */
-    constructor( layout: Layout )
-    {
-        this.entries = [];
-
-        this._pos_x = 0;
-        this._pos_y = 0;
-
-        this._is_canceled = false;
-    }
-
-    add( index: number, entry: ImageIconEntity.ImageEntry ) {
-        var size = entry.size;
-        if ( this._width === undefined || this._width < size[0] ) this._width = size[0];
-        if ( this._height === undefined || this._height < size[1] ) this._height = size[1];
-        this.entries.push( { index, entry } );
-    }
-
-    /**
-     */
-    get pos_x(): number
-    {
-        return this._pos_x;
-    }
-
-
-    /**
-     */
-    get pos_y(): number
-    {
-        return this._pos_y;
-    }
-
-
-    /**
-     */
-    get width(): number
-    {
-        return this._width === undefined ? 0 : this._width;
-    }
-
-
-    /**
-     */
-    get height(): number
-    {
-        return this._height === undefined ? 0 : this._height;
-    }
-
-
-    /**
-     * キャンバス上でのテキストの横画素数
-     */
-    get width_pixel(): number
-    {
-        return this._width === undefined ? 0 : Math.ceil( this._width );
-    }
-
-
-    /**
-     * キャンバス上でのテキストの縦画素数
-     */
-    get height_pixel(): number
-    {
-        return this._height === undefined ? 0 : Math.ceil( this._height );
-    }
-
-
-    /**
-     * 取り消し状態か？
-     */
-    get is_canceled(): boolean
-    {
-        return this._is_canceled;
-    }
-
-
-    /**
-     * 取り消し状態に移行
-     */
-    cancel()
-    {
-        this._is_canceled = true;
-    }
-
-
-    /**
-     * 配置を決定
-     * @param x  テキスト矩形左辺の X 座標 (キャンバス座標系)
-     * @param y  テキスト矩形上辺の Y 座標 (キャンバス座標系)
-     */
-    locate( x: number, y: number )
-    {
-        this._pos_x = x;
-        this._pos_y = y;
-    }
-
-    draw( context: CanvasRenderingContext2D ) {
-
-        this.entries[0].entry.draw( context, this._pos_x, this.pos_y, this.width, this.height ); // @Todo: fix this
-
-        var RENDER_BOUNDS = false;
-        if ( RENDER_BOUNDS ) {
-            context.beginPath();
-            context.moveTo( this._pos_x             , this._pos_y );
-            context.lineTo( this._pos_x + this.width, this._pos_y );
-            context.lineTo( this._pos_x + this.width, this._pos_y + this.height );
-            context.lineTo( this._pos_x             , this._pos_y + this.height );
-            context.closePath();
-            context.stroke();
-        }
-    }
-}
-
-
-
-/**
- * 水平レイアウト
- * @internal
- */
-class RowLayout {
-
-    private _items: LItem[];
-
-    private _width_assumed: number;
-
-    private _height_pixel: number;
-
-    /**
-     * レイアウトされた、またはレイアウトに失敗したアイテムは src_items から削除される。
-     * レイアウトに失敗したアイテムは取り消し (is_canceled) になる。
-     * @param src_items  アイテムリスト
-     */
-    constructor( src_items: LItem[] )
-    {
-        var width_assumed_total = 0;
-        var height_pixel_max    = 0;
-        var row_items           = [];
-
-        width_assumed_total += ImageIconEntity.SAFETY_PIXEL_MARGIN;  // 左マージン
-
-        while ( src_items.length > 0 ) {
-            var item          = src_items.shift() as LItem;
-            var width_assumed = item.width_pixel + ImageIconEntity.SAFETY_PIXEL_MARGIN;  // テキスト幅 + 右マージン
-
-            if ( width_assumed_total + width_assumed <= ImageIconEntity.MAX_IMAGE_WIDTH ) {
-                // 行にアイテムを追加
-                row_items.push( item );
-                width_assumed_total += width_assumed;
-                height_pixel_max = Math.max( item.height_pixel, height_pixel_max );
-            }
-            else {
-                if ( row_items.length == 0 ) {
-                    // テキストが長すぎて表示できない
-                    item.cancel();
-                }
-                else {
-                    // 次の行になるため差し戻して終了
-                    src_items.unshift( item );
-                    break;
-                }
-            }
-        }
-
-        this._items         = row_items;
-        this._width_assumed = width_assumed_total;
-        this._height_pixel  = height_pixel_max;
-    }
-
-
-    /**
-     * 有効なオブジェクトか？
-     *
-     * 無効のとき、他のメソッドは呼び出せない。
-     * @return 有効のとき true, 無効のとき false
-     */
-    isValid(): boolean
-    {
-        return this._items.length > 0;
-    }
-
-
-    /**
-     */
-    get items(): LItem[]
-    {
-        return this._items;
-    }
-
-
-    /**
-     * キャンバス上での行の横占有画素数
-     */
-    get width_assumed(): number
-    {
-        return this._width_assumed;
-    }
-
-
-    /**
-     * キャンバス上での行の縦画素数
-     */
-    get height_pixel(): number
-    {
-        return this._height_pixel;
-    }
-
-
-    /**
-     * レイアウトの配置を決定
-     * @param y  テキスト矩形上辺の Y 座標 (キャンバス座標系)
-     */
-    locate( y: number )
-    {
-        var items = this._items;
-        var x = 0;
-
-        x += ImageIconEntity.SAFETY_PIXEL_MARGIN;  // 左マージン
-
-        for ( var i = 0; i < items.length; ++i ) {
-            var item = items[i];
-            item.locate( x, y );
-            x += item.width_pixel + ImageIconEntity.SAFETY_PIXEL_MARGIN;  // テキスト幅 + 右マージン
-        }
-    }
-
 }
 
 
 
 } // namespace ImageIconEntity
+
+
+
+/** {@link ImageIconEntity.Option.transform} ごとのローダー。transform で読み込む画像が変わるので、同じ URL でも共有しない */
+const transformIconLoaders = new WeakMap<Resource.TransformCallback, ImageIconLoader>();
+
+
+/**
+ * {@link ImageIconEntity.setImage} で設定した画像を読み込むローダー
+ */
+function getPageIconLoader( transform: Resource.TransformCallback | undefined ): ImageIconLoader
+{
+    if ( transform === undefined ) {
+        return ImageIconEntity.iconLoader;
+    }
+    let loader = transformIconLoaders.get( transform );
+    if ( loader === undefined ) {
+        loader = new ImageIconLoader();
+        transformIconLoaders.set( transform, loader );
+    }
+    return loader;
+}
+
+
+
+/**
+ * ログに入れる画像の URL。文字列でない値と data URL は入れない
+ */
+function toLogUrl( image: unknown ): string | undefined
+{
+    return typeof image === "string" && image !== "" && !image.startsWith( "data:" ) ? image : undefined;
+}
+
+
+
+
+const SIZE_SUBJECT = "the icon size";
+
+const IMAGE_ANIMATION_SUBJECT = "the image animation value";
+
+const ORIGIN_SUBJECT = "the icon origin";
+
+const ALPHA_CLIP_THRESHOLD_SUBJECT = "the alpha clip threshold";
+
+const MASK_COLOR_SUBJECT = "the mask color";
+
+const TEXTURE_WIDTH_SUBJECT = "the texture width of the icon";
+
+const TEXTURE_SIZE_SUBJECT = "the texture size of the icon";
+
+
+function isFiniteFloat32( value: number ): boolean
+{
+    return Number.isFinite( Math.fround( value ) );
+}
+
+
+function isUsableSize( size: Readonly<Vector2> ): boolean
+{
+    return hasFiniteComponents( size, 2 ) && size[0] >= 0 && size[1] >= 0;
+}
 
 
 

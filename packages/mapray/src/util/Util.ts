@@ -1,3 +1,10 @@
+// https://github.com/localForage/localForage/issues/976
+import type LocalForageType from "localforage";
+// @ts-ignore
+import localforage_ from "localforage/src/localforage.js";
+
+
+
 /**
  * Utility
  * @internal
@@ -79,6 +86,11 @@ const perf = window.performance;
 const now  = perf && (perf.now || perf.mozNow || perf.msNow || perf.oNow || perf.webkitNow);
 // @ts-ignore
 export const maprayNow = now ? () => now.call( perf ) : () => Date.now();
+
+
+
+// eslint-disable-next-line
+export const localforage: typeof LocalForageType = localforage_;
 
 
 

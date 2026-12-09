@@ -58,7 +58,7 @@ class EasyBindingBlock extends BindingBlock
      * @param type_solver  型決定関数
      * @param setter  パラメータ設定関数
      *
-     * @see [[BindingBlock.Parameter]]
+     * @see {@link BindingBlock.Parameter}
      */
     addEntry( id: string, types: Type[], type_solver: EasyBindingBlock.TypeSolver | null, setter: Binder.Setter )
     {
@@ -79,7 +79,7 @@ class EasyBindingBlock extends BindingBlock
      *
      * @param unbinder 子孫の結合を解除するための関数
      *
-     * @see [[BindingBlock.unbindAllRecursively]]
+     * @see {@link BindingBlock.unbindAllRecursively}
      */
     addDescendantUnbinder( unbinder: EasyBindingBlock.DescendantUnbinder )
     {
@@ -251,8 +251,8 @@ export class Entry {
 /**
  * 型決定関数
  *
- * ここで説明する types と setter は [[EasyBindingBlock.addEntry addEntry()]]
- *    の引数、curve は [[EasyBindingBlock.bind bind()]] の引数である。
+ * ここで説明する types と setter は {@link EasyBindingBlock.addEntry addEntry()}
+ *    の引数、curve は {@link EasyBindingBlock.bind bind()} の引数である。
  *
  * types と curve がサポートする型から、setter 関数に渡されるパラメータの型 (curve から得る関数値の型も同じ)
  *    を決定して返す。
@@ -265,10 +265,10 @@ export class Entry {
  *
  * @param curve
  *
- * @see [[EasyBindingBlock.addEntry]]
- * @see [[EasyBindingBlock.bind]]
- * @see [[Curve.isTypeSupported]]
- * @see [[Binder.Setter]]
+ * @see {@link EasyBindingBlock.addEntry}
+ * @see {@link EasyBindingBlock.bind}
+ * @see {@link Curve.isTypeSupported}
+ * @see {@link Binder.Setter}
  */
 export type TypeSolver = (curve: Curve) => Type | null
 
@@ -279,8 +279,8 @@ export type TypeSolver = (curve: Curve) => Type | null
  *
  * 一般的な実装では、直接の子オブジェクトの animation.unbindAllRecursively() を呼び出す。
  *
- * @see [[EasyBindingBlock.addDescendantUnbinder]]
- * @see [[BindingBlock.unbindAllRecursively]]
+ * @see {@link EasyBindingBlock.addDescendantUnbinder}
+ * @see {@link BindingBlock.unbindAllRecursively}
  */
 export type DescendantUnbinder = () => void;
 

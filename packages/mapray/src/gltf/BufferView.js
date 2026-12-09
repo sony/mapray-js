@@ -13,7 +13,10 @@ class BufferView {
     constructor( ctx, index )
     {
         // glTF の bufferView オブジェクト (specification/2.0/schema/bufferView.schema.json)
-        var jbufferView = ctx.gjson.bufferViews[index];
+        var jbufferView = (ctx.gjson.bufferViews || [])[index];
+        if ( !jbufferView ) {
+            throw new Error( `glTF bufferView ${index} does not exist` );
+        }
 
         this._buffer     = ctx.findBuffer( jbufferView.buffer );
 
@@ -22,6 +25,36 @@ class BufferView {
 
         this._byteOffset = (jbufferView.byteOffset !== undefined) ? jbufferView.byteOffset : 0;
         this._byteStride = (jbufferView.byteStride !== undefined) ? jbufferView.byteStride : 0;
+
+        if ( !Number.isInteger( this._byteLength ) || this._byteLength < 0 ||
+             !Number.isInteger( this._byteOffset ) || this._byteOffset < 0 ) {
+            throw new Error( `glTF bufferView ${index} has an invalid byteOffset/byteLength` );
+        }
+        // 仕様 (Buffer Views): buffer の byteLength >= byteOffset + byteLength
+        if ( this._byteOffset + this._byteLength > this._buffer.byteLength ) {
+            throw new Error( `glTF bufferView ${index} (${this._byteOffset}+${this._byteLength}) exceeds buffer ${jbufferView.buffer} (${this._buffer.byteLength} bytes)` );
+        }
+    }
+
+
+    /**
+     * buffer 全体を詰めて参照する BufferView を生成 (glTF の bufferViews に無い合成ビュー)
+     *
+     * @param  {mapray.gltf.Buffer} buffer
+     * @return {mapray.gltf.BufferView}
+     */
+    static
+    createWhole( buffer )
+    {
+        var view = Object.create( BufferView.prototype );
+
+        view._buffer     = buffer;
+        view._byteLength = buffer.byteLength;
+        view._target     = undefined;
+        view._byteOffset = 0;
+        view._byteStride = 0;
+
+        return view;
     }
 
 
@@ -47,6 +80,14 @@ class BufferView {
      * @readonly
      */
     get byteStride() { return this._byteStride; }
+
+
+    /**
+     * バイト長
+     * @type {number}
+     * @readonly
+     */
+    get byteLength() { return this._byteLength; }
 
 
     /**

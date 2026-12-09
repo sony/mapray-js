@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cascaded Shadow Maps on 3D buildings</title>
+  <meta property="og:description" content="Casting cascaded shadow maps (CSM) from B3dTiles buildings with a selectable quality preset." />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body {margin: 0; padding: 0;}
+    html, body, div#mapray-container { height: 100%; }
+    #shadow-ui {
+      position: absolute; top: 10px; left: 10px; z-index: 10;
+      background: rgba(0, 0, 0, 0.6); color: #fff; padding: 8px 10px;
+      border-radius: 4px; font-family: sans-serif; font-size: 13px;
+    }
+  </style>
+</head>
+
+<body>
+<div id="mapray-container"></div>
+<div id="shadow-ui">
+  Shadow quality:
+  <select id="shadow-quality">
+    <option value="off">off</option>
+    <option value="low">low</option>
+    <option value="medium">medium</option>
+    <option value="high" selected>high</option>
+  </select>
+</div>
+</body>
+</html>
+
+<script>
+  const cloudApi = new mapray.cloud.CloudApiV2({
+        tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+        token: "<your access token here>"
+    });
+
+    // Atmosphere enables physically based lighting (sun + sky IBL); the shadow
+    // attenuation is composited into that lighting on the receiving materials.
+    const uiviewer = new maprayui.StandardUIViewer( "mapray-container", {
+        dem_provider: new mapray.StandardDemProvider( cloudApi.getDefaultDemAsResource() ),
+        atmosphere: new mapray.Atmosphere()
+    } );
+
+  // Numazu city center
+  uiviewer.setCameraPosition({
+    longitude: 138.863329,
+    latitude: 35.098357,
+    height: 100
+  });
+
+  uiviewer.setLookAtPosition({
+    longitude: 138.860898,
+    latitude: 35.103137,
+    height: 100
+  });
+
+  // Fix the sun low in the southeast so the buildings cast long shadows
+  // (GOCS unit vector; the shadow light direction follows the sun by default).
+  uiviewer.viewer.sun.setSunDirection([-0.984010764643, 0.178009303302, 0.005958439846]);
+
+  // B3dTiles buildings act as both shadow casters and receivers.
+  const provider = new mapray.StandardB3dProvider({ url: "https://opentiles.mapray.com/3dcity/numazu/tile-index.json" });
+  uiviewer.viewer.b3d_collection.createScene(provider);
+
+  // LightShadow (Cascaded Shadow Maps) is created during Viewer initialization
+  // and requires WebGL 2.0. It is disabled by default, so enable it once ready.
+  const applyQuality = ( quality ) => {
+    const light_shadow = uiviewer.viewer.light_shadow;
+    if ( light_shadow ) light_shadow.setQualityPreset( quality );
+  };
+
+  uiviewer.viewer.init_promise.then( () => {
+    applyQuality( document.getElementById( "shadow-quality" ).value );
+  } );
+
+  document.getElementById( "shadow-quality" ).addEventListener( "change", ( event ) => {
+    applyQuality( event.target.value );
+  } );
+</script>

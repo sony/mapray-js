@@ -2,6 +2,7 @@ build/
 dist/
 doc/typedoc/
 doc/typedoc-devel/
+doc/typedoc-mk/
 node_modules/
 
 yarn-error.log
@@ -10,12 +11,12 @@ build-info.json
 
 packages/mapray/tests/report.html
 
-browser-test/report/
-browser-test/results/
-
 .idea
 .vscode
 .DS_Store
 
 ## pyenv
 .python-version
+
+/packages/*/LICENSE
+/packages/*/third_party/

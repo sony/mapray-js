@@ -38,7 +38,7 @@ class KFLinearCurve extends Curve
      * type は number, vector2, vector3 または vector4 を指定することができる。
      *
      * keyframes を省略したときは type 型の既定値を返す定数関数と同等になる。keyframes の形式に関しては
-     *    [[KFLinearCurve.setKeyFrames setKeyFrames()]] を参照のこと。
+     *    {@link KFLinearCurve.setKeyFrames setKeyFrames()} を参照のこと。
      *
      * @param type  関数値の型
      * @param {object[]}       [keyframes]  初期キーフレーム

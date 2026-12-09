@@ -1,0 +1,55 @@
+{
+  "asset": {
+    "version": "1.1"
+  },
+  "geometricError": 320,
+  "root": {
+    "transform": [
+      -0.645097685671278,
+      -0.7641001085862775,
+      0,
+      0,
+      0.44537149223059064,
+      -0.3760084780428696,
+      0.8125649871537549,
+      0,
+      -0.6208809949175913,
+      0.524183792670399,
+      0.5828706045528614,
+      0,
+      -3964599.2152117835,
+      3347144.895816362,
+      3696970.5269712135,
+      1
+    ],
+    "boundingVolume": {
+      "box": [
+        0,
+        0,
+        58,
+        600,
+        0,
+        0,
+        0,
+        600,
+        0,
+        0,
+        0,
+        62
+      ]
+    },
+    "geometricError": 160,
+    "refine": "REPLACE",
+    "content": {
+      "uri": "content/{level}/{x}/{y}.glb"
+    },
+    "implicitTiling": {
+      "subdivisionScheme": "QUADTREE",
+      "subtreeLevels": 3,
+      "availableLevels": 5,
+      "subtrees": {
+        "uri": "subtrees/{level}.{x}.{y}.subtree"
+      }
+    }
+  }
+}

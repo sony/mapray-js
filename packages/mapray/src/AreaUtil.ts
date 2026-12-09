@@ -27,7 +27,25 @@ class AreaUtil
         }
     }
 
+
+    /**
+     * α を計算
+     *
+     * 中間緯度の標高 0 での緯線の長さを示す値 α を計算する。
+     *
+     * @return  α
+     * @internal
+     */
+    static calcAlpha( area: Area ): number
+    {
+        const pow = Math.pow( 2, 1 - area.z );
+        return pow * πr / Math.cosh( ( 1 - pow * ( area.y + 0.5 ) ) * Math.PI );
+    }
+
 }
+
+
+const πr = Math.PI * GeoMath.EARTH_RADIUS;
 
 
 
@@ -264,7 +282,7 @@ getCenter_N( z: number, x: number, y: number, dst: Vector3 ): Vector3
 /**
  * 地表の ZXY 領域を表現
  *
- * プロパティ `z`, `y`, `x` により地表断片の領域を表現する。
+ * プロパティ `z`, `x`, `y` により地表断片の領域を表現する。
  *
  * 座標の定義は
  * [ズームレベル・タイル座標](https://maps.gsi.go.jp/development/siyou.html#siyou-zm)
@@ -275,19 +293,19 @@ interface Area {
     /**
      * レベル (Z)
      */
-    x: number;
+    z: number;
 
 
     /**
      * x 座標
      */
-    y: number;
+    x: number;
 
 
     /**
      * y 座標
      */
-    z: number;
+    y: number;
 
 }
 

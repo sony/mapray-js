@@ -7,8 +7,8 @@ import AnimationError from "./AnimationError";
  * アニメーションする値の型を表現するための抽象クラスである。
  * Binder インスタンスと結合するパラメータ値の型と、Curve インスタンスが返却する値の型を表現する。
  *
- * Type の具象クラスのインスタンスは [[Type.register Type.register()]]
- *    により登録し、[[Type.find Type.find()]] により取得することができる。
+ * Type の具象クラスのインスタンスは {@link Type.register Type.register()}
+ *    により登録し、{@link Type.find Type.find()} により取得することができる。
  *
  * 特定の Type の具象クラスのインスタンスは 1 つしか存在しない。そのため Type インスタンスが表す型の同一性は
  *    `===` 演算子で判断することができる。

@@ -32,17 +32,27 @@ Clipper::Clipper( const Analyzer&   adata,
 void
 Clipper::run()
 {
-    if ( adata_.vindex_size == sizeof( uint16_t ) ) {
-        if ( adata_.tindex_size == sizeof( uint16_t ) )
-            collect_polygons<uint16_t, uint16_t>();
-        else
-            collect_polygons<uint16_t, uint32_t>();
+    bool tile_ok = bcollect_.traverse_ok;
+
+    if ( tile_ok ) {
+        if ( adata_.vindex_size == sizeof( uint16_t ) ) {
+            if ( adata_.tindex_size == sizeof( uint16_t ) )
+                tile_ok = collect_polygons<uint16_t, uint16_t>();
+            else
+                tile_ok = collect_polygons<uint16_t, uint32_t>();
+        }
+        else {
+            if ( adata_.tindex_size == sizeof( uint16_t ) )
+                tile_ok = collect_polygons<uint32_t, uint16_t>();
+            else
+                tile_ok = collect_polygons<uint32_t, uint32_t>();
+        }
     }
-    else {
-        if ( adata_.tindex_size == sizeof( uint16_t ) )
-            collect_polygons<uint32_t, uint16_t>();
-        else
-            collect_polygons<uint32_t, uint32_t>();
+
+    if ( !tile_ok ) {
+        // 三角形ツリーが不正なタイルは空結果 (Tile::clip() の壊れたタイルと同じ扱い)
+        clip_result_( 0, 0, nullptr );
+        return;
     }
 
     Result{ *this }.run();

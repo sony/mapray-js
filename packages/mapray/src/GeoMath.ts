@@ -1,3 +1,6 @@
+import { EARTH_RADIUS_M } from "./ShaderConstants";
+
+
 /**
  * 数学ユーティリティー
  *
@@ -526,6 +529,77 @@ class GeoMath {
 
 
     /**
+     * アフィン変換が鏡像変換か (左上 3×3 行列の行列式が負)
+     *
+     * glTF 仕様では、負のスケールによる鏡像変換が適用されたメッシュは頂点のワインディング順序が反転すると定義されている。
+     * @param  m  変換行列
+     * @return 鏡像変換なら `true`
+     * @internal
+     */
+    static isMirrored( m: Matrix ): boolean
+    {
+        const det = m[0] * ( m[5] * m[10] - m[6] * m[9] )
+                  - m[4] * ( m[1] * m[10] - m[2] * m[9] )
+                  + m[8] * ( m[1] * m[6]  - m[2] * m[5] );
+        return det < 0;
+    }
+
+
+    /**
+     * アフィン変換 (左上 3×3 行列 A) による単位ベクトルの最大拡大率の上界
+     *
+     * 各列ベクトルのノルムの最大値は、せん断 (非一様スケール後の回転) を含む場合に真の最大特異値より小さくなり、バウンディングスフィアが欠ける原因となる。
+     * 真の最大拡大率は AᵀA の最大固有値の平方根 (最大特異値) であり、ここではゲルシュゴリンの定理により AᵀA の各行の絶対値和の最大値で上界を求める。
+     * 回転と軸平行スケールの合成変換では厳密値と一致する。
+     * @param  m  変換行列
+     * @return 最大拡大率の上界
+     * @internal
+     */
+    static maxAxisScale( m: Matrix ): number
+    {
+        return GeoMath.maxAxisScaleOf( m[0], m[4], m[8], m[1], m[5], m[9], m[2], m[6], m[10] );
+    }
+
+
+    /**
+     * 3×3 行列 (行優先 `a00..a22`) による単位ベクトルの最大拡大率の上界
+     *
+     * {@link maxAxisScale} の計算本体。行列から値を取り出す前の添字の並びを呼び出し側が選べるように、要素を 1 つずつ受け取る。
+     * @internal
+     */
+    static maxAxisScaleOf( a00: number, a01: number, a02: number,
+                           a10: number, a11: number, a12: number,
+                           a20: number, a21: number, a22: number ): number
+    {
+        const b00 = a00 * a00 + a10 * a10 + a20 * a20;
+        const b11 = a01 * a01 + a11 * a11 + a21 * a21;
+        const b22 = a02 * a02 + a12 * a12 + a22 * a22;
+        const b01 = Math.abs( a00 * a01 + a10 * a11 + a20 * a21 );
+        const b02 = Math.abs( a00 * a02 + a10 * a12 + a20 * a22 );
+        const b12 = Math.abs( a01 * a02 + a11 * a12 + a21 * a22 );
+        return Math.sqrt( Math.max( b00 + b01 + b02, b01 + b11 + b12, b02 + b12 + b22 ) );
+    }
+
+
+    /**
+     * 4×4 行列の左上 3×3 を列優先の 9 要素にコピーする
+     *
+     * GLSL や WGSL の mat3 へ渡せる。剛体変換の場合は回転成分を取り出す。
+     * @param  m    4×4 の行列
+     * @param  dst  書き込み先
+     * @return      dst
+     * @internal
+     */
+    static upperLeft3x3Of( m: Matrix, dst: Float32Array ): Float32Array
+    {
+        dst[0] = m[0]; dst[1] = m[1]; dst[2] = m[2];
+        dst[3] = m[4]; dst[4] = m[5]; dst[5] = m[6];
+        dst[6] = m[8]; dst[7] = m[9]; dst[8] = m[10];
+        return dst;
+    }
+
+
+    /**
      * 行列の積を計算 (アフィン変換 x アフィン変換)
      * @param  a    左の行列
      * @param  b    右の行列
@@ -821,99 +895,6 @@ class GeoMath {
 
 
     /**
-     * 座標変換行列を計算 (Inou 球面座標系 → 地心直交座標系)
-     *
-     * 原点が position の直交座標系 (LOCS) から地心直交座標系 (GOCS) に変換する行列を計算する。
-     * position.height + GeoMath.EARTH_RADIUS > 0 かつ position.latitude == 0 のとき、LOCS の Z 軸は上方向、Y 軸は北方向、X 軸は東方向となる。
-     *
-     * @param  position  位置 (Inou 球面座標系)
-     * @param  dst       結果を代入する行列
-     * @return           dst
-     *
-     * @deprecated {@link mapray.GeoPoint.getMlocsToGocsMatrix} の使用を推奨
-     */
-    static iscs_to_gocs_matrix( position:GeoPointData, dst: Matrix ): Matrix
-    {
-        var    λ = position.longitude * GeoMath.DEGREE;
-        var    φ = position.latitude  * GeoMath.DEGREE;
-        var sinλ = Math.sin( λ );
-        var cosλ = Math.cos( λ );
-        var sinφ = Math.sin( φ );
-        var cosφ = Math.cos( φ );
-        var     r = GeoMath.EARTH_RADIUS + position.height;
-
-        // ∂u/∂λ
-        dst[ 0] = -sinλ;
-        dst[ 1] = cosλ;
-        dst[ 2] = 0;
-        dst[ 3] = 0;
-
-        // ∂u/∂φ
-        dst[ 4] = -cosλ * sinφ;
-        dst[ 5] = -sinλ * sinφ;
-        dst[ 6] = cosφ;
-        dst[ 7] = 0;
-
-        // u = {x, y, z} / r
-        dst[ 8] = cosφ * cosλ;
-        dst[ 9] = cosφ * sinλ;
-        dst[10] = sinφ;
-        dst[11] = 0;
-
-        // {x, y, z}
-        dst[12] = r * cosφ * cosλ;
-        dst[13] = r * cosφ * sinλ;
-        dst[14] = r * sinφ;
-        dst[15] = 1;
-
-        return dst;
-    }
-
-
-    /**
-     * 地心直交座標を Inou 球面座標に変換
-     *
-     * @param  src   入力 GOCS 座標 (Meters)
-     * @param  dst   出力 ISCS 座標
-     * @return       dst
-     *
-     * @deprecated {@link mapray.GeoPoint.setFromGocs} の使用を推奨
-     */
-    static gocs_to_iscs( src: Vector3, dst:GeoPointData ):GeoPointData
-    {
-        var x = src[0];
-        var y = src[1];
-        var z = src[2];
-
-        var x2 = x * x;
-        var y2 = y * y;
-        var z2 = z * z;
-
-        // 緯度 φ = ArcTan[z / √(x^2 + y^2)]
-        // 経度 λ = ArcTan[x, y]
-        if ( x != 0 || y != 0 ) {
-            dst.latitude  = Math.atan( z / Math.sqrt( x2 + y2 ) ) / GeoMath.DEGREE;
-            dst.longitude = Math.atan2( y, x ) / GeoMath.DEGREE;
-        }
-        else { // x == 0 && y == 0
-            if ( z > 0 )
-                dst.latitude = 90;
-            else if ( z < 0 )
-                dst.latitude = -90;
-            else
-                dst.latitude = 0;
-
-            dst.longitude = 0;
-        }
-
-        // 高度 h = √(x^2 + y^2 + z^2) - R
-        dst.height = Math.sqrt( x2 + y2 + z2 ) - GeoMath.EARTH_RADIUS;
-
-        return dst;
-    }
-
-
-    /**
      * 座標変換行列を計算 (視点座標系 → クリップ同次座標系)
      * @param  left
      * @param  right
@@ -953,7 +934,11 @@ class GeoMath {
 
 
     /**
-     * 座標変換行列を計算 (右手座標系 → 視点座標系)
+     * 座標変換行列を計算 (視点座標系 → 右手座標系)
+     *
+     * 視点座標系は、原点が eye、-Z 軸が center の向き、Y 軸が up に近い向きである。
+     * 戻り値の最初の 3 列は、視点座標系の X・Y・Z 軸の向きで、4 列目 (平行移動) は eye である。
+     * 右手座標系から視点座標系へ変換する行列が要るときは、戻り値の逆行列を求める。
      *
      * @param  eye     視点の位置
      * @param  center  注視点の位置
@@ -1045,65 +1030,6 @@ class GeoMath {
 
 
     /**
-     * KML 互換のモデル変換行列
-     *
-     * 変換は scale -> roll -> tilt -> heading の順に行われる。
-     *
-     * @param  heading  Z 軸を中心に Y 軸から X 軸の方向の回転角 (Degrees)
-     * @param  tilt     X 軸を中心に Z 軸から Y 軸の方向の回転角 (Degrees)
-     * @param  roll     Y 軸を中心に X 軸から Z 軸の方向の回転角 (Degrees)
-     * @param  scale    スケール
-     * @param  dst      結果を代入する行列
-     * @return          dst
-     *
-     * @package
-     * @see https://developers.google.com/kml/documentation/kmlreference#model
-     *
-     * @deprecated {@link mapray.Orientation.getTransformMatrix} の使用を推奨
-     */
-    static kml_model_matrix( heading: number, tilt: number, roll: number, scale: Vector3, dst: Matrix ): Matrix
-    {
-        var h = heading * GeoMath.DEGREE;
-        var t =    tilt * GeoMath.DEGREE;
-        var r =    roll * GeoMath.DEGREE;
-
-        var sinH = Math.sin( h );
-        var cosH = Math.cos( h );
-        var sinT = Math.sin( t );
-        var cosT = Math.cos( t );
-        var sinR = Math.sin( r );
-        var cosR = Math.cos( r );
-
-        var sx = scale[0];
-        var sy = scale[1];
-        var sz = scale[2];
-
-        dst[ 0] = sx * (sinH*sinR*sinT + cosH*cosR);
-        dst[ 1] = sx * (cosH*sinR*sinT - sinH*cosR);
-        dst[ 2] = sx * sinR * cosT;
-        dst[ 3] = 0;
-
-        dst[ 4] = sy * sinH * cosT;
-        dst[ 5] = sy * cosH * cosT;
-        dst[ 6] = -sy * sinT;
-        dst[ 7] = 0;
-
-        dst[ 8] = sz * (sinH*cosR*sinT - cosH*sinR);
-        dst[ 9] = sz * (cosH*cosR*sinT + sinH*sinR);
-        dst[10] = sz * cosR * cosT;
-        dst[11] = 0;
-
-        dst[12] = 0;
-        dst[13] = 0;
-        dst[14] = 0;
-        dst[15] = 1;
-
-        return dst;
-    }
-
-
-
-    /**
      * グーデルマン関数
      * @param  x   数値
      * @return     gd( x )
@@ -1143,7 +1069,7 @@ class GeoMath {
      *
      * Inou 球面座標系で定義された、地球の半径 (Meters) である。
      */
-    static readonly EARTH_RADIUS: number = 6378137;
+    static readonly EARTH_RADIUS: number = EARTH_RADIUS_M;
 
 
     /**
@@ -1422,7 +1348,6 @@ namespace GeoMath {
  * Math.log2 互換関数
  * @see https://developer.mozilla.org/ja/docs/Web/JavaScript/Reference/Global_Objects/Math/log2
  */
-// @ts-ignore
 export const maprayLog2 = Math.log2 || (( x: number ) => 1.4426950408889634074 * Math.log( x ));
 
 
@@ -1699,21 +1624,18 @@ class GeoPoint {
 
 
     /**
-     * 地表面(高度0)での2地点間の距離を算出
+     * 地表面(高度0の球面)上での最短距離を算出
      * 
      * GeoMath.DEGREE を半径とする真球として計算する。
-     * @param  to
+     * @param  point
      * @return arc 距離(m)
      */
-    getGeographicalDistance( to: GeoPoint ): number
+    getGeographicDistanceTo( point: GeoPoint ): number
     {
-        var from_vec = this.getAsGocs( GeoMath.createVector3() );
-        var   to_vec = to.getAsGocs( GeoMath.createVector3() );
-        var cross = GeoMath.cross3( from_vec, to_vec, GeoMath.createVector3() );
-        return GeoMath.EARTH_RADIUS * Math.atan2(
-            Math.sqrt( cross[0]*cross[0] + cross[1]*cross[1] + cross[2]*cross[2] ),
-            GeoMath.dot3( from_vec, to_vec )
-        );
+        const from_vec = this.getAsGocs( GeoMath.createVector3() );
+        const   to_vec = point.getAsGocs( GeoMath.createVector3() );
+        const cross = GeoMath.cross3( from_vec, to_vec, GeoMath.createVector3() );
+        return GeoMath.EARTH_RADIUS * Math.atan2( GeoMath.length3( cross ), GeoMath.dot3( from_vec, to_vec ) );
     }
 
 
