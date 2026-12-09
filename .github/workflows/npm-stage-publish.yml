@@ -1,0 +1,94 @@
+# Stages @mapray/mapray-js and @mapray/ui on npm when a GitHub Release is published.
+# They are published when a maintainer approves them with 2FA.
+#
+# Dependency code runs only in the build job.
+# Only the stage job can authenticate to npm (id-token: write), and it installs no dependencies.
+name: npm stage publish
+
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+jobs:
+  build:
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check versions
+        id: version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version=$(jq -r '.version' packages/mapray/package.json)
+          ui_version=$(jq -r '.version' packages/ui/package.json)
+          ui_peer=$(jq -r '.peerDependencies["@mapray/mapray-js"]' packages/ui/package.json)
+
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::The version must be x.y.z (got $version)."; exit 1; }
+          [ "$TAG" = "$version" ]        || { echo "::error::The tag must be $version (got $TAG)."; exit 1; }
+          [ "$ui_version" = "$version" ] || { echo "::error::@mapray/ui must be $version (got $ui_version)."; exit 1; }
+          [ "$ui_peer" = "$version" ]    || { echo "::error::@mapray/ui peerDependencies must be $version (got $ui_peer)."; exit 1; }
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - run: yarn install --frozen-lockfile --ignore-scripts
+      - run: yarn build
+      - run: (cd packages/mapray && yarn pack) && (cd packages/ui && yarn pack)
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-tarballs
+          path: packages/*/*.tgz
+          if-no-files-found: error
+
+  stage:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      # npm stage publish needs npm 11.15.0 or later
+      - run: npm install --global npm@12.2.3
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-tarballs
+          path: tarballs
+
+      # Make sure the build job did not change package.json in the tarballs
+      - name: Check package.json
+        run: |
+          tar -xzOf "tarballs/mapray/mapray-mapray-js-v$VERSION.tgz" package/package.json | cmp - packages/mapray/package.json
+          tar -xzOf "tarballs/ui/mapray-ui-v$VERSION.tgz" package/package.json | cmp - packages/ui/package.json
+
+      # The stage IDs are printed here. Approve only these IDs.
+      - name: Stage
+        run: |
+          npm stage publish "tarballs/mapray/mapray-mapray-js-v$VERSION.tgz" --tag latest --provenance --json
+          npm stage publish "tarballs/ui/mapray-ui-v$VERSION.tgz" --tag latest --provenance --json
