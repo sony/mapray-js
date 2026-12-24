@@ -8,6 +8,7 @@ import type DemLayer from "./DemLayer";
 import DemLayerCollection from "./DemLayerCollection";
 import GeoMath from "./GeoMath";
 import DemSampler, { PixelInfo, NanState } from "./DemSampler";
+import DemUtil from "./DemUtil";
 
 
 
@@ -498,6 +499,10 @@ class DemBinaryManager {
         }
 
         this._prevent_split = prevent_split;
+        if ( height_min > height_max ) {
+            // 見えている層が全部 ALL_NAN
+            return DemUtil.getNoDataRepresentative();
+        }
         const base_height = ( heights[0] + heights[1] + heights[2] + heights[3] ) * 0.25;
 
         return { base_height, height_min, height_max };

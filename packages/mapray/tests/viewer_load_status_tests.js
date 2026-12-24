@@ -14,7 +14,7 @@ function createSceneStub( SceneClass, num_requested )
 
 
 /** _updateLoadStatus() が読む private フィールドを直接置く */
-function createViewerStub( scenes )
+function createViewerStub( scenes, splat_loading )
 {
     const viewer = Object.create( Viewer.prototype );
     viewer._load_status = {};
@@ -38,6 +38,7 @@ function createViewerStub( scenes )
     viewer._point_cloud_collection = { length: 0 };
     viewer._scene = { num_entities: 0 };
     viewer._vectile_manager = undefined;
+    viewer._gaussian_splat_collection = { getNumLoading: () => splat_loading };
     return viewer;
 }
 
@@ -54,21 +55,24 @@ const TILES3D_ONLY_SCENES = [
 ];
 
 
-function loadStatusOf( scene_specs )
+function loadStatusOf( scene_specs, splat_loading )
 {
-    const viewer = createViewerStub( scene_specs.map( ( [ SceneClass, n ] ) => createSceneStub( SceneClass, n ) ) );
+    const viewer = createViewerStub( scene_specs.map( ( [ SceneClass, n ] ) => createSceneStub( SceneClass, n ) ), splat_loading );
     viewer._updateLoadStatus();
     return viewer.load_status;
 }
 
 
 test.each( [
-    [ "mixed scenes", "b3d_loading", MIXED_SCENES, 5 ],
-    [ "mixed scenes", "tiles3d_loading", MIXED_SCENES, 12 ],
-    [ "mixed scenes", "total_loading", MIXED_SCENES, 17 ],
-    [ "only 3D Tiles scenes", "b3d_loading", TILES3D_ONLY_SCENES, 0 ],
-    [ "only 3D Tiles scenes", "tiles3d_loading", TILES3D_ONLY_SCENES, 4 ],
-    [ "only 3D Tiles scenes", "total_loading", TILES3D_ONLY_SCENES, 4 ],
-] )( "load_status with %s reports %s", ( _label, key, scene_specs, expected ) => {
-    expect( loadStatusOf( scene_specs )[key] ).toBe( expected );
+    // 状況, 項目, シーン, 読み込み中の Gaussian splat の数, 期待値
+    [ "mixed scenes", "b3d_loading", MIXED_SCENES, 0, 5 ],
+    [ "mixed scenes", "tiles3d_loading", MIXED_SCENES, 0, 12 ],
+    [ "mixed scenes", "total_loading", MIXED_SCENES, 0, 17 ],
+    [ "only 3D Tiles scenes", "b3d_loading", TILES3D_ONLY_SCENES, 0, 0 ],
+    [ "only 3D Tiles scenes", "tiles3d_loading", TILES3D_ONLY_SCENES, 0, 4 ],
+    [ "only 3D Tiles scenes", "total_loading", TILES3D_ONLY_SCENES, 0, 4 ],
+    [ "Gaussian splats loading", "splat_loading", TILES3D_ONLY_SCENES, 2, 2 ],
+    [ "Gaussian splats loading", "total_loading", TILES3D_ONLY_SCENES, 2, 6 ],
+] )( "load_status with %s reports %s", ( _label, key, scene_specs, splat_loading, expected ) => {
+    expect( loadStatusOf( scene_specs, splat_loading )[key] ).toBe( expected );
 } );

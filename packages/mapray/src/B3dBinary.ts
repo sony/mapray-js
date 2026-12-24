@@ -421,6 +421,8 @@ class B3dBinary {
 
             //
             const mesh_init = new Mesh.Initializer( Mesh.DrawMode.TRIANGLES, render_num_vertices );
+            // バッファは Mesh が解放する
+            mesh_init.transferBuffers();
 
             // 頂点インデックス (ベイク時は Uint32 で来るので render_num_vertices に合わせて型を選ぶ)
             const need_uint32_index = render_num_vertices > 65536;

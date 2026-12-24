@@ -175,17 +175,6 @@ describe( "Viewer.isBackendSupported", () => {
         await expect( Viewer.isBackendSupported( Viewer.Backend.WEBGL2 ) ).resolves.toBe( true );
     } );
 
-    test( "WebGL2 is unsupported where there is no document", async () => {
-        const original_document = Object.getOwnPropertyDescriptor( global, "document" );
-        Object.defineProperty( global, "document", { value: undefined, configurable: true } );
-        try {
-            await expect( Viewer.isBackendSupported( Viewer.Backend.WEBGL2 ) ).resolves.toBe( false );
-        }
-        finally {
-            Object.defineProperty( global, "document", original_document );
-        }
-    } );
-
     /** `getContext( "webgpu" )` に `context` を返すキャンバス */
     function webgpuCanvas( context ) {
         return { width: 600, height: 400, getContext: type => ( type === "webgpu" ? context : null ) };

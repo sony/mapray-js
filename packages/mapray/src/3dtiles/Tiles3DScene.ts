@@ -28,8 +28,10 @@ import { AtmosphereLightingMode } from "../AtmosphereLighting";
 import Device from "../gpu/Device";
 import type TextureCompression from "../gpu/TextureCompression";
 import { Enum, EnumType } from "../util/type";
-import { MaprayError, LogCode, LogLevel, LogSource } from "../MaprayError";
+import { MAX_SH_DEGREE } from "../splat/SplatData";
+import { MaprayError, LogCode, LogLevel, LogSource, markOnce, forgetOnce, logOnce } from "../MaprayError";
 import type { Tiles3DLoadSink } from "./Tiles3DLoadContext";
+import type TileSplat from "./TileSplat";
 
 
 const ORIGIN_VECTOR: [ number, number, number ] = [0, 0, 0];
@@ -46,6 +48,9 @@ const ORIGIN_VECTOR: [ number, number, number ] = [0, 0, 0];
  * const provider = new mapray.StandardTiles3DProvider( { url: "https://example.com/tileset.json" } );
  * const scene = viewer.b3d_collection.createTiles3DScene( provider );
  * ```
+ *
+ * Gaussian splat (`KHR_gaussian_splatting`) のタイルの描く数は、{@link mapray.GaussianSplatCollection.splat_budget} と
+ * {@link mapray.GaussianSplatCollection.target_frame_rate} の上限と自動調整を受ける。
  *
  * @see {@link mapray.StandardTiles3DProvider}
  * @see {@link mapray.GooglePhotorealisticTiles3DProvider}
@@ -124,6 +129,16 @@ class Tiles3DScene extends B3dSceneBase {
      */
     private _vertical_offset: number = 0.0;
 
+    private _splat_sh_degree: number;
+
+    private readonly _splat_max_sh_degree: number;
+
+    /** 読み込んだ content にメッシュがあったか。一度立てたら戻さない */
+    private _has_mesh_content: boolean = false;
+
+    /** 読み込んだ content に splat があったか。一度立てたら戻さない */
+    private _has_splat_content: boolean = false;
+
     /** true のとき影キャスタの一覧は {@link collectShadowCasters} の走査結果 */
     private _shadow_casters_from_traversal: boolean = false;
 
@@ -154,6 +169,8 @@ class Tiles3DScene extends B3dSceneBase {
             : GeoMath.setIdentity( GeoMath.createMatrix() );
 
         this._vertical_offset = options?.vertical_offset ?? 0.0;
+        this._splat_sh_degree = options?.splat_sh_degree ?? MAX_SH_DEGREE;
+        this._splat_max_sh_degree = options?.splat_max_sh_degree ?? MAX_SH_DEGREE;
 
         this._owner = owner;
         this._mesh_loader = mesh_loader;
@@ -241,6 +258,21 @@ class Tiles3DScene extends B3dSceneBase {
         this.log( new MaprayError( LogCode.DRAW_ERROR,
             "3D Tiles scene draw failed; this scene will no longer be drawn: " + MaprayError.messageOf( error ),
             { level: LogLevel.ERROR } ) );
+    }
+
+
+    /**
+     * このフレームの描画で選んだタイルの splat を out に足す
+     *
+     * splat は他のデータの splat と 1 つの列にまとめて並べて描くので、タイルのメッシュとは別に集める。
+     * このフレームで {@link draw} が走査した後に呼ぶこと。
+     *
+     * @internal
+     */
+    collectRenderSplats( out: TileSplat[] ): void
+    {
+        if ( !this.isDisplayed() ) return;
+        this._tile_tree.collectRenderSplats( out );
     }
 
 
@@ -385,6 +417,7 @@ class Tiles3DScene extends B3dSceneBase {
     }
 
 
+    /** @internal */
     override getRayIntersection( ray: Ray, limit: number )
     {
         if ( !this.isDisplayed() ) {
@@ -637,6 +670,17 @@ class Tiles3DScene extends B3dSceneBase {
     addCacheBytes( delta: number )
     {
         this._tile_tree.addCacheBytes( delta );
+    }
+
+
+    /**
+     * 読み込んだ content の中身の種類を記録する
+     * @internal
+     */
+    noteLoadedContent( kind: "mesh" | "splat" ): void
+    {
+        if ( kind === "mesh" ) this._has_mesh_content = true;
+        else this._has_splat_content = true;
     }
 
 
@@ -977,6 +1021,87 @@ class Tiles3DScene extends B3dSceneBase {
 
 
     /**
+     * Gaussian splat のタイルで評価する SH の次数を設定する。
+     *
+     * 読み込み済みのタイルにも次のフレームから効く。
+     *
+     * @param degree  SH の次数 ({@link splat_sh_degree})。0 で視線方向による色の変化なし
+     *
+     * @experimental
+     */
+    setSplatShDegree( degree: number ): void
+    {
+        this._splat_sh_degree = degree;
+    }
+
+
+    /**
+     * Gaussian splat のタイルで評価する SH の次数
+     *
+     * 0 以上の値をとり、小数は切り捨てる。タイルのデータが持つ次数を超える値は、データの次数として扱う。
+     * 負の値のときは 0、NaN のときは 3 として描き、警告のログを出す。
+     *
+     * @defaultValue 3
+     *
+     * @experimental
+     */
+    get splat_sh_degree(): number
+    {
+        return this._splat_sh_degree;
+    }
+
+
+    /**
+     * 描くときの {@link splat_sh_degree}。使えない値なら警告のログを 1 回出し、代わりの値を返す
+     *
+     * @internal
+     */
+    splatShDegreeToDraw(): number
+    {
+        const degree = this._splat_sh_degree;
+        if ( degree >= 0 ) {
+            forgetOnce( this, SPLAT_SH_DEGREE_FEATURE );
+            return Math.floor( degree );
+        }
+        const used = Number.isNaN( degree ) ? MAX_SH_DEGREE : 0;
+        if ( markOnce( this, SPLAT_SH_DEGREE_FEATURE ) ) {
+            this.log( new MaprayError( LogCode.INVALID_VALUE, `splat SH degree ${degree} is not a number from 0; using ${used}`,
+                                       { level: LogLevel.WARNING, feature: SPLAT_SH_DEGREE_FEATURE } ) );
+        }
+        return used;
+    }
+
+
+    /**
+     * Gaussian splat のタイルを読むときの SH の次数の上限。これを超える次数の係数は読み捨てる。
+     *
+     * 詳細は {@link Tiles3DScene.Option.splat_max_sh_degree} を参照。
+     *
+     * @experimental
+     */
+    get splat_max_sh_degree(): number
+    {
+        return this._splat_max_sh_degree;
+    }
+
+
+    /**
+     * 読むときの {@link splat_max_sh_degree}。使えない値なら警告のログを 1 回出し、代わりの値を返す
+     *
+     * @internal
+     */
+    splatMaxShDegreeToLoad(): number
+    {
+        const degree = this._splat_max_sh_degree;
+        if ( degree >= 0 ) return Math.min( MAX_SH_DEGREE, Math.floor( degree ) );
+        const used = Number.isNaN( degree ) ? MAX_SH_DEGREE : 0;
+        logOnce( this, new MaprayError( LogCode.INVALID_VALUE, `splat max SH degree ${degree} is not a number from 0; using ${used}`,
+                                        { level: LogLevel.WARNING, feature: SPLAT_MAX_SH_DEGREE_FEATURE } ), error => this.log( error ) );
+        return used;
+    }
+
+
+    /**
      * マテリアルフックを設定する。
      *
      * このシーンの全タイルの描画に {@link mapray.MaterialHook} を適用する。`null` で解除する。
@@ -1025,7 +1150,8 @@ class Tiles3DScene extends B3dSceneBase {
     collectShadowCasters( stage: RenderStage, volume_planes: readonly Vector4[] ): void
     {
         this._shadow_casters_from_traversal = true;
-        if ( !this.isDisplayed() ) {
+        // splat は影を落とさない。splat だけの tileset で影のために走査すると、画面外のタイルを読んで通信と GPU のメモリを使うだけになる
+        if ( !this.isDisplayed() || ( this._has_splat_content && !this._has_mesh_content ) ) {
             this._tile_tree.clearShadowCasters();
             return;
         }
@@ -1362,6 +1488,8 @@ export interface Option {
      * - `PHYSICAL`: `PHYSICAL` を強制（法線属性を持たないタイルは `SIMPLE` にフォールバック）
      * - `SIMPLE`: 全タイルで `SIMPLE` を強制（空気遠近なし。法線属性を持たないタイルは天頂方向を法線として代用）
      * - `OFF`: 大気ライティング無効
+     *
+     * Gaussian splat のタイルは天頂方向を法線として代用し、`AUTO` と `PHYSICAL` では空気遠近も重ねる。
      */
     atmosphere_lighting_mode?: AtmosphereLightingMode;
 
@@ -1374,11 +1502,35 @@ export interface Option {
      * 詳細は {@link Tiles3DScene.setVerticalOffset} を参照。
      */
     vertical_offset?: number;
+
+    /**
+     * Gaussian splat のタイルで評価する SH の次数。既定値は 3
+     *
+     * 詳細は {@link Tiles3DScene.splat_sh_degree} を参照。
+     *
+     * @experimental
+     */
+    splat_sh_degree?: number;
+
+    /**
+     * Gaussian splat のタイルを読むときの SH の次数の上限。既定値は 3
+     *
+     * これを超える次数の係数は読み込み時に捨て、GPU メモリを減らす。捨てた係数は後から戻せないので、シーンを作るときにだけ指定できる。
+     *
+     * 0 以上の値をとり、小数は切り捨てる。3 を超える値は 3 として扱う。負の値のときは 0、NaN のときは 3 として読み、警告のログを出す。
+     *
+     * @experimental
+     */
+    splat_max_sh_degree?: number;
 }
 
 
 
 } // namespace Tiles3DScene
+
+
+const SPLAT_SH_DEGREE_FEATURE     = "Tiles3DScene.setSplatShDegree()";
+const SPLAT_MAX_SH_DEGREE_FEATURE = "Tiles3DScene.Option.splat_max_sh_degree";
 
 
 export default Tiles3DScene;

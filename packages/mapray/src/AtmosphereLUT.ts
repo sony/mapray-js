@@ -245,6 +245,16 @@ class AtmosphereLUT {
     get sky_view_generation(): number { return this._sky_view_generation; }
 
 
+    /**
+     * 受光側が読む LUT (空気遠近・透過率・多重散乱) の更新世代番号
+     *
+     * LUT を作り直すたびに進み、戻らない。散乱の係数を変えたときのように、大気の光の値が変わらなくても進む
+     *
+     * @internal
+     */
+    get receiver_generation(): number { return this._receiver_generation; }
+
+
     /** 月の SkyView LUT が黒のままか (月光の寄与がゼロ)。読む側が引くのを省ける @internal */
     get moon_sky_view_lut_black(): boolean { return this._moon_skyview_lut_black || !this._moon_skyview_frame_buffer; }
 
@@ -1082,6 +1092,7 @@ class AtmosphereLUT {
         const measure_performance = monitor.enabled;
         const begin = measure_performance ? performance.now() : 0.0;
         this._gpuBegin( "lut.transmittance" );
+        this._receiver_generation = ++AtmosphereLUT._receiver_generations;
 
         const transmittance_fbo = this._ensureTransmittanceFrameBuffer();
         const pass = AtmosphereLutQuad.clearingPass( transmittance_fbo );
@@ -1110,6 +1121,7 @@ class AtmosphereLUT {
         const measure_performance = monitor.enabled;
         const begin = measure_performance ? performance.now() : 0.0;
         this._gpuBegin( "lut.multi" );
+        this._receiver_generation = ++AtmosphereLUT._receiver_generations;
 
         const multi_scattering_fbo = this._ensureMultiScatteringFrameBuffer();
         const pass = AtmosphereLutQuad.clearingPass( multi_scattering_fbo );
@@ -1358,6 +1370,7 @@ class AtmosphereLUT {
         const transmittance_tex = this.getTransmittanceLUTTexture();
         const ms_tex            = this.getMultiScatteringLUTTexture();
         if ( !transmittance_tex || !ms_tex ) return;
+        this._receiver_generation = ++AtmosphereLUT._receiver_generations;
 
         // 視錐台四隅方向 (GOCS, m 単位。正規化はシェーダー側)
         // Mapray Camera.fov は対角全画角 (radians)。半対角 = fov/2。
@@ -1625,6 +1638,8 @@ class AtmosphereLUT {
     private _moon_skyview_lut_black = false;
     private _sky_view_generation = 0;
     private static _sky_view_generations = 0;
+    private _receiver_generation = 0;
+    private static _receiver_generations = 0;
 
     // 日中スキップ (isMoonNegligibleInDaylight) のヒステリシス状態。
     private _moon_skipped_by_daylight = false;

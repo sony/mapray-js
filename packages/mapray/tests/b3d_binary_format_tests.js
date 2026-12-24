@@ -458,3 +458,18 @@ test.each( [ false, true ] )( "on WebGPU B3dBinary.clip packs positions and norm
     // @interpolate(flat) は最初の頂点の値を取るので、ベイクしたときだけ各三角形の最後の頂点を先頭へ巡回させる
     expect( clipped.indices ).toEqual( with_fid ? [ 2, 0, 1, 3, 2, 1, 4, 2, 3 ] : CLIP_TRIANGLES );
 } );
+
+
+// clip() が作るバッファは他のメッシュと共有しないので、メッシュを破棄したら解放される
+test( "B3dBinary.clip returns a mesh that deletes its index and attribute buffers when disposed", async () => {
+    const stub = createGLStub();
+    const glenv = createGLEnvStub( stub );
+    const binary = await B3dBinary.create( glenv, createNormalNativeMock( false ), makeV2Tile( makeVecdata( 0, CONTENTS_N_ARRAY ) ), 2 );
+    const mesh = binary.clip( [ 0, 0, 0 ], 1, { custom_attribute_info: [], options: { load_feature_id_attribute: false } } );
+    expect( stub.of( "deleteBuffer" ) ).toHaveLength( 0 );
+
+    mesh.dispose();
+
+    // インデックス、a_position、a_normal
+    expect( stub.of( "deleteBuffer" ) ).toHaveLength( 3 );
+} );

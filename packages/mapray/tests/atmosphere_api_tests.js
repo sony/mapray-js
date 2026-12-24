@@ -178,6 +178,28 @@ test( "applyPreset holds the tonemap until the Atmosphere is connected to a View
 } );
 
 
+// mie_g を tonemap_mode より前に置き、先に適用されたキーが残らないことも見る
+test( "applyPreset throws on an unknown tonemap mode before the Atmosphere is connected and holds nothing", () => {
+    const atmosphere = new Atmosphere();
+
+    expect( () => atmosphere.applyPreset( { mie_g: 0.5, tonemap_mode: "filmic" } ) ).toThrow( /^unknown tonemap mode: filmic$/ );
+    expect( atmosphere.mie_g ).toBe( 0.80 );
+
+    const render_effects = attachRenderEffects( atmosphere );
+    expect( render_effects.tonemap_mode ).toBe( "aces" );
+} );
+
+
+test( "applyPreset throws on an unknown tonemap mode on a connected Atmosphere and applies nothing", () => {
+    const atmosphere = new Atmosphere();
+    const render_effects = attachRenderEffects( atmosphere );
+
+    expect( () => atmosphere.applyPreset( { mie_g: 0.5, tonemap_mode: "filmic" } ) ).toThrow( /^unknown tonemap mode: filmic$/ );
+    expect( atmosphere.mie_g ).toBe( 0.80 );
+    expect( render_effects.tonemap_mode ).toBe( "aces" );
+} );
+
+
 test( "setGroundPhysicalLighting updates parameters.ground_physical_lighting", () => {
     const atmosphere = new Atmosphere();
     atmosphere.setGroundPhysicalLighting( false );
@@ -192,6 +214,19 @@ test( "setQuality updates parameters.quality and the quality property", () => {
     atmosphere.setQuality( Atmosphere.Quality.HIGH );
     expect( atmosphere.parameters.quality ).toBe( Atmosphere.Quality.HIGH );
     expect( atmosphere.quality ).toBe( Atmosphere.Quality.HIGH );
+} );
+
+
+test.each( [ "ultra", undefined ] )( "setQuality throws on %p", ( value ) => {
+    const atmosphere = new Atmosphere();
+    expect( () => atmosphere.setQuality( value ) ).toThrow( "unknown atmosphere quality: " + String( value ) );
+} );
+
+test.each( [ "ultra", undefined ] )( "setQuality keeps the current quality when %p is rejected", ( value ) => {
+    const atmosphere = new Atmosphere();
+    atmosphere.setQuality( Atmosphere.Quality.LOW );
+    expect( () => atmosphere.setQuality( value ) ).toThrow();
+    expect( [ atmosphere.quality, atmosphere.parameters.quality ] ).toEqual( [ Atmosphere.Quality.LOW, Atmosphere.Quality.LOW ] );
 } );
 
 
@@ -1012,4 +1047,17 @@ test( "setDefaultLightingMode rejects INHERIT (the global default has nothing to
     const atmosphere = new Atmosphere();
     expect( () => atmosphere.setDefaultLightingMode( AtmosphereLightingMode.INHERIT ) ).toThrow();
     expect( atmosphere.default_lighting_mode ).toBe( AtmosphereLightingMode.AUTO );
+} );
+
+
+test.each( [ "bright", undefined ] )( "setDefaultLightingMode throws on %p", ( value ) => {
+    const atmosphere = new Atmosphere();
+    expect( () => atmosphere.setDefaultLightingMode( value ) ).toThrow( String( value ) );
+} );
+
+test.each( [ "bright", undefined ] )( "setDefaultLightingMode keeps the current mode when %p is rejected", ( value ) => {
+    const atmosphere = new Atmosphere();
+    atmosphere.setDefaultLightingMode( AtmosphereLightingMode.SIMPLE );
+    expect( () => atmosphere.setDefaultLightingMode( value ) ).toThrow();
+    expect( atmosphere.default_lighting_mode ).toBe( AtmosphereLightingMode.SIMPLE );
 } );

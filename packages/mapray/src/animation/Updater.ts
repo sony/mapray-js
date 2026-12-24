@@ -68,17 +68,21 @@ class Updater
      */
     _$updateThrough( waypoints: readonly Time[], time: Time )
     {
-        this._update_dirty_binders( time );
+        const applied_binders = this._update_dirty_binders( time );
 
         if ( this._prev_time !== null ) {
             const vary_curves = this._collectVaryCurves( this._prev_time, waypoints, time );
             for ( let curve of vary_curves ) {
-                let tracked = this._track_binders.get( curve ) as Tracked;
+                const tracked = this._track_binders.get( curve );
+                if ( tracked === undefined ) {
+                    // 先に呼んだ Binder の関数が curve の Binder をすべて unbind したか、curve の値を変えて dirty に移した
+                    continue;
+                }
                 tracked.updateBinders( time );
             }
         }
 
-        this._flush_dirty_binders();
+        this._flush_dirty_binders( applied_binders );
 
         // 前回の時刻を更新
         this._prev_time = time;
@@ -141,13 +145,18 @@ class Updater
     /**
      * _dirty_binders のすべてのパラメータを更新
      *
+     * 更新中に _dirty_binders へ追加された Binder も Set の反復に含まれるので更新される。
+     *
      * @param time
+     * @returns パラメータを更新した Binder
      */
-    private _update_dirty_binders( time: Time )
+    private _update_dirty_binders( time: Time ): Binder[]
     {
         for ( let binder of this._dirty_binders ) {
             binder._$update( time );
         }
+
+        return Array.from( this._dirty_binders );
     }
 
 
@@ -172,13 +181,19 @@ class Updater
 
 
     /**
-     * _dirty_binders から _track_binders へ Binder を移動
+     * binders のうち _dirty_binders に残っている Binder を _track_binders へ移動
+     *
+     * binders に含まれない Binder はパラメータが未更新なので、次の update() まで _dirty_binders に残す。
+     *
+     * @param binders  パラメータを更新した Binder
      */
-    private _flush_dirty_binders()
+    private _flush_dirty_binders( binders: Binder[] )
     {
-        for ( let binder of Array.from( this._dirty_binders ) ) {
-            // dirty_binders から binder を削除
-            this._dirty_binders.delete( binder );
+        for ( let binder of binders ) {
+            if ( !this._dirty_binders.delete( binder ) ) {
+                // パラメータの更新後に unbind された
+                continue;
+            }
 
             // track_binders へ binder を追加
             let   curve = binder._$curve;

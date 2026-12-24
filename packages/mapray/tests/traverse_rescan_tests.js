@@ -34,6 +34,7 @@ function buildNode( spec, log, parent )
         allContentLoaded: () => contents.every( ( c ) => c.getStatus() === "LOADED" ),
         allContentSettled: () => contents.every( ( c ) => c.getStatus() === "LOADED" || c.getStatus() === "FAILED" ),
         hasOnlyFailedContent: () => contents.length > 0 && contents.every( ( c ) => c.getStatus() === "FAILED" ),
+        hasLoadedSplat: () => false,
         touchNode: ( frame_count ) => { log.touches.push( [spec.name, frame_count] ); },
         getTouchNodeIndex: () => 0,
         parent,

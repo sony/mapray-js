@@ -502,7 +502,7 @@ BOOST_AUTO_TEST_CASE( clip_collects_deep_tri_tree_within_limit )
 
 BOOST_AUTO_TEST_CASE( clip_rejects_too_deep_tri_tree )
 {
-    // 深すぎる枝の連鎖は再帰でスタックを使い切る (wasm の TOTAL_STACK は 32KB)
+    // 深すぎる枝の連鎖は再帰でスタックを使い切る (wasm の STACK_SIZE は 32KB)
     clip_part( make_tri_tree_tile( 3, 3, { 0, 1 }, make_deep_tree( 30 ) ) );
 
     BOOST_CHECK_EQUAL( Env::clip_vertices, 0 );

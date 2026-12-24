@@ -315,6 +315,25 @@ test( "FlakeMesh samples the DEM at float64 coordinate precision", () => {
 } );
 
 
+test( "FlakeMesh reports height 0 for a flake whose DEM samples are all NaN", () => {
+    const sampler_provider = { newSampler: () => ( { sample: () => NaN } ) };
+    const data = FlakeMesh.prototype._createVerticesData.call(
+        { _center: [ 0, 0, 0 ] }, { z: 2, x: 0, y: 3 }, [ 2, 2 ], sampler_provider );
+
+    expect( [ data.base_height, data.height_min, data.height_max ] ).toEqual( [ 0, 0, 0 ] );
+} );
+
+
+test( "FlakeMesh averages only the DEM samples that are not NaN", () => {
+    // 左半分を NaN、右半分を 50 m にする (z=2, x=1 は mx が 0 より負の側にある)
+    const sampler_provider = { newSampler: () => ( { sample: mx => ( mx < -Math.PI / 4 ) ? NaN : 50 } ) };
+    const data = FlakeMesh.prototype._createVerticesData.call(
+        { _center: [ 0, 0, 0 ] }, { z: 2, x: 1, y: 1 }, [ 2, 2 ], sampler_provider );
+
+    expect( [ data.base_height, data.height_min, data.height_max ] ).toEqual( [ 50, 50, 50 ] );
+} );
+
+
 // --- エンコーダへの記録 -----------------------------------------------------
 
 function createRecordingEncoder()

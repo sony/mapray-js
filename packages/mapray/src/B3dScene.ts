@@ -994,6 +994,8 @@ export interface Option {
      * カスタム頂点属性を読み込むか
      *
      * @defaultValue false
+     *
+     * @internal
      */
     load_custom_attribute?: boolean;
 
@@ -2594,8 +2596,7 @@ class MeshNode {
     dispose(): void
     {
         const event_emitter = this._cube._owner._event_emitter;
-        if ( event_emitter ) {
-            // 幾何を持たない EMPTY_TILE_MESH もここを通って通知される
+        if ( event_emitter && this._tile_mesh !== MeshNode.EMPTY_TILE_MESH ) {
             event_emitter.emit( "meshUnloaded", { meshes: [this._tile_mesh as Mesh] } );
         }
 

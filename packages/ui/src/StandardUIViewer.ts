@@ -763,7 +763,7 @@ class StandardUIViewer extends mapray.RenderCallback
      */
     protected updateClipPlane( groundElevation: number ): void
     {
-        const camera_height_from_ground = Math.abs( this._camera_parameter.height - groundElevation );
+        const camera_height_from_ground = Math.abs( this._camera_parameter.clamped_height - groundElevation );
 
         this._camera_parameter.near = Math.max( Math.max( 1.0, camera_height_from_ground ) * StandardUIViewer.NEAR_FACTOR, StandardUIViewer.MINIMUM_NEAR );
         this._camera_parameter.far = Math.max( this._camera_parameter.near * StandardUIViewer.FAR_FACTOR, StandardUIViewer.MINIMUM_FAR );

@@ -325,6 +325,10 @@ export interface Option {
     /**
      * 画像読み込み時に上下を反転するか？
      *
+     * HTMLImageElement・HTMLCanvasElement・ImageBitmap と {@link PixelData} は、`true` のとき上下を反転して転送する。
+     * {@link CompressedData} は圧縮ブロックを反転できないので、この値にかかわらず反転しない。
+     * `usage=COLOR` の均一色テクスチャには画像が無いので効果がない。
+     *
      * @defaultValue `true`
      */
     flip_y?: boolean;

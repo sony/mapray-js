@@ -1,6 +1,7 @@
 import * as animation from "../dist/es/animation/animation";
 import GeoMath from "../dist/es/GeoMath";
 import AnimUtil from "../dist/es/animation/AnimUtil";
+import { DIGITS_LINEAR_INTERPOLATION } from "./helpers/numeric";
 
 const Time             = animation.Time;
 const Interval         = animation.Interval;
@@ -445,6 +446,93 @@ describe( "Updater.update after unbinding a curve", () => {
         binders[1].unbind();
 
         expect( () => updater.update( Time.fromNumber( 10 ) ) ).not.toThrow();
+    } );
+
+    test( "Updater.update continues when a parameter setter unbinds a parameter of a later curve", () => {
+        const bb = new animation.EasyBindingBlock();
+        const types = [ type ];
+        let p1;
+        let p2;
+        let unbind_p2 = false;
+        bb.addEntry( "p1", types, null, value => {
+            p1 = value;
+            if ( unbind_p2 ) {
+                bb.unbind( "p2" );
+            }
+        } );
+        bb.addEntry( "p2", types, null, value => { p2 = value; } );
+
+        // curve1 だけが (0, 5) で変化するので、getVaryCurves は curve1 を curve2 より先に返す
+        const curve1 = new KFLinearCurve( type );
+        curve1.setKeyFrames( [ Time.fromNumber( 0 ), 0, Time.fromNumber( 10 ), 10 ] );
+        const curve2 = new KFLinearCurve( type );
+        curve2.setKeyFrames( [ Time.fromNumber( 5 ), 100, Time.fromNumber( 10 ), 200 ] );
+
+        const updater = new Updater();
+        bb.bind( "p1", updater, curve1 );
+        bb.bind( "p2", updater, curve2 );
+
+        updater.update( Time.fromNumber( 0 ) );
+        expect( p1 ).toBe( 0 );
+        expect( p2 ).toBe( 100 );
+
+        unbind_p2 = true;
+        expect( () => updater.update( Time.fromNumber( 7 ) ) ).not.toThrow();
+        expect( bb.isBound( "p2" ) ).toBe( false );
+        expect( p1 ).toBeCloseTo( 7, DIGITS_LINEAR_INTERPOLATION );
+        expect( p2 ).toBe( 100 );
+
+        unbind_p2 = false;
+        updater.update( Time.fromNumber( 8 ) );
+        expect( p1 ).toBeCloseTo( 8, DIGITS_LINEAR_INTERPOLATION );
+        expect( p2 ).toBe( 100 );
+
+        bb.unbindAll();
+    } );
+
+    test( "Updater.update applies a constant curve that a parameter setter binds to a parameter of a later curve by the next update", () => {
+        const bb = new animation.EasyBindingBlock();
+        const types = [ type ];
+        let p1;
+        let p2;
+        let rebind_p2 = false;
+
+        const constant = new ConstantCurve( type );
+        constant.setConstantValue( 999 );
+
+        const updater = new Updater();
+        bb.addEntry( "p1", types, null, value => {
+            p1 = value;
+            if ( rebind_p2 ) {
+                rebind_p2 = false;
+                bb.bind( "p2", updater, constant );
+            }
+        } );
+        bb.addEntry( "p2", types, null, value => { p2 = value; } );
+
+        const curve1 = new KFLinearCurve( type );
+        curve1.setKeyFrames( [ Time.fromNumber( 0 ), 0, Time.fromNumber( 10 ), 10 ] );
+        const curve2 = new KFLinearCurve( type );
+        curve2.setKeyFrames( [ Time.fromNumber( 5 ), 100, Time.fromNumber( 10 ), 200 ] );
+
+        bb.bind( "p1", updater, curve1 );
+        bb.bind( "p2", updater, curve2 );
+
+        updater.update( Time.fromNumber( 0 ) );
+        expect( p2 ).toBe( 100 );
+
+        rebind_p2 = true;
+        updater.update( Time.fromNumber( 7 ) );
+        expect( p1 ).toBeCloseTo( 7, DIGITS_LINEAR_INTERPOLATION );
+        expect( p2 ).toBe( 100 );
+
+        updater.update( Time.fromNumber( 8 ) );
+        expect( p2 ).toBe( 999 );
+
+        updater.update( Time.fromNumber( 9 ) );
+        expect( p2 ).toBe( 999 );
+
+        bb.unbindAll();
     } );
 
     test( "Updater.update does not throw after unbinding a two-key step curve that shares a key time with other curves", () => {

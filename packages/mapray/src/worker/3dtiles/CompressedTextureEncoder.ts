@@ -11,7 +11,7 @@ export interface EncoderSpec {
     /** wasm の関数名の接頭辞 (`bc1` / `etc2`) */
     prefix: string;
 
-    factory: ( options: { wasmBinary: ArrayBuffer } ) => unknown;
+    factory: ( options: { wasmBinary: ArrayBuffer, locateFile: ( path: string ) => string } ) => unknown;
 
     wasm_base64: string;
 
@@ -34,7 +34,9 @@ export function createEncoder( spec: EncoderSpec ): ( image: ImageBitmap, ignore
     const getModule = (): Promise<EncoderModule> => {
         if ( !module_promise ) {
             const binary = Uint8Array.from( atob( spec.wasm_base64 ), c => c.charCodeAt( 0 ) );
-            module_promise = spec.factory( { wasmBinary: binary.buffer } ) as Promise<EncoderModule>;
+            // wasmBinary を渡してもグルーは wasm の URL を組み立てる。既定の基準は Blob ワーカの blob: URL で、
+            // new URL() が Invalid URL を投げるので、基準を使わない locateFile に差し替える
+            module_promise = spec.factory( { wasmBinary: binary.buffer, locateFile: path => path } ) as Promise<EncoderModule>;
         }
         return module_promise;
     };

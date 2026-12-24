@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Flight routes from Haneda</title>
+  <meta property="og:description" content="Draw the routes from Haneda Airport as great-circle arcs lifted off the ground" />
+  <script src="../../packages/mapray/dist/umd/mapray-dev.js"></script>
+  <script src="../../packages/ui/dist/umd/maprayui-dev.js"></script>
+  <link rel="stylesheet" href="../../packages/ui/dist/mapray.css">
+  <style>
+    body { margin: 0; padding: 0; }
+    html, body, div#mapray-container { height: 100%; }
+    .caption {
+        position: absolute; top: 0; left: 0; margin: 10px;
+        font: 13px/1.5 sans-serif; background: rgba(255,255,255,0.85);
+        border-radius: 3px; padding: 8px 10px; max-width: 20em;
+    }
+    .caption b { display: block; margin-bottom: 4px; }
+    .caption label { display: block; margin-top: 8px; font-weight: bold; }
+    .caption label.check { font-weight: normal; margin-top: 4px; }
+    .caption input[type=range] { width: 100%; }
+    .caption .swatch { display: inline-block; width: 1.6em; height: 4px; vertical-align: middle; margin-right: 4px; }
+    .caption .views { margin-top: 8px; }
+  </style>
+</head>
+
+<body>
+    <div id="mapray-container"></div>
+    <div class="caption">
+        <b>Flight routes from Haneda</b>
+        Each route is a two-point MarkerLineEntity that follows the great circle
+        and is lifted into an arc in proportion to its length.
+        <label for="arc_height_ratio">Arc height ratio <span id="arc_height_ratio_value"></span></label>
+        <input type="range" id="arc_height_ratio" min="0" max="1" step="0.05" value="0.25">
+        <label class="check"><input type="checkbox" id="show_domestic" checked>
+            <span class="swatch" id="domestic_swatch"></span>Domestic (<span id="domestic_count"></span>)</label>
+        <label class="check"><input type="checkbox" id="show_international" checked>
+            <span class="swatch" id="international_swatch"></span>International (<span id="international_count"></span>)</label>
+        <label class="check"><input type="checkbox" id="show_labels" checked>Airport codes</label>
+        <div class="views">
+            <button id="view_network">Network</button>
+            <button id="view_japan">Japan</button>
+        </div>
+    </div>
+</body>
+</html>
+
+<script>
+const HND = [ 139.7811, 35.5533 ];
+
+// [ IATA code, longitude, latitude ]
+const ROUTES = {
+    domestic: [
+        [ "HKD", 140.8219, 41.7700 ],
+        [ "KUH", 144.1930, 43.0410 ],
+        [ "CTS", 141.6923, 42.7752 ],
+        [ "OBO", 143.2172, 42.7333 ],
+        [ "AKJ", 142.4475, 43.6708 ],
+        [ "WKJ", 141.8008, 45.4042 ],
+        [ "MMB", 144.1640, 43.8806 ],
+        [ "SHB", 144.9600, 43.5775 ],
+        [ "MBE", 143.4040, 44.3039 ],
+        [ "AOJ", 140.6908, 40.7347 ],
+        [ "AXT", 140.2186, 39.6156 ],
+        [ "GAJ", 140.3713, 38.4119 ],
+        [ "ONJ", 140.3710, 40.1919 ],
+        [ "MSJ", 141.3684, 40.7032 ],
+        [ "SYO", 139.7872, 38.8122 ],
+        [ "HAC", 139.7858, 33.1150 ],
+        [ "TOY", 137.1875, 36.6483 ],
+        [ "NTQ", 136.9619, 37.2931 ],
+        [ "KMQ", 136.4067, 36.3946 ],
+        [ "NGO", 136.8054, 34.8584 ],
+        [ "UKB", 135.2239, 34.6328 ],
+        [ "ITM", 135.4382, 34.7855 ],
+        [ "KIX", 135.2440, 34.4273 ],
+        [ "SHM", 135.3644, 33.6622 ],
+        [ "TAK", 134.0156, 34.2142 ],
+        [ "KCZ", 133.6694, 33.5461 ],
+        [ "TKS", 134.6066, 34.1328 ],
+        [ "MYJ", 132.6997, 33.8272 ],
+        [ "OKJ", 133.8553, 34.7569 ],
+        [ "TTJ", 134.1666, 35.5301 ],
+        [ "HIJ", 132.9194, 34.4361 ],
+        [ "IWJ", 131.7903, 34.6764 ],
+        [ "UBJ", 131.2786, 33.9300 ],
+        [ "YGJ", 133.2364, 35.4922 ],
+        [ "IZO", 132.8900, 35.4136 ],
+        [ "IWK", 132.2358, 34.1439 ],
+        [ "FUK", 130.4507, 33.5859 ],
+        [ "OIT", 131.7372, 33.4794 ],
+        [ "KMI", 131.4486, 31.8772 ],
+        [ "KKJ", 131.0347, 33.8459 ],
+        [ "KOJ", 130.7194, 31.8034 ],
+        [ "KMJ", 130.8551, 32.8373 ],
+        [ "HSG", 130.3022, 33.1497 ],
+        [ "NGS", 129.9141, 32.9169 ],
+        [ "ASJ", 129.7125, 28.4306 ],
+        [ "OKA", 127.6459, 26.1958 ],
+        [ "UEO", 126.7138, 26.3635 ],
+        [ "MMY", 125.2950, 24.7828 ],
+        [ "SHI", 125.1447, 24.8267 ],
+        [ "ISG", 124.2450, 24.3964 ],
+    ],
+    international: [
+        [ "GMP", 126.7906, 37.5583 ],
+        [ "ICN", 126.4510, 37.4691 ],
+        [ "CAN", 113.2988, 23.3924 ],
+        [ "HKG", 113.9150, 22.3089 ],
+        [ "SZX", 113.8107, 22.6393 ],
+        [ "SHA", 121.3363, 31.1979 ],
+        [ "PVG", 121.8052, 31.1434 ],
+        [ "TSN", 117.3462, 39.1244 ],
+        [ "TAO", 120.0883, 36.3619 ],
+        [ "DLC", 121.5386, 38.9657 ],
+        [ "PEK", 116.5846, 40.0801 ],
+        [ "PKX", 116.4105, 39.5098 ],
+        [ "TSA", 121.5525, 25.0697 ],
+        [ "TPE", 121.2328, 25.0777 ],
+        [ "KUL", 101.7099, 2.7456 ],
+        [ "SIN", 103.9940, 1.3502 ],
+        [ "CGK", 106.6559, -6.1256 ],
+        [ "HAN", 105.8072, 21.2212 ],
+        [ "SGN", 106.6520, 10.8188 ],
+        [ "BKK", 100.7473, 13.6811 ],
+        [ "MNL", 121.0198, 14.5086 ],
+        [ "SYD", 151.1772, -33.9461 ],
+        [ "HNL", -157.9224, 21.3187 ],
+        [ "GUM", 144.7960, 13.4834 ],
+        [ "PDX", -122.5975, 45.5887 ],
+        [ "SFO", -122.3790, 37.6213 ],
+        [ "SEA", -122.3093, 47.4490 ],
+        [ "LAX", -118.4081, 33.9425 ],
+        [ "EWR", -74.1687, 40.6925 ],
+        [ "JFK", -73.7789, 40.6398 ],
+        [ "MSP", -93.2218, 44.8820 ],
+        [ "IAH", -95.3414, 29.9844 ],
+        [ "ORD", -87.9048, 41.9786 ],
+        [ "DFW", -97.0380, 32.8968 ],
+        [ "DTW", -83.3534, 42.2124 ],
+        [ "ATL", -84.4281, 33.6367 ],
+        [ "IAD", -77.4558, 38.9445 ],
+        [ "YYZ", -79.6248, 43.6777 ],
+        [ "YVR", -123.1844, 49.1939 ],
+        [ "CDG", 2.5479, 49.0097 ],
+        [ "FRA", 8.5706, 50.0333 ],
+        [ "MUC", 11.7861, 48.3538 ],
+        [ "CPH", 12.6508, 55.6180 ],
+        [ "MXP", 8.7281, 45.6306 ],
+        [ "FCO", 12.2389, 41.8003 ],
+        [ "VIE", 16.5697, 48.1103 ],
+        [ "HEL", 24.9633, 60.3172 ],
+        [ "IST", 28.7519, 41.2753 ],
+        [ "LHR", -0.4619, 51.4706 ],
+        [ "ARN", 17.9186, 59.6519 ],
+        [ "DEL", 77.1000, 28.5562 ],
+        [ "DOH", 51.6081, 25.2731 ],
+        [ "DXB", 55.3657, 25.2532 ],
+        [ "BOM", 72.8656, 19.0896 ],
+    ],
+};
+
+const STYLES = {
+    domestic:      { color: [ 1.0, 0.55, 0.1 ], line_width: 2 },
+    international: { color: [ 0.2, 0.75, 1.0 ], line_width: 3 },
+};
+
+const VIEWS = {
+    network: {
+        camera: { longitude: 160.0, latitude: 15.0, height: 18000000 },
+        lookat: { longitude: 150.0, latitude: 45.0, height: 0 },
+    },
+    japan: {
+        camera: { longitude: 138.0, latitude: 22.0, height: 1500000 },
+        lookat: { longitude: 137.0, latitude: 35.0, height: 0 },
+    },
+};
+
+function main() {
+    const cloud_api = new mapray.cloud.CloudApiV2( {
+        tokenType: mapray.cloud.CloudApi.TokenType.ACCESS_TOKEN,
+        token: "<your access token here>",
+    } );
+
+    const uiviewer = new maprayui.StandardUIViewer( "mapray-container", {
+        dem_provider: new mapray.StandardDemProvider( cloud_api.getDefaultDemAsResource() ),
+    } );
+    const scene = uiviewer.viewer.scene;
+
+    const showView = function ( view ) {
+        uiviewer.setCameraPosition( view.camera );
+        uiviewer.setLookAtPosition( view.lookat );
+    };
+    showView( VIEWS.network );
+
+    const lines  = { domestic: [], international: [] };
+    const labels = { domestic: [], international: [] };
+
+    for ( const type of Object.keys( ROUTES ) ) {
+        const style = STYLES[type];
+
+        for ( const [ iata, longitude, latitude ] of ROUTES[type] ) {
+            const line = new mapray.MarkerLineEntity( scene );
+            // CLAMP lines are not lifted, so both ends are placed at an absolute altitude of 0 m
+            line.setAltitudeMode( mapray.AltitudeMode.ABSOLUTE );
+            // Longitudes stay in -180 to 180. GEODESIC takes the shorter great circle, so the Pacific routes cross the 180° meridian
+            line.addPoints( [ HND[0], HND[1], 0, longitude, latitude, 0 ] );
+            // STRAIGHT lifts the straight line between the two points, so long routes can sink below the ground. GEODESIC draws arcs along the great circle
+            line.setArcType( mapray.Entity.ArcType.GEODESIC );
+            line.setColor( style.color );
+            line.setLineWidth( style.line_width );
+            scene.addEntity( line );
+            lines[type].push( line );
+
+            const label = new mapray.TextEntity( scene );
+            label.setAltitudeMode( mapray.AltitudeMode.CLAMP );
+            label.setText( iata );
+            label.setPosition( new mapray.GeoPoint( longitude, latitude, 0 ) );
+            label.setFontSize( 11 );
+            label.setColor( style.color );
+            label.setEnableStroke( true );
+            label.setStrokeColor( [ 0, 0, 0 ] );
+            label.setStrokeLineWidth( 2 );
+            scene.addEntity( label );
+            labels[type].push( label );
+        }
+
+        const rgb = style.color.map( ( c ) => Math.round( c * 255 ) ).join( "," );
+        document.getElementById( type + "_swatch" ).style.background = "rgb(" + rgb + ")";
+        document.getElementById( type + "_count" ).textContent = ROUTES[type].length;
+    }
+
+    const allLines = function () {
+        return lines.domestic.concat( lines.international );
+    };
+
+    const bindRange = function ( id, apply ) {
+        const input = document.getElementById( id );
+        const label = document.getElementById( id + "_value" );
+        const update = function () {
+            label.textContent = input.value;
+            apply( Number( input.value ) );
+        };
+        input.addEventListener( "input", update );
+        update();
+    };
+
+    bindRange( "arc_height_ratio", ( v ) => allLines().forEach( ( line ) => line.setArcHeightRatio( v ) ) );
+
+    const show_labels = document.getElementById( "show_labels" );
+    const updateVisibility = function () {
+        for ( const type of Object.keys( ROUTES ) ) {
+            const visible = document.getElementById( "show_" + type ).checked;
+            lines[type].forEach( ( line ) => line.setVisibility( visible ) );
+            labels[type].forEach( ( label ) => label.setVisibility( visible && show_labels.checked ) );
+        }
+    };
+    for ( const id of [ "show_domestic", "show_international", "show_labels" ] ) {
+        document.getElementById( id ).addEventListener( "change", updateVisibility );
+    }
+    updateVisibility();
+
+    document.getElementById( "view_network" ).addEventListener( "click", () => showView( VIEWS.network ) );
+    document.getElementById( "view_japan" ).addEventListener( "click", () => showView( VIEWS.japan ) );
+}
+
+main();
+</script>

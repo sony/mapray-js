@@ -1,6 +1,6 @@
 {
   "name": "@mapray/ui",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "UI Engine for mapray-js",
   "keywords": [
     "3D",
@@ -132,6 +132,6 @@
     "tslib": "^2.2.0"
   },
   "peerDependencies": {
-    "@mapray/mapray-js": "1.0.0"
+    "@mapray/mapray-js": "1.1.0"
   }
 }

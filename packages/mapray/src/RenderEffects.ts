@@ -1,7 +1,7 @@
 // PostProcessPipeline は型としてだけ参照する。PostProcessPipeline は RenderEffects を
 // 参照しないので循環にはならない。
 import PostProcessPipeline from "./PostProcessPipeline";
-import { TonemapMode } from "./TonemapMode";
+import { TonemapMode, checkTonemapMode } from "./TonemapMode";
 import {
     AE_EV_RANGE, AE_SPEED_DEFAULT, BLOOM_INTENSITY_DEFAULT, BLOOM_RADIUS_DEFAULT, BLOOM_SOFT_KNEE_DEFAULT,
     SUN_SHAFTS_INTENSITY_DEFAULT, SUN_SHAFTS_DENSITY_DEFAULT, SUN_SHAFTS_DECAY_DEFAULT, SUN_SHAFTS_WEIGHT_DEFAULT,
@@ -95,6 +95,26 @@ class RenderEffects {
 
 
     /**
+     * オプションの列挙値を検査する。
+     *
+     * Viewer は大気などを接続する前にこれを呼び、構築を中断しても外のオブジェクトを変えない。
+     *
+     * @param options  検査する項目
+     *
+     * @throws Error  `hdr_mode`・`tonemap_mode`・`bloom_mode` に定義されていない値を指定した場合
+     *
+     * @internal
+     */
+    static __checkOptions( options?: RenderEffects.Option ): void
+    {
+        if ( !options ) return;
+        if ( options.hdr_mode     !== undefined ) checkHDRMode( options.hdr_mode );
+        if ( options.tonemap_mode !== undefined ) checkTonemapMode( options.tonemap_mode );
+        if ( options.bloom_mode   !== undefined ) checkBloomMode( options.bloom_mode );
+    }
+
+
+    /**
      * オプションの各項目を setter を通して書き込む (clamp を初期値にも効かせる)。
      *
      * Viewer は既定値で作ってから、大気・可視化クラスの保留を流した後にこれを呼ぶ。
@@ -146,9 +166,15 @@ class RenderEffects {
      *
      * @param mode  HDR パイプラインの有効化モード
      *
+     * @throws Error  {@link RenderEffects.HDRMode} に無い値を指定した場合
+     *
      * @defaultValue {@link RenderEffects.HDRMode.AUTO}
      */
-    setHDRMode( mode: RenderEffects.HDRMode ): void { this._hdr_mode = mode; }
+    setHDRMode( mode: RenderEffects.HDRMode ): void
+    {
+        checkHDRMode( mode );
+        this._hdr_mode = mode;
+    }
 
 
     /**
@@ -165,6 +191,8 @@ class RenderEffects {
      * {@link Viewer.applyDeviceProfile} は、プロファイルの値をここへ設定する。
      *
      * @param quality  品質。`undefined` の場合は大気の品質 ({@link Atmosphere.quality}) に追従する
+     *
+     * @throws Error  `undefined` でも {@link RenderEffects.PostProcessQuality} の値でもない場合
      *
      * @defaultValue undefined (大気の品質に追従)
      */
@@ -206,9 +234,15 @@ class RenderEffects {
      *
      * @param mode  トーンマップの種類
      *
+     * @throws Error  {@link TonemapMode} に無い値を指定した場合
+     *
      * @defaultValue {@link TonemapMode.ACES}
      */
-    setTonemapMode( mode: TonemapMode ): void { this._tonemap_mode = mode; }
+    setTonemapMode( mode: TonemapMode ): void
+    {
+        checkTonemapMode( mode );
+        this._tonemap_mode = mode;
+    }
 
 
     /**
@@ -231,9 +265,15 @@ class RenderEffects {
      *
      * @param mode  広がり方
      *
+     * @throws Error  {@link RenderEffects.BloomMode} に無い値を指定した場合
+     *
      * @defaultValue {@link RenderEffects.BloomMode.COMPACT}
      */
-    setBloomMode( mode: RenderEffects.BloomMode ): void { this._bloom_mode = mode; }
+    setBloomMode( mode: RenderEffects.BloomMode ): void
+    {
+        checkBloomMode( mode );
+        this._bloom_mode = mode;
+    }
 
 
     /**
@@ -911,6 +951,23 @@ export interface Option {
 
 
 const POST_PROCESS_QUALITIES: readonly RenderEffects.PostProcessQuality[] = Object.values( RenderEffects.PostProcessQuality );
+const HDR_MODES: readonly RenderEffects.HDRMode[] = Object.values( RenderEffects.HDRMode );
+const BLOOM_MODES: readonly RenderEffects.BloomMode[] = Object.values( RenderEffects.BloomMode );
+
+
+function checkHDRMode( mode: RenderEffects.HDRMode ): void
+{
+    if ( !HDR_MODES.includes( mode ) ) {
+        throw new Error( "unknown HDR mode: " + String( mode ) );
+    }
+}
+
+function checkBloomMode( mode: RenderEffects.BloomMode ): void
+{
+    if ( !BLOOM_MODES.includes( mode ) ) {
+        throw new Error( "unknown bloom mode: " + String( mode ) );
+    }
+}
 
 
 

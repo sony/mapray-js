@@ -40,7 +40,7 @@ test( "Viewer.LogCode lists every reason code", () => {
 
 test( "Viewer.LogLevel and Viewer.LogSource list every value", () => {
     expect( Object.values( Viewer.LogLevel ).sort() ).toEqual( [ "error", "info", "warning" ] );
-    expect( Object.values( Viewer.LogSource ).sort() ).toEqual( [ "b3d", "entity", "gltf", "point_cloud", "rendering", "scene_file", "scene_graph", "tiles_3d" ] );
+    expect( Object.values( Viewer.LogSource ).sort() ).toEqual( [ "b3d", "entity", "gaussian_splat", "gltf", "point_cloud", "rendering", "scene_file", "scene_graph", "tiles_3d" ] );
 } );
 
 

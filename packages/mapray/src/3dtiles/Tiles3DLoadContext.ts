@@ -1,3 +1,4 @@
+import type { AtmosphereLightingMode } from "../AtmosphereLighting";
 import type { Matrix, Vector3 } from "../GeoMath";
 import type Mesh from "../Mesh";
 import type Tiles3DProvider from "./Tiles3DProvider";
@@ -32,6 +33,15 @@ export interface Tiles3DLoadContext {
 
     /** タイル中心のローカル上方向へのオフセット (m) */
     readonly vertical_offset: number;
+
+    /** Gaussian splat のタイルで評価する SH の次数。設定値が使えなければ警告のログを出し、代わりの値を返す */
+    splatShDegreeToDraw(): number;
+
+    /** Gaussian splat のタイルの大気ライティングモード (設定値) */
+    readonly atmosphere_lighting_mode: AtmosphereLightingMode;
+
+    /** Gaussian splat のタイルを読むときの SH の次数の上限。設定値が使えなければ警告のログを出し、代わりの値を返す */
+    splatMaxShDegreeToLoad(): number;
 
     /**
      * 座標オフセット行列
@@ -78,6 +88,9 @@ export interface Tiles3DLoadSink {
 
     /** ノードキャッシュから外された content */
     pruneFeatureStates( content: Tiles3DNodeContent ): void;
+
+    /** 読み込んだ content の中身の種類 */
+    noteLoadedContent( kind: "mesh" | "splat" ): void;
 
 }
 

@@ -7,7 +7,7 @@
 #include "../Vector.hpp"
 #include <vector>
 #include <array>
-#include <algorithm>  // for min(), max(), transform()
+#include <algorithm>  // for min(), max(), max_element(), transform()
 #include <utility>    // for move()
 #include <cmath>      // for round()
 #include <cassert>
@@ -530,8 +530,10 @@ class Tile::Clipper : Base {
 
                     // CA_ARRAY
                     if ( has_ca_array_ && adata_.load_custom_attribute ) {
+                        // 要素の型が分からず補間できないので、重みが最大の角の値を使う
+                        const auto nearest = std::max_element( mu.begin(), mu.end() ) - mu.begin();
                         copy_custom_attribute_to_buffer( adata_.ca_array,
-                                                         triangle[0],
+                                                         triangle[nearest],
                                                          offset_ca_array_,
                                                          dst_vindex );
                     }

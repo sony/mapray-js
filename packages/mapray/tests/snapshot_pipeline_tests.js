@@ -8,12 +8,13 @@ const PASS = new RenderPass( { color: [ { format: TextureFormat.Format.RGBA16F }
 const VARIANTS = [
     ...[ false, true ].flatMap( color_msaa => [ false, true ].map( depth_msaa => ( { color_msaa, depth_msaa } ) ) ),
     ...[ false, true ].map( depth_msaa => ( { color_msaa: false, depth_msaa, depth_only: true } ) ),
+    { color_msaa: false, depth_msaa: true, depth_only: true, depth_farthest: true },
 ];
 
 
-test( "ask for the six variants twice with equal but separate variant objects and check each gets one description", () => {
+test( "ask for the seven variants twice with equal but separate variant objects and check each gets one description", () => {
     const first = VARIANTS.map( variant => SnapshotPipeline.optionFor( PASS, variant ) );
-    expect( new Set( first ).size ).toBe( 6 );
+    expect( new Set( first ).size ).toBe( 7 );
 
     VARIANTS.forEach( ( variant, i ) => {
         expect( SnapshotPipeline.optionFor( PASS, { ...variant } ) ).toBe( first[i] );
@@ -38,4 +39,13 @@ test.each( [
 ] )( "ask for the %s variant and check its fragment shader differs from the single-sample color copy", ( _, variant ) => {
     expect( SnapshotPipeline.optionFor( PASS, variant ).shader.fragment_wgsl )
         .not.toBe( SnapshotPipeline.optionFor( PASS, COLOR_SINGLE ).shader.fragment_wgsl );
+} );
+
+
+test( "ask for the farthest depth and the average depth of a multisampled source and check only the farthest one takes the max", () => {
+    const farthest = SnapshotPipeline.optionFor( PASS, { ...DEPTH_ONLY, depth_farthest: true } ).shader.fragment_wgsl;
+    const average  = SnapshotPipeline.optionFor( PASS, DEPTH_ONLY ).shader.fragment_wgsl;
+    expect( farthest ).toContain( "max( farthest," );
+    expect( average ).not.toContain( "max( farthest," );
+    expect( average ).toContain( "sum / f32( n )" );
 } );

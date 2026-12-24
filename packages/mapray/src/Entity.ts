@@ -13,6 +13,7 @@ import { DemSamplerProvider } from "./DemSampler";
 import { Attributions } from "./Attribution";
 import { MaprayError, LogCode, LogLevel, LogSource, describeValue } from "./MaprayError";
 import { guardRenderValue } from "./RenderValueGuard";
+import { Enum, type EnumType } from "./util/type";
 
 
 /**
@@ -341,6 +342,17 @@ abstract class Entity {
         }
         reported.add( subject );
         this.scene.viewer.log( new MaprayError( code, message, { level, source: LogSource.ENTITY, feature, url, target: this } ) );
+    }
+
+
+    /**
+     * `subject` の値をログに出してから、まだ使える値に戻っていないか
+     *
+     * @internal
+     */
+    __hasRenderValueLog( subject: string ): boolean
+    {
+        return this._reported_render_values?.has( subject ) ?? false;
     }
 
 
@@ -730,6 +742,24 @@ export abstract class FlakePrimitiveProducer {
 
 
     /**
+     * 通常描画 ({@link mapray.Entity.RenderType.NORMAL | NORMAL}) のパスごとのプロパティを取得
+     *
+     * 配列を返したときは、要素の順にパスを分け、パスごとにエンティティのすべての地表断片を、
+     * プリミティブのプロパティをその要素に替えて描く。
+     *
+     * @param _stage       レンダリングステージ
+     * @param _properties  {@link FlakePrimitiveProducer.getMaterialAndProperties} が返したプロパティ
+     * @return 1 パスで描くときは undefined
+     *
+     * @virtual
+     */
+    getDrawPassProperties( _stage: RenderStage, _properties: object ): object[] | undefined
+    {
+        return undefined;
+    }
+
+
+    /**
      * 更新状態を確認
      *
      * レンダラーが呼び出す。
@@ -785,6 +815,49 @@ export enum BakeTarget {
     GROUND,
     STRUCTURE,
 }
+
+
+/**
+ * @enum
+ * 線の頂点の間を結ぶ線の種類の列挙型
+ *
+ * {@link mapray.AbstractLineEntity.setArcType} や {@link mapray.AbstractLineEntity.arc_type} などで
+ * 利用される値の型である。
+ */
+export const ArcType = Enum({
+
+    /**
+     * 頂点の間を直線で結ぶ
+     *
+     * 高度モードが {@link mapray.AltitudeMode.CLAMP} 以外のときは 3 次元の直線で結ぶので、長い区間は地中に潜ることがある。
+     * CLAMP のときは、地図 (メルカトル図法) 上の直線で結び、経度の差が 180° 以下の側を通る。
+     */
+    STRAIGHT: "straight",
+
+
+    /**
+     * 球面の大円に沿う
+     *
+     * 地球を球とみなした大円で、楕円体の測地線ではない。
+     * 高度モードが {@link mapray.AltitudeMode.CLAMP} 以外のときは曲線を 3 次元の折れ線で近似するので、高度が低いと地中に潜ることがある。
+     * 高度モードが {@link mapray.AltitudeMode.CLAMP} のときは、メルカトル図法で描ける範囲 (緯度約 ±85.05°) を外れる部分を描かない。
+     */
+    GEODESIC: "geodesic",
+
+
+    /**
+     * 球面の等角航路に沿う
+     *
+     * 経度の差が 180° 以下の側を通る。
+     * 高度モードが {@link mapray.AltitudeMode.CLAMP} 以外のときは曲線を 3 次元の折れ線で近似するので、高度が低いと地中に潜ることがある。
+     * 高度モードが {@link mapray.AltitudeMode.CLAMP} のときは {@link mapray.Entity.ArcType.STRAIGHT | STRAIGHT} と同じ線になる。
+     */
+    RHUMB: "rhumb",
+
+});
+
+/** @hidden */
+export type ArcType = EnumType<typeof ArcType>;
 
 
 } // namespace Entity

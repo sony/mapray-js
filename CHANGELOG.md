@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.1.0
+
+### Features and improvements
+
+- Added 3D Gaussian Splatting on WebGPU: PLY, SPZ and glb (`KHR_gaussian_splatting`) data placed on the globe (`GaussianSplatCollection`), and Gaussian splat tiles in 3D Tiles.
+- Rebuilt the wasm modules with Emscripten SDK 7.0.1 (previously 2.0.34).
+- Line entities
+  - Added `AbstractLineEntity.setArcType()` / `arc_type` with `Entity.ArcType`, which draw `MarkerLineEntity` and `PathEntity` along great circles (`GEODESIC`) or rhumb lines (`RHUMB`) on a sphere. The default `STRAIGHT` draws the lines as before.
+  - Added `AbstractLineEntity.setArcHeightRatio()` / `arc_height_ratio`, which lifts each segment between adjacent vertices of `MarkerLineEntity` and `PathEntity` into an arc. Lines with `AltitudeMode.CLAMP` are not lifted, and the default `0` draws the lines as before.
+  - Added `AbstractLineEntity.setDash()` / `dash`, `setDashGapColor()` / `dash_gap_color` and `setDashGapOpacity()` / `dash_gap_opacity`, which draw `MarkerLineEntity` and `PathEntity` as dashed lines.
+  - Added `AbstractLineEntity.setOutlineColor()` / `outline_color` and `setOutlineWidth()` / `outline_width`, which draw `MarkerLineEntity` and `PathEntity` with an outline in screen pixels.
+
+### Bug Fix
+
+- Fixed `animation.Updater.update()` throwing a `TypeError`, or not applying a value, when a parameter setter binds or unbinds other parameters.
+- Fixed the arrowheads of `MarkerLineEntity` and `PathEntity` with `AltitudeMode.CLAMP` and `RenderType.BAKE` being shorter on east-west segments than on north-south ones, increasingly so at higher latitudes.
+- Fixed the camera-side half of `MarkerLineEntity` and `PathEntity` lines with `AltitudeMode.CLAMP` (not `RenderType.BAKE`) being hidden by the ground when viewed obliquely.
+- Fixed the arrows of a line entity in `AltitudeMode.CLAMP` being sized for the old line length after its points are changed.
+- Fixed the arrows of a `MarkerLineEntity` or `PathEntity` drawn with `AltitudeMode.CLAMP` and `RenderType.BAKE` disappearing from the whole line when a vertex has a non-finite coordinate. The arrow at an end whose segment touches such a vertex is not drawn.
+- Fixed `PathEntity.removePointAt()` with a negative index removing the length of the wrong point.
+- Fixed the page freezing and crashing when the DEM has no data (NaN) over a whole ground tile in view, for example a DEM that covers only part of the world.
+- Fixed `vectile.SimpleProviderFactory` always failing to create a tile provider because `tile_options` was not passed to `StandardTileProvider`.
+- Fixed `MarkerLineEntity` and `PathEntity` lines being drawn far wider than the line width near the camera when a segment extends behind the camera.
+
+### Breaking Changes
+
+- Removed the experimental `Material.registerUniform()`, `Material.registerVertexAttribute()` and `Material.setUniformValue()`, the protected `parameters` and the types they used (`Material.Uniform`, `Material.VertexAttribute`, `Material.Parameter`, `Material.UniformOption`, `Material.VertexAttributeOption`, `Material.UniformType`, `Material.AttributeType`). A material that inherits `PointCloudMaterial` sends its uniforms by name with `setFloat()` and the other setters instead.
+
 ## 1.0.0
 
 > [!IMPORTANT]

@@ -32,15 +32,37 @@ out vec2 v_length;      // 始点からの距離 (PathEntityのみ利用)
 
 uniform mat4 u_obj_to_clip;     // モデル座標系からクリップ座標系への変換
 
+#ifdef DASH
+in vec3 a_dash_start;   // 破線の周期を収めるピースの始点 (モデル座標系)
+in vec3 a_dash_end;     // 破線の周期を収めるピースの終点 (モデル座標系)
+in vec2 a_dash_range;   // プリズムの始端と終端の、ピースの始点からの長さのピースの長さに対する割合
+
+uniform vec3 u_sparam;             // 画面パラメータ: {2/w, 2/h, h/w}
+uniform highp float u_dash_cycle;  // 破線の 1 周期の長さ (画素)
+
+// プリズムの頂点はすべて同じ破線の頂点属性を持つので、補間しない値もプリズムの中で揃う
+flat out highp vec4 v_dash_start;  // ピースの始点のクリップ座標
+flat out highp vec4 v_dash_end;    // ピースの終点のクリップ座標
+flat out highp vec3 v_dash_param;  // {ピースに収める周期の数, a_dash_range}
+flat out highp vec3 v_dash_center_start;  // 中心線の始点と終点の視点座標
+flat out highp vec3 v_dash_center_end;
+#endif // DASH
+
 uniform mat4 u_obj_to_view;
 uniform mat4 u_gocs_to_view;
 uniform mat4 u_view_to_clip;
 
 uniform float u_pixel_step;
-uniform vec2 u_thickness;
+uniform vec2 u_thickness;  // 芯 (縁取りを除く線) の太さの半分: {u, v}
 
-uniform bool u_start_arrow;
-uniform bool u_end_arrow;
+#ifdef LINE_OUTLINE
+out highp float v_extent;  // 縁取りの外形の半分の太さ (画素)
+#endif // LINE_OUTLINE
+
+#ifdef ARROW
+void arrowWiden( inout highp float width, inout highp vec3 offset );
+highp float arrowOuterExtent( highp float width );
+#endif // ARROW
 
 float getPlaneDistance( vec4 plane_normal, vec3 position ) {
     return dot( plane_normal.xyz, position ) + plane_normal.w;
@@ -88,10 +110,17 @@ main()
     float meter_width = abs( positionVC.z ) * u_pixel_step * v_width / dot( width_dir, v_right_normal.xyz );
     vec3 offset =  normalize( width_dir ) * meter_width * a_line_side;
 
-    if ( u_start_arrow || u_end_arrow ) {
-        v_width *=2.0;
-        offset *= 2.0;
-    }
+#ifdef ARROW
+    arrowWiden( v_width, offset );
+#endif // ARROW
+#ifdef LINE_OUTLINE
+#ifdef ARROW
+    v_extent = arrowOuterExtent( v_width );
+#else // ARROW
+    v_extent = v_width + lineOuterMargin();
+#endif // ARROW
+    offset *= v_extent / v_width;
+#endif // LINE_OUTLINE
     positionVC.xyz += offset;
 
     vec4 plane = start_distance < end_distance ? v_end_normal : v_start_normal;
@@ -105,5 +134,13 @@ main()
     v_progress = a_progress;
     v_pixel_step = u_pixel_step;
     v_length = a_length;
+
+#ifdef DASH
+    v_dash_start = u_obj_to_clip * vec4( a_dash_start, 1.0 );
+    v_dash_end   = u_obj_to_clip * vec4( a_dash_end, 1.0 );
+    v_dash_param = vec3( dashCycles( v_dash_start, v_dash_end, u_sparam.xy, u_dash_cycle ), a_dash_range );
+    v_dash_center_start = start_centerVC.xyz;
+    v_dash_center_end   = end_centerVC.xyz;
+#endif // DASH
 
 }

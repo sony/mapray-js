@@ -46,6 +46,8 @@ export function createSceneMock( scene_transform, overrides = {} )
         texture_compression_format: undefined,
         camera_position: GeoMath.createVector3(),
         vertical_offset: 0,
+        splatShDegreeToDraw: () => 3,
+        splatMaxShDegreeToLoad: () => 3,
         getSceneTransform: ( dst ) => GeoMath.copyMatrix( transform, dst ),
         log: Tiles3DScene.prototype.log,
         isCanceled: () => false,
@@ -56,6 +58,7 @@ export function createSceneMock( scene_transform, overrides = {} )
         addLoadMesh: ( meshes, metadata ) => emitter.emit( "meshLoaded", { meshes, metadata } ),
         removeLoadMesh: ( meshes ) => emitter.emit( "meshUnloaded", { meshes } ),
         pruneFeatureStates: () => {},
+        noteLoadedContent: () => {},
         getEventEmitter: () => emitter,
         ...overrides,
     };

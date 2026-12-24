@@ -115,6 +115,7 @@ function createStage( viewer, target = "SCENE" )
         },
         pushed: [],
         encodeOpaquePrimitives: RenderStage.prototype.encodeOpaquePrimitives,
+        drawPendingGaussianSplats: () => {},
     };
     // 主カメラのパスへの描画の記録には実際の RenderStage を使う。
     stage.encoded = createShadowStage( undefined, stage ).encoded;

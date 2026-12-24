@@ -127,6 +127,8 @@ export { default as PointCloudFilter } from "./PointCloudFilter";
 export { default as StandardPointCloudProvider } from "./StandardPointCloudProvider";
 export { default as PointCloudProvider } from "./PointCloudProvider";
 export { default as PointCloudCollection } from "./PointCloudCollection";
+export { default as GaussianSplat } from "./splat/GaussianSplat";
+export { default as GaussianSplatCollection } from "./splat/GaussianSplatCollection";
 export { default as PointCloudMaterial } from "./PointCloudMaterial";
 
 export { default as Resource, URLResource } from "./Resource";

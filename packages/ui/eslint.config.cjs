@@ -27,8 +27,9 @@ module.exports = [
             "@typescript-eslint": tsPlugin,
         },
         rules: {
-            // plugin:@typescript-eslint/recommended + recommended-requiring-type-checking相当
             ...tsPlugin.configs["recommended-type-checked"].rules,
+            '@typescript-eslint/adjacent-overload-signatures': 1,
+            '@typescript-eslint/no-non-null-assertion': 1,
 
             // 0: 無効 1:warning 2:error
 

@@ -12,6 +12,7 @@ import type { Tiles3DLoadContext, Tiles3DLoadScene } from "./Tiles3DLoadContext"
 import { MaprayError, LogCode, LogLevel } from "../MaprayError";
 import Tiles3DNode, { Tiles3DEmptyNode } from "./Tiles3DNode";
 import Tiles3DNodeContent, { collectMeshTextures } from "./Tiles3DNodeContent";
+import type TileSplat from "./TileSplat";
 import Tiles3DTileset from "./Tiles3DTileset";
 import Texture from "../Texture";
 import { normalizeTilesetJson } from "./normalizeTilesetJson";
@@ -318,6 +319,21 @@ class TileTree {
         }
 
         return this._render_tile_list;
+    }
+
+
+    /**
+     * 描くと選んだタイルの splat を out に足す
+     * @internal
+     */
+    collectRenderSplats( out: TileSplat[] ): void
+    {
+        for ( const node of this._render_nodes ) {
+            for ( const content of node.contents ) {
+                const splat = content.getLoadedSplat();
+                if ( splat !== null ) out.push( splat );
+            }
+        }
     }
 
 

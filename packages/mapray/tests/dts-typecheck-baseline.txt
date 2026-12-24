@@ -1,4 +1,3 @@
-B3dScene.d.ts TS2515: Non-abstract class 'B3dScene' does not implement inherited abstract member getRayIntersection from class 'B3dSceneBase'.
 ConvexPolygon.d.ts TS2304: Cannot find name 'ConvexPolygon'.
 Entity.d.ts TS2307: Cannot find module './ModelContainer' or its corresponding type declarations.
 EventEmitter.d.ts TS2304: Cannot find name 'EventEmitter'.
@@ -11,7 +10,6 @@ IconLoader.d.ts TS2304: Cannot find name 'TextIconLoader'.
 IconLoader.d.ts TS2304: Cannot find name 'URLTemplateIconLoader'.
 Layer.d.ts TS2709: Cannot use namespace 'GLEnv' as a type.
 Material.d.ts TS2709: Cannot use namespace 'GLEnv' as a type.
-QAreaManager.d.ts TS2304: Cannot find name 'QAreaManager'.
 RenderStage.d.ts TS2305: Module '"./vectile/style_layer"' has no exported member 'LayerFeature'.
 RenderStage.d.ts TS2694: Namespace 'Camera' has no exported member 'RenderInfo'.
 RenderStage.d.ts TS2709: Cannot use namespace 'GLEnv' as a type.

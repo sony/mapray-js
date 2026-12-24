@@ -27,8 +27,9 @@ module.exports = [
             "@typescript-eslint": tsPlugin,
         },
         rules: {
-            // plugin:@typescript-eslint/recommended + recommended-requiring-type-checking相当
             ...tsPlugin.configs["recommended-type-checked"].rules,
+            '@typescript-eslint/adjacent-overload-signatures': 1,
+            '@typescript-eslint/no-non-null-assertion': 1,
 
             // 0: 無効 1:warning 2:error
 
@@ -38,6 +39,7 @@ module.exports = [
             'no-dupe-class-members': 0, // class member名の重複 static memberで `static` で改行していると誤検知するのと overload も許容されなくなる
             'no-prototype-builtins': 1, // Object.hasOwnPropertiesなどを使うべきでない // @ToDo: 2
             'no-cond-assign': 1, // if内部での代入 // @ToDo: 2
+            '@typescript-eslint/no-deprecated': 1, // 非推奨の API を使っている箇所を出す
             'no-unused-labels': 1, // 未使用のラベル // @ToDo: 2
             'no-this-before-super': 2, // super() を呼び出す前に this または super を使わないこと
             '@typescript-eslint/prefer-nullish-coalescing': 1, // || ではなく ?? を使う // @ToDo: 2
@@ -119,8 +121,7 @@ module.exports = [
             ],
             '@typescript-eslint/no-unused-vars': [ 1, { 'argsIgnorePattern': '^_' } ], // 未使用引数は `_` で始まるものは許容
 
-            // ESLint 10 / @typescript-eslint v8 化で新たに error 判定に入ったルール。
-            // 既存コードの一括修正はこの移行の範囲外のため warning に落とす (CI は error 0 のみ見る)
+            // 既存コードに違反が残るため warning にしている (CI は error 0 のみ見る)
             '@typescript-eslint/no-explicit-any': 1,
             '@typescript-eslint/no-unsafe-enum-comparison': 1,
             'no-useless-assignment': 1,

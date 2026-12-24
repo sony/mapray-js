@@ -33,7 +33,8 @@ class Mesh implements ModelMesh {
     /**
      * `data` が {@link MeshData} のときは内部で生成したバッファを `this` が所有し、
      * {@link dispose} で解放する。{@link Mesh.Initializer} に渡したバッファは複数の
-     * メッシュで共有されうるため、呼び出し側が所有する。
+     * メッシュで共有されうるため、呼び出し側が所有する
+     * ({@link Mesh.Initializer.transferBuffers} を呼んだ場合を除く)。
      *
      * @param glenv - WebGL 環境
      * @param data  - メッシュデータ
@@ -51,7 +52,7 @@ class Mesh implements ModelMesh {
 
         if ( data instanceof Mesh.Initializer ) {
             init = data;
-            this._owned_buffers = [];
+            this._owned_buffers = init.buffers_transferred ? uniqueBuffers( init ) : [];
         }
         else {
             // エラー時に GPU バッファを残さないために、バッファを作る前に検査する
@@ -892,6 +893,23 @@ export class Initializer {
     get position_source(): ArrayBuffer | ArrayBufferView | null { return this._position_source; }
 
 
+    /**
+     * バッファの所有権を Mesh に移す
+     *
+     * 呼んだ後は、this から作る Mesh を 1 つだけにする。追加したバッファを他のメッシュと共有している場合は呼ばない。
+     */
+    transferBuffers(): void
+    {
+        this._buffers_transferred = true;
+    }
+
+
+    /** {@link transferBuffers} が呼ばれたか */
+    get buffers_transferred(): boolean { return this._buffers_transferred; }
+
+
+    private _buffers_transferred = false;
+
     private _index_data: IndexInitData | null;
     private _position_source: ArrayBuffer | ArrayBufferView | null = null;
 
@@ -1557,6 +1575,20 @@ function toEncodableTopology( glenv: GLEnv, init: Mesh.Initializer ): EncodableT
         index_data: { mesh_buffer: buffer, num_indices: indices.length, type, byte_offset: 0 },
         buffer,
     };
+}
+
+
+/** `init` のバッファ (重複なし) */
+function uniqueBuffers( init: Mesh.Initializer ): MeshBuffer[]
+{
+    const buffers = new Set<MeshBuffer>();
+    if ( init.index_data !== null ) {
+        buffers.add( init.index_data.buffer );
+    }
+    for ( const sad of init.attribute_data ) {
+        buffers.add( sad.buffer );
+    }
+    return Array.from( buffers );
 }
 
 

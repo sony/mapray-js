@@ -1,7 +1,8 @@
 // 描き終えた不透明シーンのコピー (フラグメントシェーダ)
 //
 // マルチサンプルのカラーはサンプルを平均してリゾルブする。
-// カラーと一緒にコピーする深度はサンプル 0 を使う。`DEPTH_ONLY` では深度だけをコピーする。
+// カラーと一緒にコピーする深度はサンプル 0 を使う。`DEPTH_ONLY` では深度だけをコピーし、マルチサンプルなら
+// サンプルの平均 (`DEPTH_MSAA_AVERAGE`) か、最も奥の値 (`DEPTH_MSAA_FARTHEST`) にする。
 
 struct SnapshotOutput {
 #ifndef DEPTH_ONLY
@@ -45,6 +46,11 @@ fn main( @builtin(position) position : vec4<f32> ) -> SnapshotOutput
     let n = textureNumSamples( u_scene_depth );
     for ( var i = 0u; i < n; i = i + 1u ) { sum = sum + textureLoad( u_scene_depth, at, i ); }
     out.depth = sum / f32( n );
+#elif defined( DEPTH_MSAA_FARTHEST )
+    var farthest = 0.0;
+    let n = textureNumSamples( u_scene_depth );
+    for ( var i = 0u; i < n; i = i + 1u ) { farthest = max( farthest, textureLoad( u_scene_depth, at, i ) ); }
+    out.depth = farthest;
 #else
     out.depth = textureLoad( u_scene_depth, at, 0 );
 #endif

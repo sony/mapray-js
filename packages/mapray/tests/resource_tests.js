@@ -241,19 +241,6 @@ describe( "Resource sub-resource URL filter", () => {
         }
     }
 
-    /** document を一時的に無くして fn を実行する (Web Worker の環境。fetch は location.href を基準にする) */
-    async function withoutDocument( fn ) {
-        const descriptor = Object.getOwnPropertyDescriptor( globalThis, "document" );
-        Object.defineProperty( globalThis, "document", { value: undefined, configurable: true } );
-        try {
-            await fn();
-        }
-        finally {
-            if ( descriptor ) Object.defineProperty( globalThis, "document", descriptor );
-            else delete globalThis.document;
-        }
-    }
-
     /** document.baseURI を一時的に差し替えて fn を実行する (fetch が相対参照の基準にする url) */
     async function withDocumentBase( base, fn ) {
         Object.defineProperty( document, "baseURI", { value: base, configurable: true } );
@@ -567,22 +554,6 @@ describe( "Resource sub-resource URL filter", () => {
             } );
 
             expect( filter ).toHaveBeenCalledWith( "https://app.example/viewer/good.example/data/a.bin" );
-            expect( fetch ).not.toHaveBeenCalled();
-        } );
-
-        // Web Worker には document が無い。fetch はワーカのスクリプトの url (location.href) を基準にする
-        test( "a scheme-only reference is judged against location.href when there is no document", async () => {
-            respondWithAnything();
-            const filter = jest.fn( () => false );
-            const resource = new URLResource( BASE );
-            resource.setFilter( filter );
-
-            await withoutDocument( async () => {
-                // jsdom の location は http://localhost/ なので、同じスキームの http: で相対参照になる
-                await expect( resource.loadSubResourceAsJson( "http:good.example/data/a.bin" ) ).rejects.toThrow();
-            } );
-
-            expect( filter ).toHaveBeenCalledWith( "http://localhost/good.example/data/a.bin" );
             expect( fetch ).not.toHaveBeenCalled();
         } );
 

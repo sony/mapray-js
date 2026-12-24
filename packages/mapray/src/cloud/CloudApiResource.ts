@@ -178,7 +178,7 @@ class ApiUrlResource extends ApiResource {
      */
     override resolveResource( sub_url: string ): Resource {
         const url = Dom.resolveUrl( this._base_url, sub_url );
-        if ( !this.resolveResourceSupported( url ) && !this.loadSubResourceSupported( sub_url ) ) {
+        if ( !this.loadSubResourceSupported( sub_url ) ) {
             throw new Error( "Cannot resolve sub url: " + sub_url );
         }
         return new ApiUrlResource( this._api, url, this._queryParams );

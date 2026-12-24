@@ -260,7 +260,7 @@ test( "an exception from a listener does not escape the frame loop", () => {
 
 
 // --- destroy() をリスナーから呼んでもフレームループが残らないこと ---
-// destroy() はフレーム要求を取り消すだけで、emit() から戻った直後の _requestNextFrame() が再武装するので、_updateFrame() 先頭で _is_destroyed を見て抜ける。
+// destroy() は保留中のフレーム要求を取り消し、破棄済みなら _requestNextFrame() は要求しない。_updateFrame() 先頭の _is_destroyed の判定は念のための防御。
 
 test( "destroy() called from a rendering_lost listener stops the frame loop from continuing", () => {
     const gl = createGlDevice( { max_texture_size: 0 } );
@@ -283,8 +283,8 @@ test( "destroy() called from a rendering_lost listener stops the frame loop from
 
 
 test( "_requestNextFrame does not re-arm once destroyed", () => {
-    // emit() の中から同期で destroy() が呼ばれた場合、_checkRenderingLost() が
-    // 戻った時点で既に _is_destroyed なので、再武装の判断そのものを止められる
+    // _notifyRenderingLost() のリスナーから同期で destroy() が呼ばれた場合、
+    // _checkRenderingLost() が戻った時点で既に _is_destroyed なので、フレーム要求をしない
     const stub = { _is_destroyed: true, _frame_req_id: -1, _updateFrame: () => {} };
     Viewer.prototype._requestNextFrame.call( stub );
     expect( stub._frame_req_id ).toBe( -1 );

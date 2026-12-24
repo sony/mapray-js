@@ -1,5 +1,4 @@
 // 幅のある線分 (頂点シェーダ、ボリューム用)。
-// `u_start_arrow` / `u_end_arrow` は bool を持てないので u32。
 
 #include "common/clip_space.wgsl"
 
@@ -16,10 +15,36 @@ struct Line2Vertex {
 #ifdef PATH
     @location(8)       length              : vec2<f32>,
 #endif // PATH
+#ifdef DASH
+    // 破線の周期を収めるピースの始点と終点のクリップ座標と、{ピースに収める周期の数, a_dash_range}。
+    // プリズムの頂点はすべて同じ破線の頂点属性を持つので、補間しない値もプリズムの中で揃う
+    @location(9)  @interpolate(flat) dash_start : vec4<f32>,
+    @location(10) @interpolate(flat) dash_end   : vec4<f32>,
+    @location(11) @interpolate(flat) dash_param : vec3<f32>,
+    // 中心線の始点と終点の視点座標
+    @location(13) @interpolate(flat) dash_center_start : vec3<f32>,
+    @location(14) @interpolate(flat) dash_center_end   : vec3<f32>,
+#endif // DASH
+#ifdef LINE_OUTLINE
+    // 縁取りの外形の半分の太さ (画素)
+    @location(12)      extent              : f32,
+#endif // LINE_OUTLINE
 };
 
 
 #include "line2_plane.wgsl"
+
+#ifdef DASH
+#include "line_dash.wgsl"
+#endif // DASH
+
+#if defined(ARROW) || defined(LINE_OUTLINE)
+#include "line_width.wgsl"
+#endif
+
+#ifdef ARROW
+#include "line2_arrow.vert.wgsl"
+#endif // ARROW
 
 
 @vertex
@@ -34,6 +59,12 @@ fn main( @location(0) a_position     : vec4<f32>,
 #ifdef PATH
          @location(8) a_length       : vec2<f32>,
 #endif // PATH
+#ifdef DASH
+         // 破線の周期を収めるピースの始点・終点 (モデル座標系) と、プリズムの始端と終端のピースの中での長さの割合
+         @location(9)  a_dash_start  : vec3<f32>,
+         @location(10) a_dash_end    : vec3<f32>,
+         @location(11) a_dash_range  : vec2<f32>,
+#endif // DASH
          ) -> Line2Vertex
 {
     var positionVC = u_draw.u_obj_to_view * a_position;
@@ -78,10 +109,20 @@ fn main( @location(0) a_position     : vec4<f32>,
                     / dot( width_dir, out.right_normal.xyz );
     var offset = normalize( width_dir ) * meter_width * a_line_side;
 
-    if ( u_draw.u_start_arrow != 0u || u_draw.u_end_arrow != 0u ) {
-        out.width *= 2.0;
-        offset *= 2.0;
-    }
+#ifdef ARROW
+    // 構造体のメンバーへのポインターは unrestricted_pointer_parameters が無いと関数に渡せない
+    var width = out.width;
+    arrowWiden( &width, &offset );
+    out.width = width;
+#endif // ARROW
+#ifdef LINE_OUTLINE
+#ifdef ARROW
+    out.extent = arrowOuterExtent( out.width );
+#else // ARROW
+    out.extent = out.width + lineOuterMargin();
+#endif // ARROW
+    offset *= out.extent / out.width;
+#endif // LINE_OUTLINE
     positionVC = vec4<f32>( positionVC.xyz + offset, positionVC.w );
 
     var plane = out.start_normal;
@@ -97,5 +138,12 @@ fn main( @location(0) a_position     : vec4<f32>,
 #ifdef PATH
     out.length     = a_length;
 #endif // PATH
+#ifdef DASH
+    out.dash_start = u_draw.u_obj_to_clip * vec4<f32>( a_dash_start, 1.0 );
+    out.dash_end   = u_draw.u_obj_to_clip * vec4<f32>( a_dash_end, 1.0 );
+    out.dash_param = vec3<f32>( dashCycles( out.dash_start, out.dash_end ), a_dash_range );
+    out.dash_center_start = start_centerVC.xyz;
+    out.dash_center_end   = end_centerVC.xyz;
+#endif // DASH
     return out;
 }

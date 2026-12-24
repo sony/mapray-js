@@ -62,6 +62,18 @@ test.each( [ -1, 1, 0.5 ] )( "Subtree reports parse_error for the invalid buffer
 } );
 
 
+test.each( [ 0, 2 ] )( "Subtree reports parse_error for the binary header version %s", async ( version ) => {
+    const binary = createSubtreeBinary( {
+        tileAvailability: { constant: 1 },
+        childSubtreeAvailability: { constant: 0 },
+    } );
+    new DataView( binary ).setUint32( 4, version, true );
+    const subtree = new Subtree( createSubtreeProviderMock( binary ), QUADTREE_TILING, 0, { x: 0, y: 0 } );
+    expect( await subtree.requestSubtree( 0, { x: 0, y: 0 } ) ).toBe( false );
+    expect( subtree.getLastError().code ).toBe( "parse_error" );
+} );
+
+
 const OCTREE_TILING = {
     subtrees: { uri: "subtrees/{level}.{x}.{y}.{z}.subtree" },
     subtreeLevels: 2,

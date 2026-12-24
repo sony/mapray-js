@@ -4,7 +4,7 @@ import Ray from "./Ray";
 import RenderStage from "./RenderStage";
 import type Viewer from "./Viewer";
 import type { Attributions } from "./Attribution";
-import type { MaprayError, LogSource } from "./MaprayError";
+import { MaprayError, LogCode, markOnce, type LogSource } from "./MaprayError";
 import type B3dCollection from "./B3dCollection";
 
 
@@ -142,6 +142,8 @@ abstract class B3dSceneBase {
      * @param ray  半直線を表すレイ (GOCS)
      * @param limit  制限距離 (ray.direction の長さを単位)
      * @return 交点の情報 交点が見つからない場合は null を返す
+     *
+     * @internal
      */
     abstract getRayIntersection( ray: Ray, limit: number ): object | null;
 
@@ -200,33 +202,63 @@ abstract class B3dSceneBase {
      * b3dtile 形式では発火しない。
      * 文字列は HTML エスケープされずに渡される（`show_attributions` で出典表示欄に出力する際はプレーンテキストとして扱われる）。
      *
+     * `event` が投げた例外は発火元へ返さず、{@link mapray.Viewer.addEventListenerForLog} へ `callback_error` として、シーンとイベントの組ごとに 1 回だけ出す。
+     *
      * @param event  著作権文字列の配列を受け取るコールバック関数
      */
     addEventListenerForUpdateAttributions( event: ( attributions: string[] ) => void ): void
     {
-        this._event_emitter.on( "updateAttributions", e => { event( e.attributions ); } );
+        this._event_emitter.on( "updateAttributions", e => {
+            try { event( e.attributions ); }
+            catch ( error ) { this._logListenerError( "updateAttributions", error ); }
+        } );
     }
 
 
     /**
      * メッシュが読み込まれた際に呼ばれるイベントを登録
      *
+     * `event` が投げた例外は発火元へ返さず、{@link mapray.Viewer.addEventListenerForLog} へ `callback_error` として、シーンとイベントの組ごとに 1 回だけ出す。
+     *
      * @param event  メッシュ配列と任意のメタデータを受け取る関数
      */
     addEventListenerForMeshLoaded( event: ( meshes: B3dSceneBase.SceneMesh[], metadata?: object ) => void ): void
     {
-        this._event_emitter.on( "meshLoaded", e => { event( e.meshes, e.metadata ); } );
+        this._event_emitter.on( "meshLoaded", e => {
+            try { event( e.meshes, e.metadata ); }
+            catch ( error ) { this._logListenerError( "meshLoaded", error ); }
+        } );
     }
 
 
     /**
      * メッシュが削除された際に呼ばれるイベントを登録
      *
+     * `event` が投げた例外は発火元へ返さず、{@link mapray.Viewer.addEventListenerForLog} へ `callback_error` として、シーンとイベントの組ごとに 1 回だけ出す。
+     *
      * @param event  削除されたメッシュ配列を受け取る関数
      */
     addEventListenerForMeshUnloaded( event: ( meshes: B3dSceneBase.SceneMesh[] ) => void ): void
     {
-        this._event_emitter.on( "meshUnloaded", e => { event( e.meshes ); } );
+        this._event_emitter.on( "meshUnloaded", e => {
+            try { event( e.meshes ); }
+            catch ( error ) { this._logListenerError( "meshUnloaded", error ); }
+        } );
+    }
+
+
+    /**
+     * アプリのリスナーが投げた例外を、シーンとイベントの組ごとに 1 回だけログに出す
+     *
+     * 例外を発火元へ返すと、メッシュの登録・解放やシーンの取り外しが途中で止まり、残りのリスナーも呼ばれない。
+     */
+    private _logListenerError( event_name: string, error: unknown ): void
+    {
+        if ( markOnce( this, event_name ) ) {
+            this.log( new MaprayError( LogCode.CALLBACK_ERROR,
+                "a " + event_name + " listener threw an exception: " + MaprayError.stringOf( error ) + "; the other listeners are still called",
+                { feature: event_name } ) );
+        }
     }
 
 

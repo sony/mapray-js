@@ -49,6 +49,14 @@ export const Category = Enum({
      * @experimental
      */
     GPU_LAYER: "gpu-layer",
+    /**
+     * 3D Gaussian Splatting のデータ ({@link mapray.GaussianSplat}。WebGPU バックエンドのみ)
+     *
+     * @see {@link Viewer.gaussian_splat_collection}
+     *
+     * @experimental
+     */
+    GAUSSIAN_SPLAT: "gaussian-splat",
 });
 
 /** @hidden */

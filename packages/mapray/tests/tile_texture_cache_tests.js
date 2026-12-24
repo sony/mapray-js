@@ -203,6 +203,27 @@ test( "TileTextureCache discards unissued requests when replacing the provider",
 } );
 
 
+test( "TileTextureCache.findNearestAncestors returns for a NaN zlimit and requests only the lowest level", async () => {
+    const { cache } = await createCache();
+
+    // zlimit が NaN のまま下りると、1 段ごとに新しいノードを作ってリクエストに積み、ループが終わらない。
+    // 同期の無限ループは Jest のタイムアウトで止まらないので、積む回数が上限を超えたら例外で止める。
+    // 積み先は private の Belt._new_requested で、公開 API からは差し替えられない。
+    const pending = cache._belt( 0 )._new_requested;
+    const push = pending.push.bind( pending );
+    pending.push = ( ...items ) => {
+        if ( pending.length >= 64 ) throw new Error( "findNearestAncestors kept descending" );
+        return push( ...items );
+    };
+
+    cache.findNearestAncestors( 3, 3, 5, NaN );
+    cache.endFrame();
+
+    expect( cache.getNumRequested() ).toBe( 1 );
+    cache.dispose();
+} );
+
+
 // 値は地表の画像タイルと標高タイルが元から使っているサンプリング (画像は線形・端は CLAMP、標高は最近傍)
 test( "an image tile is sampled linearly with clamped edges and the given anisotropy", () => {
     const state = TileTextureCache.samplerStateFor( { heightmap: false, mipmap: false, max_anisotropy: 16 } );

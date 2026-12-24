@@ -132,6 +132,28 @@ class GeoMath {
 
 
     /**
+     * 2 つの行列がほぼ等しいか
+     *
+     * 成分ごとに |a − b| ≤ tolerance × max(1, |a|, |b|) かを見る。許容差を成分ごとに決めるので、
+     * 並進が大きくても回転や拡大縮小の成分の違いを見落とさない。
+     *
+     * @param  a          行列
+     * @param  b          行列
+     * @param  tolerance  相対的な許容差
+     * @return            ほぼ等しければ true
+     *
+     * @internal
+     */
+    static nearlyEqualMatrices( a: Matrix, b: Matrix, tolerance: number ): boolean
+    {
+        for ( let i = 0; i < 16; ++i ) {
+            if ( !( Math.abs( a[i] - b[i] ) <= tolerance * Math.max( 1, Math.abs( a[i] ), Math.abs( b[i] ) ) ) ) return false;
+        }
+        return true;
+    }
+
+
+    /**
      * 4 次ベクトルを代入
      *
      * src を dst に代入する。
@@ -178,6 +200,21 @@ class GeoMath {
         dst[0] = src[0];
         dst[1] = src[1];
         return dst;
+    }
+
+
+    /**
+     * 3 次ベクトルの成分がすべて同じか
+     *
+     * 成分を `Object.is` で比べる。NaN どうしは同じとみなし、0 と -0 は区別する。
+     * @param  a  1 つ目のベクトル
+     * @param  b  2 つ目のベクトル
+     * @return    すべての成分が同じなら `true`
+     * @internal
+     */
+    static equals3( a: Readonly<Vector3>, b: Readonly<Vector3> ): boolean
+    {
+        return Object.is( a[0], b[0] ) && Object.is( a[1], b[1] ) && Object.is( a[2], b[2] );
     }
 
 
@@ -895,6 +932,36 @@ class GeoMath {
 
 
     /**
+     * 視錐台の 6 面を計算
+     *
+     * 座標変換行列 mat (ある座標系 → クリップ同次座標系) から、その座標系での視錐台の面を求める。
+     * 各面は内側で正になる平面ベクトルで、法線部の長さは 1 (法線部が 0 の面はそのまま)。
+     * 順に左・右・下・上・近・遠。クリップ座標の範囲は −w ≤ x, y, z ≤ w とする。
+     *
+     * @param  mat  変換行列
+     * @param  dst  結果を代入する 6 個の平面ベクトル
+     *
+     * @return dst
+     *
+     * @internal
+     */
+    static frustumPlanes( mat: Matrix, dst: Vector4[] ): Vector4[]
+    {
+        for ( let p = 0; p < 6; ++p ) {
+            // 行 3 ± 行 (p / 2)。列優先なので行 r の係数は mat[r], mat[4 + r], mat[8 + r], mat[12 + r]
+            const r    = p >> 1;
+            const sign = ( p & 1 ) === 0 ? 1 : -1;
+            const plane = dst[p];
+            for ( let c = 0; c < 4; ++c ) plane[c] = mat[4 * c + 3] + sign * mat[4 * c + r];
+            const len = Math.hypot( plane[0], plane[1], plane[2] );
+            if ( len > 0 ) for ( let c = 0; c < 4; ++c ) plane[c] /= len;
+        }
+
+        return dst;
+    }
+
+
+    /**
      * 座標変換行列を計算 (視点座標系 → クリップ同次座標系)
      * @param  left
      * @param  right
@@ -1048,6 +1115,26 @@ class GeoMath {
     static invGudermannian( x: number ): number
     {
         return Math.log( Math.tan( x / 2 + Math.PI / 4 ) );
+    }
+
+
+    /**
+     * 緯度を [-90, 90] に収めた経度・緯度 (Degrees)
+     *
+     * 緯度が [-90, 90] の外の点は、子午線に沿って極を越えて進んだ点とみなす (360° 周期)。
+     * 極を越えた点の経度は 180° ずらし、[-180, 180) には収めない。
+     *
+     * @param lon  経度 (Degrees)
+     * @param lat  緯度 (Degrees)
+     * @param dst  [経度, 緯度] を代入する配列
+     * @return     dst
+     * @internal
+     */
+    static normalizeLatitude<T extends Vector2>( lon: number, lat: number, dst: T ): T
+    {
+        dst[0] = lon + 180 * Math.floor( (90 - lat) / 360 + Math.floor( (90 + lat) / 360 ) );
+        dst[1] = 90 - Math.abs( 90 - lat + 360 * Math.floor( (90 + lat) / 360 ) );
+        return dst;
     }
 
 

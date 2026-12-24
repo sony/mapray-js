@@ -288,6 +288,11 @@ export const GPU_LABELS = [
     // GpuLayer (アプリケーションの compute と描画)
     "scene.gpuLayer.compute",
     "scene.gpuLayer.draw",
+    // Gaussian splat。`scene.gaussianSplat` は、後に続く区間を含む合計
+    "scene.gaussianSplat",
+    "scene.gaussianSplat.preprocess",
+    "scene.gaussianSplat.sort",
+    "scene.gaussianSplat.draw",
     "scene.entities.alpha",
     "scene.ground.drawAlpha",
     "scene.clamped.alpha",

@@ -61,6 +61,14 @@ console.log("minify:" + minified);
 console.log("targets:" + targets.join(","));
 
 
+// Emscripten のグルーは import.meta.url を読む。UMD では import.meta が使えず、Jest も dist/es を Babel で CommonJS にして読むので構文エラーになる。
+const wasmGlueImportMeta = () => replace({
+  include: 'src/wasm/*.js',
+  values: { 'import.meta.url': 'self.location.href' },
+  preventAssignment: true
+});
+
+
 // draco_decoder.js は最上位の this をグローバルとして読む。ES モジュール既定の undefined だと警告が出るので、このファイルだけ globalThis にする。
 const moduleContext = id => id.endsWith('/wasm/draco_decoder.js') ? 'globalThis' : undefined;
 
@@ -89,6 +97,7 @@ const defs = {
         delimiters: ['"', '"'],
         preventAssignment: true
       }),
+      wasmGlueImportMeta(),
       resolve(),
       base64({
         include: '**/*.wasm'
@@ -129,6 +138,7 @@ const defs = {
         delimiters: ['"', '"'],
         preventAssignment: true
       }),
+      wasmGlueImportMeta(),
       resolve(),
       // worker バンドルは string プラグインの対象なので commonjs に通さない。通すと Draco グルーの global 参照が変換され、ビルドが落ちる。
       commonjs({

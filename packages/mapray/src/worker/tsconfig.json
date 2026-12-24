@@ -28,6 +28,7 @@
     "include": [
       "3dtiles/**/*",
       "ktx2/**/*",
+      "splat/**/*",
       "../custom-types.d.ts",
     ],
     "exclude": [

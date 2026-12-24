@@ -1196,9 +1196,10 @@ class Context {
                     this._gjson = JSON.parse( str );
                 }
             }
-            else { // Binary
+            else if ( chunkType == "BIN\0" ) {
                 this._binaries.push( glb.slice( byteOffset, Number(chunkSize) + byteOffset ) );
             }
+            // 種類の分からない chunk は読み飛ばす (glTF 2.0「Chunks」)
 
             byteOffset += chunkSize;
         }
@@ -1243,7 +1244,6 @@ class Context {
                 let primitive = mesh.primitives[primitive_index];
 
                 const draco_extention = primitive.extensions?.KHR_draco_mesh_compression;
-                // extension が無い場合は continue
                 if ( !draco_extention ) {
                     continue;
                 }
@@ -1332,6 +1332,8 @@ class Context {
                         index_accessor.bufferView = buffer_views.length;
                         delete index_accessor.byteOffset;
                         index_accessor.componentType = 5125; // UNSIGNED_INT
+                        // edgebreaker は縮退した三角形を落とすので、エンコード前の数を書いた count は展開結果より大きいことがある
+                        index_accessor.count = index_buffer.byteLength / 4;
 
                         buffer_views.push( {
                             buffer: buffer_index,

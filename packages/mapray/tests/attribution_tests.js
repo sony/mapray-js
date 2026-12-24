@@ -647,6 +647,44 @@ test( "AttributionController shows a logo at the height and margin given in logo
 } );
 
 
+describe( "Attribution keeps logo_display height and margin as given", () => {
+
+    test.each( [ 0, -5, NaN, Infinity ] )( "height %p is kept", ( height ) => {
+        expect( new Attribution( "P", undefined, undefined, "logo.svg", { height } ).logo_display.height ).toBe( height );
+    } );
+
+    test.each( [
+        [ [ -9999, 2, -1, 4 ] ],
+        [ [ 1, 2, 3 ] ],
+        [ [ 1, 2, 3, NaN ] ],
+        [ [ 1, 2, 3, 4, 5 ] ],
+    ] )( "margin %p is kept", ( margin ) => {
+        const logo_display = new Attribution( "P", undefined, undefined, "logo.svg", { margin } ).logo_display;
+        expect( logo_display.margin ).toEqual( margin );
+        expect( logo_display.margin ).not.toBe( margin );
+        expect( Object.isFrozen( logo_display.margin ) ).toBe( true );
+    } );
+
+    test( "setLogoDisplay keeps them too", () => {
+        const attribution = new Attribution( "P" );
+        attribution.setLogoDisplay( { height: -1, margin: [ -1, 0, 0, 0 ] } );
+        expect( attribution.logo_display ).toEqual( { height: -1, margin: [ -1, 0, 0, 0 ] } );
+    } );
+
+    test( "the screen does not throw for them and passes only valid CSS lengths", () => {
+        const viewer = createViewer( { scenes: [ source( attributionsOf(
+            { display: "Provider", logo: "logo.svg", logo_display: { height: NaN, margin: [ -3, NaN, 3 ] } },
+        ) ) ] } );
+        const ctrl = initController( viewer );
+        expect( () => ctrl.updateDataAttributions() ).not.toThrow();
+        const img = ctrl._logo_container.querySelector( "img" );
+        expect( img.style.height ).toBe( "" );
+        expect( img.style.margin ).toBe( "" );
+    } );
+
+} );
+
+
 test( "AttributionController opens the attribution link from its logo", () => {
     const viewer = createViewer( { scenes: [ source( attributionsOf(
         { display: "Provider", link: "https://example.com/", logo: "logo.svg", logo_display: { margin: [ 1, 2, 3, 4 ] } },
@@ -903,4 +941,52 @@ test( "AttributionController follows window resizes on the next viewer after des
 
     expect( ctrl._container.classList.contains( "compact" ) ).toBe( true );
     ctrl.destroy();
+} );
+
+
+describe( "Attribution with an unknown logo_display.position", () => {
+
+    test.each( [ "middle", "TOP_LEFT", "", null, 0 ] )( "the constructor throws for %p", ( position ) => {
+        expect( () => new Attribution( "P", undefined, undefined, "logo.svg", { position } ) ).toThrow( Error );
+    } );
+
+    test.each( Object.values( Position ) )( "the constructor accepts the defined position %p", ( position ) => {
+        expect( new Attribution( "P", undefined, undefined, "logo.svg", { position } ).logo_display.position ).toBe( position );
+    } );
+
+    test( "the constructor accepts an omitted position", () => {
+        expect( new Attribution( "P", undefined, undefined, "logo.svg", {} ).logo_display ).toEqual( {} );
+    } );
+
+    test( "the constructor accepts an explicitly undefined position", () => {
+        expect( new Attribution( "P", undefined, undefined, "logo.svg", { position: undefined } ).logo_display ).toEqual( {} );
+    } );
+
+    test( "setLogoDisplay throws and keeps the logo_display and the hash", () => {
+        const attribution = new Attribution( "P", undefined, undefined, "logo.svg", { position: Position.TOP_LEFT, height: 10 } );
+        const logo_display = attribution.logo_display;
+        const hash = attribution.hash;
+        expect( () => attribution.setLogoDisplay( { position: "middle", height: 99 } ) ).toThrow( Error );
+        expect( attribution.logo_display ).toBe( logo_display );
+        expect( attribution.logo_display ).toEqual( { position: Position.TOP_LEFT, height: 10 } );
+        expect( attribution.hash ).toBe( hash );
+    } );
+
+    test( "createFromJson keeps dropping it so that bad data does not stop loading", () => {
+        const attribution = Attribution.createFromJson( { display: "P", logo: "logo.svg", logo_display: { position: "middle", height: 10 } } );
+        expect( attribution.logo_display ).toEqual( { height: 10 } );
+    } );
+
+    test( "createFromJson keeps an inherited height while dropping the position", () => {
+        const logo_display = Object.create( { height: 10 } );
+        logo_display.position = "middle";
+        const attribution = Attribution.createFromJson( { display: "P", logo: "logo.svg", logo_display } );
+        expect( attribution.logo_display ).toEqual( { height: 10 } );
+    } );
+
+    test( "the constructor names the field for a position that cannot be converted to a string", () => {
+        const position = Object.create( null );
+        expect( () => new Attribution( "P", undefined, undefined, "logo.svg", { position } ) ).toThrow( "invalid logo_display.position" );
+    } );
+
 } );

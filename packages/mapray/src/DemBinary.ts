@@ -153,7 +153,7 @@ class DemBinary implements Area, DemSamplerProvider {
                     const hmax = hmax_values.getUint8( index );
                     return {
                         range: [
-                            hmin * factor + this.height_min,
+                            ( hmin & 0xFE ) * factor + this.height_min,
                             hmax * factor + this.height_min
                         ],
                         nan_state: hmin & 0x1 ? NanState.PARTIAL_NAN : NanState.NO_NAN,

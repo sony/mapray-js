@@ -7,7 +7,7 @@ import SkyMaterial from "./SkyMaterial";
 import AtmosphereLUT from "./AtmosphereLUT";
 import type SurfaceMaterial from "./SurfaceMaterial";
 import * as AtmosphereProfile from "./AtmosphereProfile";
-import { TonemapMode } from "./TonemapMode";
+import { TonemapMode, checkTonemapMode } from "./TonemapMode";
 import * as ParameterRouting from "./ParameterRouting";
 
 import Viewer from "./Viewer";
@@ -679,10 +679,15 @@ class Atmosphere {
      *
      * @param value  品質
      *
+     * @throws Error  {@link Atmosphere.Quality} に無い値を指定した場合
+     *
      * @defaultValue `"medium"`
      */
     setQuality( value: Atmosphere.Quality )
     {
+        if ( !Object.values( Atmosphere.Quality ).includes( value ) ) {
+            throw new Error( "unknown atmosphere quality: " + String( value ) );
+        }
         this._parameters.quality = value;
     }
 
@@ -715,13 +720,20 @@ class Atmosphere {
      *
      * @param mode  全体デフォルトのライティングモード
      *
-     * @throws Error  {@link AtmosphereLightingMode.INHERIT | INHERIT} を指定した場合
-     *  （全体デフォルト自身に継承元は無い）
+     * @throws Error
+     *
+     * - {@link AtmosphereLightingMode} に無い値を指定した場合
+     *
+     * - {@link AtmosphereLightingMode.INHERIT | INHERIT} を指定した場合
+     *   （全体デフォルト自身に継承元は無い）
      *
      * @defaultValue {@link AtmosphereLightingMode.AUTO}
      */
     setDefaultLightingMode( mode: AtmosphereLightingMode ): void
     {
+        if ( !Object.values( AtmosphereLightingMode ).includes( mode ) ) {
+            throw new Error( "unknown atmosphere lighting mode: " + String( mode ) );
+        }
         if ( mode === AtmosphereLightingMode.INHERIT ) {
             throw new Error( "AtmosphereLightingMode.INHERIT cannot be the global default" );
         }
@@ -1129,6 +1141,8 @@ class Atmosphere {
      * その他のフィールドは、対応する setter を通して適用される。
      *
      * @param values  適用する設定値
+     *
+     * @throws Error  `tonemap_mode` に {@link TonemapMode} に無い値を指定した場合。どの値も適用しない
      */
     applyPreset( values: Atmosphere.PresetValues ): void;
 
@@ -1144,6 +1158,8 @@ class Atmosphere {
         else {
             values = preset;
         }
+        // 未接続なら書き込みは保留されて new Viewer まで投げず、接続後は前のキーを適用してから投げるので、先に弾く
+        if ( values.tonemap_mode !== undefined ) checkTonemapMode( values.tonemap_mode );
 
         for ( const key of Object.keys( values ) as ( keyof Atmosphere.PresetValues )[] ) {
             const applier = Atmosphere.PRESET_VALUE_APPLIERS[key];
@@ -1485,40 +1501,31 @@ export interface Parameters {
  * {@link Atmosphere.setQuality} や {@link Atmosphere.quality} などで
  * 利用される値の型である。
  *
- * 輪郭のアンチエイリアスもこの品質で決まる。マルチサンプルを指定する品質でも、
- * 実行環境が浮動小数点カラーのマルチサンプルに対応しない場合は、後処理による
- * アンチエイリアス (FXAA) へ自動的に切り替わる。
+ * アンチエイリアスの方式は {@link Viewer.Option.antialias} が決める。方式がマルチサンプルのとき、HDR の描画で使うサンプル数は
+ * 後処理の品質 ({@link RenderEffects.setPostProcessQuality}) が決め、後処理の品質を設定していなければこの品質が決める。
  */
 export const Quality = Enum({
 
     /**
      * 低スペック GPU 向け。空と太陽の大気減光のみ描画する
-     *
-     * アンチエイリアスは掛からない。
      */
     MINIMAL: "minimal",
 
 
     /**
      * 大気の内部計算の更新頻度と空気遠近の精度を抑えた軽量な品質
-     *
-     * アンチエイリアスは掛からない。
      */
     LOW: "low",
 
 
     /**
      * 標準的な品質と負荷のバランス (既定値)
-     *
-     * シーンをマルチサンプル (2) で描いて輪郭のギザつきをならす。
      */
     MEDIUM: "medium",
 
 
     /**
      * カメラや太陽のわずかな変化にも追従する最も高品質な設定
-     *
-     * シーンをマルチサンプル (4) で描いて輪郭のギザつきをならす。
      */
     HIGH: "high",
 

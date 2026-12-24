@@ -29,6 +29,8 @@ import Globe from "./Globe";
 import DemProvider from "./DemProvider";
 import ImageProvider from "./ImageProvider";
 import PointCloudCollection from "./PointCloudCollection";
+import GaussianSplatCollection from "./splat/GaussianSplatCollection";
+import type GaussianSplat from "./splat/GaussianSplat";
 import PointCloud from "./PointCloud";
 import TileTextureCache from "./TileTextureCache";
 import GeoMath, { Vector2, Vector3, Vector4, Matrix } from "./GeoMath";
@@ -178,6 +180,10 @@ class Viewer {
     private _node_visibility: boolean;
 
     private _gpu_layer_visibility: boolean = true;
+
+    private _gaussian_splat_visibility: boolean = true;
+
+    private readonly _gaussian_splat_collection = new GaussianSplatCollection( error => this.log( error, LogSource.GAUSSIAN_SPLAT ) );
 
     private readonly _gpu_layers: GpuLayer[] = [];
 
@@ -464,6 +470,7 @@ class Viewer {
      *   `options.star_visualizer`・`options.logo_controller`・`options.attribution_controller` のどれかが、
      *   破棄されていない別の Viewer に渡されているとき。canvas などは何も作らない
      * - `options.light_shadow` の `enabled` が true で `quality` が {@link LightShadow.QualityPreset.OFF} のとき
+     * - `options.render_effects` の `hdr_mode`・`tonemap_mode`・`bloom_mode` に定義されていない値を指定したとき
      * - container に ID を指定して、その ID の要素が無いとき
      */
     constructor( container: string | HTMLElement, options: Viewer.Option = {} )
@@ -499,6 +506,8 @@ class Viewer {
         else {
             throw new Error( "unsupported type: " + container );
         }
+        // 大気などの外のオブジェクトを接続した後に投げると、その接続が残る
+        RenderEffects.__checkOptions( options.render_effects );
 
         this._ω_limit = 6;  // default omega limit
 
@@ -572,6 +581,7 @@ class Viewer {
             entity_loading: 0,
             vectile_loading: 0,
             entity_baking: 0,
+            splat_loading: 0,
             total_loading: 0,
         };
 
@@ -823,6 +833,8 @@ class Viewer {
                                            { level: LogLevel.ERROR, feature: "GpuLayer.onDetach()", target: layer } ) );
             }
         }
+
+        this._gaussian_splat_collection.dispose();
 
         // RenderCallback の取り外し
         this._render_callback.detach();
@@ -1111,6 +1123,16 @@ class Viewer {
      * 点群管理
      */
     get point_cloud_collection(): PointCloudCollection { return this._point_cloud_collection; }
+
+
+    /**
+     * 3D Gaussian Splatting のデータの集まり
+     *
+     * WebGPU バックエンドでだけ描かれる。
+     *
+     * @experimental
+     */
+    get gaussian_splat_collection(): GaussianSplatCollection { return this._gaussian_splat_collection; }
 
 
     /**
@@ -1916,6 +1938,9 @@ class Viewer {
         case Viewer.Category.GPU_LAYER:
             this._gpu_layer_visibility = visibility;
             break;
+        case Viewer.Category.GAUSSIAN_SPLAT:
+            this._gaussian_splat_visibility = visibility;
+            break;
         default:
             throw new Error( "invalid target: " + target );
         }
@@ -1949,6 +1974,8 @@ class Viewer {
             return this._node_visibility;
         case Viewer.Category.GPU_LAYER:
             return this._gpu_layer_visibility;
+        case Viewer.Category.GAUSSIAN_SPLAT:
+            return this._gaussian_splat_visibility;
         default:
             throw new Error( "invalid target: " + target );
         }
@@ -2371,7 +2398,7 @@ class Viewer {
     private _requestNextFrame()
     {
         if ( this._is_destroyed ) {
-            // rendering_lost リスナーが emit() の中から同期で destroy() を呼んだ直後の再武装を防ぐ
+            // rendering_lost リスナーが _notifyRenderingLost() の中から destroy() を呼んでも、破棄後にフレームを予約しない
             return;
         }
         this._frame_req_id = Util.maprayRequestAnimationFrame( () => this._updateFrame() );
@@ -2495,8 +2522,7 @@ class Viewer {
     private _updateFrame()
     {
         if ( this._is_destroyed ) {
-            // destroy() を呼んだ rendering_lost リスナーの emit() から戻った直後の 1 回分だけ、
-            // 予約済みの RAF がこの関数に再入することがある。何もせず抜ける
+            // destroy() は保留中のフレーム要求を取り消すので通常は到達しない。念のため破棄済みなら何もせず抜ける
             return;
         }
 
@@ -2924,6 +2950,8 @@ class Viewer {
         // ベクトルタイル (StyleManager は Viewer あたり最大 1 個)
         load_status.vectile_loading = Math.max( 0, this._vectile_manager?.__getNumTilesRequested() ?? 0 );
 
+        load_status.splat_loading = this._gaussian_splat_collection.getNumLoading();
+
         load_status.total_loading = (
             load_status.dem_loading +
             load_status.img_loading +
@@ -2932,7 +2960,8 @@ class Viewer {
             load_status.pc_loading +
             load_status.entity_loading +
             load_status.entity_baking +
-            load_status.vectile_loading
+            load_status.vectile_loading +
+            load_status.splat_loading
         );
     }
 
@@ -3943,7 +3972,8 @@ export interface LogItem {
 
     /**
      * 問題が発生した対象オブジェクト (特定のオブジェクトに紐づかない場合は省略)。点群の問題では、その {@link PointCloud}。
-     * {@link GpuLayer} のコールバックの例外と、レイヤーが積んだコマンドの GPU のエラーでは、そのレイヤー
+     * {@link GpuLayer} のコールバックの例外と、レイヤーが積んだコマンドの GPU のエラーでは、そのレイヤー。
+     * Gaussian splat の問題では、その {@link GaussianSplat}
      */
     readonly target?:
         Node |
@@ -3955,7 +3985,8 @@ export interface LogItem {
         Atmosphere |
         GpuLayer |
         GlobalClock |
-        SceneAnimation;
+        SceneAnimation |
+        GaussianSplat;
 
 }
 
@@ -4128,7 +4159,8 @@ export interface Option {
     /**
      * 表示する絵に掛けるアンチエイリアスの方式。Viewer の生成時に指定する。
      *
-     * 方式は 1 つで、HDR の経路が有効でも無効でも、同じ方式が掛かる。
+     * HDR の経路では、浮動小数点の色のマルチサンプルを使えないときに {@link Viewer.Antialias.MSAA} から FXAA に切り替える。
+     * WebGL2 でキャンバスへ直接描くとき、MSAA が掛かるかはブラウザによる。詳しくは {@link Viewer.Antialias.MSAA} を参照。
      * 省略したときは {@link Viewer.Antialias.AUTO} になり、実行環境に合わせて選ぶ。選ばれた方式は {@link Viewer.antialias} で分かる。
      *
      * @defaultValue {@link Viewer.Antialias.AUTO}
@@ -4173,9 +4205,13 @@ export const Antialias = Enum({
      * マルチサンプル
      *
      * 輪郭をサンプルごとに描くので、細い線や文字が最もきれいに出る。
-     * キャンバスへ直接描く経路では、WebGL2 はブラウザのマルチサンプルを使い (実際に掛かるかはブラウザが決める)、
-     * WebGPU は 4 サンプルで描く。HDR の経路では、シーンの描画先をマルチサンプルにする。サンプル数は大気の品質が決め、
-     * 品質が指定しないとき (`low` 以下) は 2 にする。WebGPU は 1 と 4 だけを使えるので、2 は 4 になる。
+     * キャンバスへ直接描く経路では、WebGL2 はブラウザのマルチサンプルを使う。ブラウザがマルチサンプルを提供しないときは
+     * アンチエイリアスが掛からない。WebGPU は 4 サンプルで描く。
+     * HDR の経路では、シーンの描画先をマルチサンプルにする。サンプル数は後処理の品質
+     * ({@link RenderEffects.setPostProcessQuality}。設定していなければ大気の品質) が決め、品質が指定しないとき (`low` 以下) は
+     * 2 にする。WebGPU は 1 と 4 だけを使えるので、2 は 4 になる。
+     * HDR の経路で、実行環境が浮動小数点の色のマルチサンプルに対応しないときは、代わりに FXAA でならす。このときも
+     * {@link Viewer.antialias} は `"msaa"` を返す。
      *
      * WebKit で動くブラウザの {@link Viewer.Backend.WEBGPU} は、マルチサンプルの描画が数倍重いので、{@link FXAA} として扱う。
      */
@@ -4220,11 +4256,10 @@ export const Backend = Enum({
      *
      * - シーンのセットアップは {@link Viewer.init_promise} が完了してから行う。準備前に使えない API は {@link Viewer.Option.backend} を参照。
      * - {@link Viewer.device_capabilities} の判定には、GPU の上限や機能ではなくユーザーエージェントを使う。
-     * - HDR シーンの MSAA には 1 または 4 サンプルを使う。大気の品質 `medium` が指定する 2 サンプルは 4 サンプルで描画する
+     * - HDR シーンの MSAA には 1 または 4 サンプルを使う。品質 `medium` が指定する 2 サンプルは 4 サンプルで描画する
      *   (WebKit ベースのブラウザでは MSAA を使わず FXAA を適用する。詳細は {@link Viewer.Option.antialias} を参照)。
      * - {@link mapray.MaterialHook} は WGSL のソースを使い、シェーダの検証が済むまで対象の描画が数フレーム遅れる場合がある。
      * - {@link mapray.PointCloudMaterial} を継承したマテリアルを {@link mapray.PointCloud} に渡すと例外を投げる。
-     *   そのようなマテリアル向けの {@link mapray.Material.registerUniform} なども例外を投げる。
      * - 点群の頂点バッファを実行時に追加・更新・削除するメソッド ({@link mapray.PointCloud.Box.registerFloatVertexBuffer} など) は例外を投げる。
      * - {@link mapray.PointCloudProvider.Metadata} は読み込まずに点群を描画する。点群ごとに一度 `unsupported_feature` の警告を通知する。
      *
@@ -4270,6 +4305,12 @@ export interface LoadStatus {
      * 通信完了後も描画結果の更新が続く処理を対象とする (水面の汀線マップのベイク処理など)。
      */
     entity_baking: number;
+    /**
+     * 読み込み中の {@link mapray.GaussianSplat} の数。3D Tiles の splat のタイルは {@link tiles3d_loading} に数える。
+     *
+     * @experimental
+     */
+    splat_loading: number;
     total_loading: number;
 }
 
@@ -4483,6 +4524,14 @@ export interface PickResultBase {
      * @experimental
      */
     gpu_layer?: GpuLayer,
+
+    /**
+     * ピックした Gaussian splat のデータ
+     * (種類が Viewer.Category.GAUSSIAN_SPLAT のとき、追加されるプロパティ)
+     *
+     * @experimental
+     */
+    gaussian_splat?: GaussianSplat,
 }
 
 
@@ -4604,6 +4653,23 @@ export interface NodePickResult extends PickResultBase {
 
 
 /**
+ * ピック結果（Gaussian splat）
+ *
+ * @experimental
+ */
+export interface GaussianSplatPickResult extends PickResultBase {
+    /** @inheritdoc */
+    category: typeof Viewer.Category.GAUSSIAN_SPLAT;
+    /**
+     * @inheritdoc
+     *
+     * @experimental
+     */
+    gaussian_splat: GaussianSplat;
+}
+
+
+/**
  * ピック結果（GPU レイヤー）
  *
  * @experimental
@@ -4631,7 +4697,8 @@ export type PickResult = (
     Tiles3DPickResult |
     VectilePickResult |
     NodePickResult |
-    GpuLayerPickResult
+    GpuLayerPickResult |
+    GaussianSplatPickResult
 );
 
 

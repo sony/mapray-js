@@ -152,6 +152,13 @@ export const LogSource = Enum( {
     /** エンティティ */
     ENTITY: "entity",
 
+    /**
+     * 3D Gaussian Splatting のデータ ({@link GaussianSplat})
+     *
+     * @experimental
+     */
+    GAUSSIAN_SPLAT: "gaussian_splat",
+
 } );
 
 /** @hidden */

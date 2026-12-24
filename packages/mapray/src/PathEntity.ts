@@ -3,6 +3,7 @@ import RenderStage from "./RenderStage";
 import Scene from "./Scene";
 import Entity from "./Entity";
 import Type from "./animation/Type";
+import EasyBindingBlock from "./animation/EasyBindingBlock";
 import AbstractLineEntity from "./AbstractLineEntity";
 import LineMaterial from "./LineMaterial";
 import AltitudeMode from "./AltitudeMode";
@@ -14,13 +15,17 @@ import AltitudeMode from "./AltitudeMode";
  *
  * @animationBinding
  *
- * | Name         | Type                      |
- * | ------------ | ------------------------- |
- * | width        | number                    |
- * | color        | vector3                   |
- * | opacity      | number                    |
- * | lower_length | number                    |
- * | upper_length | number                    |
+ * | Name             | Type                      |
+ * | ---------------- | ------------------------- |
+ * | width            | number                    |
+ * | color            | vector3                   |
+ * | opacity          | number                    |
+ * | lower_length     | number                    |
+ * | upper_length     | number                    |
+ * | dash_gap_color   | vector3                   |
+ * | dash_gap_opacity | number                    |
+ * | outline_color    | vector3                   |
+ * | outline_width    | number                    |
  *
  */
 class PathEntity extends AbstractLineEntity {
@@ -41,7 +46,7 @@ class PathEntity extends AbstractLineEntity {
         option.attribute_info = [
             {
                 name: "a_length",
-                size: 1,
+                size: 2,
             }
         ];
 
@@ -81,7 +86,7 @@ class PathEntity extends AbstractLineEntity {
      */
     private _setupAnimationBindingBlock()
     {
-        const block = this.animation;  // 実体は EasyBindingBlock
+        const block = this._animation as EasyBindingBlock;
 
         const number  = Type.find( "number"  );
         const vector3 = Type.find( "vector3" );
@@ -120,6 +125,34 @@ class PathEntity extends AbstractLineEntity {
         block.addEntry( "upper_length", [number], null, (value: number) => {
             this.setUpperLength( value );
         } );
+
+        // パラメータ名: dash_gap_color
+        // パラメータ型: vector3
+        //   破線の隙間の色
+        block.addEntry( "dash_gap_color", [vector3], null, (value: Vector3) => {
+            this.setDashGapColor( value );
+        } );
+
+        // パラメータ名: dash_gap_opacity
+        // パラメータ型: number
+        //   破線の隙間の不透明度
+        block.addEntry( "dash_gap_opacity", [number], null, (value: number) => {
+            this.setDashGapOpacity( value );
+        } );
+
+        // パラメータ名: outline_color
+        // パラメータ型: vector3
+        //   縁取りの色
+        block.addEntry( "outline_color", [vector3], null, (value: Vector3) => {
+            this.setOutlineColor( value );
+        } );
+
+        // パラメータ名: outline_width
+        // パラメータ型: number
+        //   縁取りの幅
+        block.addEntry( "outline_width", [number], null, (value: number) => {
+            this.setOutlineWidth( value );
+        } );
     }
 
 
@@ -130,7 +163,7 @@ class PathEntity extends AbstractLineEntity {
      */
     setLowerLength( lower_length: number )
     {
-        if ( this._lower_length !== lower_length ) {
+        if ( !Object.is( this._lower_length, lower_length ) ) {
             this._lower_length = lower_length;
             this._producer.onChangeProperty();
         }
@@ -144,7 +177,7 @@ class PathEntity extends AbstractLineEntity {
      */
     setUpperLength( upper_length: number )
     {
-        if ( this._upper_length !== upper_length ) {
+        if ( !Object.is( this._upper_length, upper_length ) ) {
             this._upper_length = upper_length;
             this._producer.onChangeProperty();
         }
@@ -221,9 +254,9 @@ class PathEntity extends AbstractLineEntity {
 
     override removePointAt( index: number ) {
 
-        super.removePointAt( index );
-
         const idx = (index >= 0 ? index : this._num_points + index );
+
+        super.removePointAt( index );
 
         if ( idx !== this._num_points ) {
             for ( let i = idx ; i < this._num_points ; ++i ) {
@@ -235,7 +268,8 @@ class PathEntity extends AbstractLineEntity {
      /**
      * 指定された距離情報を返す
      * @experimental
-     * @param index
+     * @param index 対象頂点の index。負の値は末尾から数える(-1 が最後の頂点)
+     * @throws Error index が範囲外のとき
      */
     getLengthAt( index: number) : number | undefined {
         // 負の値は後ろから数える
@@ -252,9 +286,10 @@ class PathEntity extends AbstractLineEntity {
     /**
      * 指定された頂点座標を変更する
      * @experimental
-     * @param index 変更対象の頂点Index
+     * @param index 変更対象の頂点の index。負の値は末尾から数える(-1 が最後の頂点)
      * @param point 変更後の座標
      * @param length 変更後の距離
+     * @throws Error index が範囲外のとき
      */
     replacePointAt( index: number, point: Vector3, length: number ) {
         // 負の値は後ろから数える
@@ -302,6 +337,13 @@ class PathEntity extends AbstractLineEntity {
         if ( json.opacity       !== undefined ) this.setOpacity( json.opacity );
         if ( json.lower_length  !== undefined ) this.setLowerLength( json.lower_length );
         if ( json.upper_length  !== undefined ) this.setUpperLength( json.upper_length );
+    }
+
+
+    /** @internal */
+    protected override supportsLineStyles(): boolean
+    {
+        return true;
     }
 
 

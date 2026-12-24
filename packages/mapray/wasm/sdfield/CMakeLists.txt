@@ -26,15 +26,15 @@ set(cxx_flags_common "-Wall -Wextra -pedantic --no-entry --emit-symbol-map")
 set(em_settings_common
   ENVIRONMENT=web         # 実行環境 (web, worker, node など)
   INITIAL_MEMORY=256KB    # 初期メモリーサイズ (変更可)
-  TOTAL_STACK=32KB        # スタックサイズ (変更可)
+  STACK_SIZE=32KB         # スタックサイズ (変更可)
   MODULARIZE=1
   EXPORT_ES6=1
-  USE_ES6_IMPORT_META=0
   ALLOW_MEMORY_GROWTH=1
   MEMORY_GROWTH_GEOMETRIC_STEP=0.5  # 1.5 倍単位でメモリー増加 (変更可)
   MEMORY_GROWTH_GEOMETRIC_CAP=0
   ALLOW_TABLE_GROWTH=1
-  EXTRA_EXPORTED_RUNTIME_METHODS='["addFunction"]'
+  EXPORTED_RUNTIME_METHODS='["addFunction","HEAPU8"]'
+  INCOMING_MODULE_JS_API='["wasmBinary","instantiateWasm","locateFile"]'
 )
 
 # cxx_flags_common に EM 共通設定を追加
@@ -57,10 +57,9 @@ unset(CMAKE_EXE_LINKER_FLAGS_RELEASE)
 
 file(RELATIVE_PATH source_map_dir "${CMAKE_CURRENT_SOURCE_DIR}/.." "${CMAKE_CURRENT_BINARY_DIR}")
 
-set(CMAKE_CXX_FLAGS_DEBUG "-O0 -g4 \
+set(CMAKE_CXX_FLAGS_DEBUG "-O0 -gsource-map \
 -s STACK_OVERFLOW_CHECK=2 \
 -s SAFE_HEAP=1 \
--s DEMANGLE_SUPPORT=1 \
 --source-map-base='http://localhost:8080/${source_map_dir}/' \
 ${cxx_flags_common}")
 unset(CMAKE_EXE_LINKER_FLAGS_DEBUG)

@@ -28,6 +28,8 @@ import ImageIconPipeline from "../dist/es/ImageIconPipeline";
 import TextPipeline from "../dist/es/TextPipeline";
 import SimpleTextPipeline from "../dist/es/SimpleTextPipeline";
 import LinePipeline from "../dist/es/LinePipeline";
+import ShaderPreprocessor from "../dist/es/gpu/ShaderPreprocessor";
+import { MAX_DASH_ELEMENTS } from "../dist/es/LineDash";
 import PolygonPipeline from "../dist/es/PolygonPipeline";
 import SymbolPipeline from "../dist/es/vectile/SymbolPipeline";
 import RastermapTilesPolygonPipeline from "../dist/es/RastermapTilesPolygonPipeline";
@@ -63,8 +65,14 @@ import simple_text_vs from "../dist/es/shader/simple_text.vert";
 import simple_text_fs from "../dist/es/shader/simple_text.frag";
 import line_vs from "../dist/es/shader/line.vert";
 import line_fs from "../dist/es/shader/line.frag";
+import line_dash_vs from "../dist/es/shader/line_dash.vert.glsl";
+import line_dash_fs from "../dist/es/shader/line_dash.frag.glsl";
 import line2_vs from "../dist/es/shader/line2.vert";
 import line2_fs from "../dist/es/shader/line2.frag";
+import line_outline_glsl from "../dist/es/shader/line_outline.glsl";
+import line_width_glsl from "../dist/es/shader/line_width.glsl";
+import line2_arrow_vs from "../dist/es/shader/line2_arrow.vert.glsl";
+import line2_arrow_fs from "../dist/es/shader/line2_arrow.frag.glsl";
 import polygon_vs from "../dist/es/shader/polygon.vert";
 import polygon_fs from "../dist/es/shader/polygon.frag";
 import polygon2_vs from "../dist/es/shader/polygon2.vert";
@@ -111,7 +119,13 @@ function surfaceVariants()
 }
 
 
-/** 線のバリアント。RID × パス × ベイク先 (ベイクしない平板を含む) */
+/**
+ * 線のバリアント。RID × パス × ベイク先 (ベイクしない平板を含む)。破線はピックでないものだけ
+ *
+ * 縁取りは、平板ではピックでないものだけで、破線の有無を組む。ボリュームではピックも含む
+ * 矢じりはボリュームだけで、縁取りの有無とピックを組む
+ * 接平面の深さは、平板の破線・縁取りの有無とピックを組む
+ */
 function lineVariants()
 {
     const variants = [];
@@ -121,6 +135,37 @@ function lineVariants()
                 variants.push( { rid, path, bake } );
             }
         }
+    }
+    for ( const path of [ false, true ] ) {
+        for ( const bake of [ undefined, "GROUND", "STRUCTURE", "GROUND_AND_STRUCTURE" ] ) {
+            variants.push( { rid: false, path, bake, dash: true } );
+        }
+    }
+    for ( const path of [ false, true ] ) {
+        for ( const dash of [ false, true ] ) {
+            variants.push( { rid: false, path, dash, outline: true } );
+            for ( const bake of [ "GROUND", "STRUCTURE", "GROUND_AND_STRUCTURE" ] ) {
+                variants.push( { rid: false, path, bake, dash, outline: true } );
+            }
+        }
+        for ( const bake of [ "GROUND", "STRUCTURE", "GROUND_AND_STRUCTURE" ] ) {
+            variants.push( { rid: true, path, bake, outline: true } );
+        }
+    }
+    for ( const bake of [ "GROUND", "STRUCTURE", "GROUND_AND_STRUCTURE" ] ) {
+        for ( const outline of [ false, true ] ) {
+            variants.push( { rid: false, path: false, bake, outline, arrow: true } );
+            variants.push( { rid: false, path: false, bake, dash: true, outline, arrow: true } );
+            variants.push( { rid: true, path: true, bake, outline, arrow: true } );
+        }
+    }
+    for ( const path of [ false, true ] ) {
+        for ( const dash of [ false, true ] ) {
+            for ( const outline of [ false, true ] ) {
+                variants.push( { rid: false, path, dash, outline, ground_plane_depth: true } );
+            }
+        }
+        variants.push( { rid: true, path, ground_plane_depth: true } );
     }
     return variants;
 }
@@ -614,16 +659,201 @@ test( "the entity pipelines prepend the version, then insert the shader constant
 
 
 test( "the line pipelines prepend the version and the variant macros, then insert the shader constants", () => {
-    // `#version 300 es`、RID・PATH、ボリュームならベイク先の順に前置する
+    // `#version 300 es`、RID・PATH、ボリュームならベイク先、破線ならその要素数の上限、縁取り、矢じり、接平面の深さの順に前置する。
+    // 破線の共通部分、線の太さ、縁取りの関数の順に本文の前に置き、矢印の部分 (line2_arrow) を本文の後に置く。
+    // 頂点シェーダには縁取りの関数を置かず、平板の縁取りだけの頂点シェーダには線の太さも置かない
     for ( const variant of lineVariants() ) {
         let def = "#version 300 es\n" + ( variant.rid ? "#define RID\n" : "" ) + ( variant.path ? "#define PATH\n" : "" );
         if ( variant.bake !== undefined ) def += `#define ${variant.bake}\n`;
-        const vs = def + ( variant.bake !== undefined ? line2_vs : line_vs );
-        const fs = def + ( variant.bake !== undefined ? line2_fs : line_fs );
+        if ( variant.dash ) def += `#define DASH\n#define DASH_MAX_ELEMENTS ${MAX_DASH_ELEMENTS}\n`;
+        if ( variant.outline ) def += "#define LINE_OUTLINE\n";
+        if ( variant.arrow ) def += "#define ARROW\n";
+        if ( variant.ground_plane_depth ) def += "#define GROUND_PLANE_DEPTH\n";
+        const vs_body = variant.bake !== undefined ? line2_vs : line_vs;
+        const fs_body = variant.bake !== undefined ? line2_fs : line_fs;
+        const width = !!variant.arrow || !!variant.outline;
+        const vertex_width = !!variant.arrow || ( !!variant.outline && variant.bake !== undefined );
+        const arrow_vs = variant.arrow ? line2_arrow_vs : "";
+        const arrow_fs = variant.arrow ? line2_arrow_fs : "";
+        const vs = def + ( variant.dash ? line_dash_vs : "" ) + ( vertex_width ? line_width_glsl : "" ) + vs_body + arrow_vs;
+        const fs = def + ( variant.dash ? line_dash_fs : "" ) + ( width ? line_width_glsl : "" ) + ( variant.outline ? line_outline_glsl : "" ) + fs_body + arrow_fs;
         const option = LinePipeline.option( PASS, new RenderState( {} ), variant );
         expect( option.shader.vertex_glsl ).toBe( insertShaderConstantsPreamble( vs ) );
         expect( option.shader.fragment_glsl ).toBe( insertShaderConstantsPreamble( fs ) );
     }
+} );
+
+
+test( "the line pipelines read every fragment input from a vertex output at the same location", () => {
+    // WebGPU はステージ間の location の不一致でパイプラインを作れない。WebGL2 は名前で結ぶので気付けない
+    // 補間の指定もステージ間で一致しなければならないので、location と組にして比べる
+    const locations = source => new Set( [ ...source.matchAll( /@location\((\d+)\)\s*(@interpolate\([^)]*\)\s*)?(\w+)\s*:/g ) ]
+        .map( m => `@location(${m[1]}) ${( m[2] ?? "" ).trim()}` ) );
+    const found = [];
+    let checked = 0;
+    for ( const variant of lineVariants() ) {
+        const option = LinePipeline.option( PASS, new RenderState( {} ), variant );
+        const vs = option.shader.vertex_wgsl;
+        const fs = option.shader.fragment_wgsl;
+        const outputs = locations( vs.match( /struct\s+Line2?Vertex\s*\{([^}]*)\}/ )?.[1] ?? "" );
+        const inputs  = variant.bake !== undefined
+            ? locations( fs.match( /struct\s+Line2Vertex\s*\{([^}]*)\}/ )?.[1] ?? "" )
+            : locations( fs.match( /@fragment\s+fn\s+main\s*\(([\s\S]*?)\)\s*->/ )?.[1] ?? "" );
+        checked += inputs.size;
+        for ( const at of inputs ) {
+            if ( !outputs.has( at ) ) found.push( `${JSON.stringify( variant )}: ${at}` );
+        }
+    }
+    expect( checked ).toBeGreaterThan( 0 );
+    expect( found ).toEqual( [] );
+} );
+
+
+test( "the volume lines keep their inter-stage variables within the WebGPU default limit", () => {
+    // maxInterStageShaderVariables の既定は 16 で、フラグメントの入力ではビルトインの front_facing なども 1 個ずつ数える
+    const LIMIT = 16;
+    const found = [];
+    let checked = 0;
+    for ( const variant of lineVariants().filter( v => v.bake !== undefined ) ) {
+        const option = LinePipeline.option( PASS, new RenderState( {} ), variant );
+        const label  = JSON.stringify( variant );
+        const vs_match  = option.shader.vertex_wgsl.match( /struct\s+Line2Vertex\s*\{([^}]*)\}/ );
+        const fs_match  = option.shader.fragment_wgsl.match( /struct\s+Line2Vertex\s*\{([^}]*)\}/ );
+        expect( [ label, vs_match !== null, fs_match !== null ] ).toEqual( [ label, true, true ] );
+        const vs_struct = vs_match[1];
+        const fs_struct = fs_match[1];
+        const outputs  = [ ...vs_struct.matchAll( /@location\((\d+)\)/g ) ].map( m => Number( m[1] ) );
+        const inputs   = new Set( [ ...fs_struct.matchAll( /@location\((\d+)\)/g ) ].map( m => m[1] ) );
+        const builtins = [ ...fs_struct.matchAll( /@builtin\((front_facing|sample_index|sample_mask)\)/g ) ].length;
+        checked += inputs.size;
+        if ( Math.max( ...outputs ) > LIMIT - 1 ) found.push( `${label}: vertex output location ${Math.max( ...outputs )}` );
+        if ( inputs.size > LIMIT - builtins ) found.push( `${label}: ${inputs.size} fragment inputs and ${builtins} builtins` );
+    }
+    expect( checked ).toBeGreaterThan( 0 );
+    expect( found ).toEqual( [] );
+} );
+
+
+test( "the dashed line declares the dash attributes and flat piece values only in its variant", () => {
+    const solid  = LinePipeline.option( PASS, new RenderState( {} ), { rid: false, path: true } );
+    const dashed = LinePipeline.option( PASS, new RenderState( {} ), { rid: false, path: true, dash: true } );
+    expect( dashed.vertex_buffers[0].attributes ).toEqual( expect.arrayContaining( [
+        { name: "a_dash_start", location: 4, format: "float32x3" },
+        { name: "a_dash_end",   location: 5, format: "float32x3" },
+        { name: "a_dash_t",     location: 6, format: "float32" },
+    ] ) );
+    expect( dashed.shader.vertex_wgsl ).toMatch( /@location\(4\)\s*a_dash_start\s*:\s*vec3<f32>/ );
+    // ピースの端と周期の数は、どの頂点の値を使っても同じになるよう補間しない
+    for ( const name of [ "dash_start", "dash_end", "dash_cycles_dir" ] ) {
+        expect( dashed.shader.vertex_wgsl ).toMatch( new RegExp( `@interpolate\\(flat\\)\\s*${name}\\s*:` ) );
+        expect( dashed.shader.fragment_wgsl ).toMatch( new RegExp( `@interpolate\\(flat\\)\\s*v_${name}\\s*:` ) );
+        expect( dashed.shader.vertex_glsl ).toMatch( new RegExp( `flat out highp \\w+\\s+v_${name};` ) );
+        expect( dashed.shader.fragment_glsl ).toMatch( new RegExp( `flat in highp \\w+\\s+v_${name};` ) );
+    }
+    expect( dashed.bind_group_layouts ).toEqual( solid.bind_group_layouts );
+    // 共通部分は本文の precision より前に入るので、自分の precision の後で uniform を 1 回だけ宣言する
+    const fs = dashed.shader.fragment_glsl;
+    expect( fs.indexOf( "precision highp float;" ) ).toBeGreaterThan( -1 );
+    expect( fs.indexOf( "precision highp float;" ) ).toBeLessThan( fs.search( /\buniform\b[^;]*\bu_dash_cycle\b/ ) );
+    for ( const name of [ "u_sparam", "u_dash_cycle", "u_dash_ends", "u_dash_count", "u_dash_gap_fill", "u_dash_gap_color" ] ) {
+        expect( fs.match( new RegExp( `\\buniform\\b[^;]*\\b${name}\\b`, "g" ) ) ).toHaveLength( 1 );
+    }
+    expect( dashed.shader.vertex_wgsl ).toMatch( /fn dashCycles\(/ );
+    expect( dashed.shader.fragment_wgsl ).toMatch( /fn dashPhase\(/ );
+    // 破線の uniform は共有のブロックの構造体には現れるが、実線のシェーダは参照しない
+    expect( solid.shader.vertex_wgsl ).not.toMatch( /u_draw\.u_dash_|a_dash_/ );
+    expect( solid.shader.fragment_wgsl ).not.toMatch( /u_draw\.u_dash_/ );
+    expect( solid.vertex_buffers[0].attributes.map( a => a.name ).filter( name => name.startsWith( "a_dash_" ) ) ).toEqual( [] );
+} );
+
+
+test( "only the lines with the outline or arrows read the outline uniforms", () => {
+    const outline_uniforms = /u_draw\.u_(core_half|outline_width|outline_color|line_pass)\b/;
+    for ( const variant of lineVariants() ) {
+        const option = LinePipeline.option( PASS, new RenderState( {} ), variant );
+        const wgsl = option.shader.vertex_wgsl + option.shader.fragment_wgsl;
+        // 矢印の線は、縁取りが無くても矢じりの外形を求める関数が縁取りの幅を参照する
+        expect( [ JSON.stringify( variant ), outline_uniforms.test( wgsl ) ] ).toEqual( [ JSON.stringify( variant ), !!variant.outline || !!variant.arrow ] );
+    }
+    // 縁取りは uniform だけで足し、頂点属性とバインディングは変えない
+    for ( const bake of [ undefined, "GROUND", "STRUCTURE", "GROUND_AND_STRUCTURE" ] ) {
+        const plain   = LinePipeline.option( PASS, new RenderState( {} ), { rid: false, path: false, bake } );
+        const outline = LinePipeline.option( PASS, new RenderState( {} ), { rid: false, path: false, bake, outline: true } );
+        expect( outline.bind_group_layouts ).toBe( plain.bind_group_layouts );
+        expect( outline.vertex_buffers ).toEqual( plain.vertex_buffers );
+    }
+} );
+
+
+test( "only the lines that take the depth of the ground plane read a_up and replace the depth of the widened vertices", () => {
+    for ( const variant of lineVariants() ) {
+        const option = LinePipeline.option( PASS, new RenderState( {} ), variant );
+        const label = JSON.stringify( variant );
+        const gpd = !!variant.ground_plane_depth;
+        expect( [ label, /@location\(11\)\s*a_up\s*:\s*vec3<f32>/.test( option.shader.vertex_wgsl ) ] ).toEqual( [ label, gpd ] );
+        // 宣言ではなく、押し出した頂点の z に入れる呼び出しを数える
+        const wgsl_calls = option.shader.vertex_wgsl.match( /\bclip\.z\s*=\s*groundPlaneDepth\(/g ) ?? [];
+        expect( [ label, wgsl_calls.length ] ).toEqual( [ label, gpd ? 1 : 0 ] );
+        const glsl = new ShaderPreprocessor( { includes: {}, defines: {} } ).process( option.shader.vertex_glsl.replace( /^#version.*\n/, "" ), "line.vert" );
+        const glsl_calls = glsl.match( /\bgl_Position\.z\s*=\s*groundPlaneDepth\(/g ) ?? [];
+        expect( [ label, glsl_calls.length ] ).toEqual( [ label, gpd ? 1 : 0 ] );
+        expect( [ label, option.vertex_buffers[0].attributes.filter( a => a.name === "a_up" ) ] )
+            .toEqual( [ label, gpd ? [ { name: "a_up", location: 11, format: "float32x3" } ] : [] ] );
+    }
+} );
+
+
+test.each( [ "GROUND", "STRUCTURE", "GROUND_AND_STRUCTURE" ] )( "the volume line baked to %s with arrows uses the layouts and attributes of the one without", bake => {
+    const plain = LinePipeline.option( PASS, new RenderState( {} ), { rid: false, path: false, bake } );
+    const arrow = LinePipeline.option( PASS, new RenderState( {} ), { rid: false, path: false, bake, arrow: true } );
+    expect( arrow.bind_group_layouts ).toBe( plain.bind_group_layouts );
+    expect( arrow.vertex_buffers ).toEqual( plain.vertex_buffers );
+} );
+
+
+test( "only the arrowed volume lines widen the volume and shape the arrowheads", () => {
+    for ( const variant of lineVariants() ) {
+        const option = LinePipeline.option( PASS, new RenderState( {} ), variant );
+        const label = JSON.stringify( variant );
+        const arrow = !!variant.arrow;
+        // 定義ではなく呼び出しを探す
+        expect( [ label, /\barrowWiden\(\s*&width/.test( option.shader.vertex_wgsl ) ] ).toEqual( [ label, arrow ] );
+        // 縁取りのある矢印線は、矢じりの形を縁取りの断面と一緒に求める
+        expect( [ label, /=\s*arrowCut\(/.test( option.shader.fragment_wgsl ) ] ).toEqual( [ label, arrow && !variant.outline ] );
+        expect( [ label, /=\s*arrowOutlineSection\(/.test( option.shader.fragment_wgsl ) ] ).toEqual( [ label, arrow && !!variant.outline ] );
+    }
+} );
+
+
+test.each( [ "GROUND", "STRUCTURE", "GROUND_AND_STRUCTURE" ] )( "the dashed volume line baked to %s uses the layouts of the solid one and its own dash attributes", bake => {
+    const solid  = LinePipeline.option( PASS, new RenderState( {} ), { rid: false, path: true, bake } );
+    const dashed = LinePipeline.option( PASS, new RenderState( {} ), { rid: false, path: true, bake, dash: true } );
+    expect( dashed.bind_group_layouts ).toEqual( solid.bind_group_layouts );
+    expect( dashed.vertex_buffers[0].attributes ).toEqual( [
+        ...solid.vertex_buffers[0].attributes,
+        { name: "a_dash_start", location: 9,  format: "float32x3" },
+        { name: "a_dash_end",   location: 10, format: "float32x3" },
+        { name: "a_dash_range", location: 11, format: "float32x2" },
+    ] );
+    expect( dashed.shader.vertex_wgsl ).toMatch( /@location\(9\)\s*a_dash_start\s*:\s*vec3<f32>/ );
+    expect( dashed.shader.vertex_wgsl ).toMatch( /@location\(10\)\s*a_dash_end\s*:\s*vec3<f32>/ );
+    expect( dashed.shader.vertex_wgsl ).toMatch( /@location\(11\)\s*a_dash_range\s*:\s*vec2<f32>/ );
+    // プリズムのどの頂点の値を使っても同じになるよう補間しない
+    for ( const name of [ "dash_start", "dash_end", "dash_param", "dash_center_start", "dash_center_end" ] ) {
+        expect( dashed.shader.vertex_wgsl ).toMatch( new RegExp( `@interpolate\\(flat\\)\\s*${name}\\s*:` ) );
+        expect( dashed.shader.fragment_wgsl ).toMatch( new RegExp( `@interpolate\\(flat\\)\\s*${name}\\s*:` ) );
+        expect( dashed.shader.vertex_glsl ).toMatch( new RegExp( `flat out highp \\w+\\s+v_${name};` ) );
+        expect( dashed.shader.fragment_glsl ).toMatch( new RegExp( `flat in highp \\w+\\s+v_${name};` ) );
+    }
+    const fs = dashed.shader.fragment_glsl;
+    for ( const name of [ "u_sparam", "u_dash_cycle", "u_dash_ends", "u_dash_count", "u_dash_gap_fill", "u_dash_gap_color" ] ) {
+        expect( fs.match( new RegExp( `\\buniform\\b[^;]*\\b${name}\\b`, "g" ) ) ).toHaveLength( 1 );
+    }
+    expect( dashed.shader.vertex_wgsl ).toMatch( /fn dashCycles\(/ );
+    expect( dashed.shader.fragment_wgsl ).toMatch( /fn dashPhase\(/ );
+    expect( solid.shader.vertex_wgsl ).not.toMatch( /u_draw\.u_dash_|a_dash_/ );
+    expect( solid.shader.fragment_wgsl ).not.toMatch( /u_draw\.u_dash_|dash_param/ );
+    expect( solid.vertex_buffers[0].attributes.map( a => a.name ).filter( name => name.startsWith( "a_dash_" ) ) ).toEqual( [] );
 } );
 
 

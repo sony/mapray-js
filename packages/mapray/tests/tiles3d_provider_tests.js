@@ -12,6 +12,14 @@ test( "Tiles3DProvider.isCloudInfo distinguishes cloud info from tile JSON", () 
 } );
 
 
+test.each( [
+    [ "a non-string url", { url: 5, attributions: [] } ],
+    [ "non-array attributions", { url: "a", attributions: "b" } ],
+] )( "Tiles3DProvider.isCloudInfo rejects cloud info with %s", ( _label, json ) => {
+    expect( Tiles3DProvider.isCloudInfo( json ) ).toBe( false );
+} );
+
+
 test( "Tiles3DProvider defaults relative_content_path to true", async () => {
     const hook = {
         init: () => Promise.resolve( null ),
@@ -157,6 +165,31 @@ test( "StandardTiles3DProvider keeps the resource filter after following the url
         await expect( provider.requestContent( "https://evil.example/evil.glb", "ARRAYBUFFER" ) )
             .rejects.toThrow( "Cannot load sub url: https://evil.example/evil.glb" );
         expect( global.fetch.mock.calls.map( call => call[0] ) ).toEqual( [ "https://good.example/info.json", "https://good.example/tileset.json" ] );
+    }
+    finally {
+        global.fetch = original_fetch;
+    }
+} );
+
+
+// removeScene の後に同じ provider でシーンを作り直すと init() がもう一度呼ばれる
+test( "StandardTiles3DProvider.init reads the cloud info again and returns its attributions on a second call", async () => {
+    const original_fetch = global.fetch;
+    global.fetch = jest.fn( async ( url ) => ( {
+        ok: true,
+        json: async () => url.endsWith( "/info.json" ) ? { url: "data/tileset.json", attributions: [ "Cloud dataset" ] } : { asset: { version: "1.0" }, root: {} },
+    } ) );
+    try {
+        const provider = new StandardTiles3DProvider( new URLResource( "https://host.example/info.json" ), { attributions: [ "App" ] } );
+        const first = await provider.init();
+        const second = await provider.init();
+
+        expect( first.attributions ).toEqual( [ "App", "Cloud dataset" ] );
+        expect( second.attributions ).toEqual( [ "App", "Cloud dataset" ] );
+        expect( global.fetch.mock.calls.map( call => call[0] ) ).toEqual( [
+            "https://host.example/info.json", "https://host.example/data/tileset.json",
+            "https://host.example/info.json", "https://host.example/data/tileset.json",
+        ] );
     }
     finally {
         global.fetch = original_fetch;

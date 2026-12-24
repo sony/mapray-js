@@ -8,6 +8,7 @@ const POWER_SHELL_PATH = "C:\\Windows\\SysWOW64\\WindowsPowerShell\\v1.0\\powers
 const ROLLUP_PATH = "./node_modules/.bin/rollup";
 const POST_CSS_PATH = "./node_modules/.bin/postcss";
 const TYPESCRIPT2_CACHE_DIR = "./node_modules/.cache/rollup-plugin-typescript2";
+const DEFAULT_TARGETS = ["es", "umd"];
 
 
 /**
@@ -112,31 +113,37 @@ export class RollupProject {
                 mode === "prod"   ? { BUILD: "production", MINIFY: false }:
                 /*   === "devel" */ { BUILD: "dev",        MINIFY: false }
             );
-            if (targets && targets.length > 0) {
-                env["TARGETS"] = targets.join(":");
+            // 1 つの rollup プロセスで続けて作ると、先に作った target のメモリが解放されずに残り、
+            // 既定のヒープ (約 2GB) を超える
+            const targetList = (targets && targets.length > 0) ? targets : DEFAULT_TARGETS;
+            let status = 0;
+            let stdout = "";
+            let stderr = "";
+            for ( const target of targetList ) {
+                const result = spawnSync( this.rollupPath,
+                    [
+                        "-c",
+                        "--environment", Object.entries( { ...env, TARGETS: target } ).map(([key, value]) => `${key}:${value}`).join(",")
+                    ],
+                    IS_WINDOWS ? { shell: POWER_SHELL_PATH } :
+                    /*        */ {}
+                );
+                stdout += result.stdout.toString();
+                stderr += result.stderr.toString();
+                status = result.status ?? 1;
+                if ( status !== 0 ) break;
             }
-
-            const result = spawnSync( this.rollupPath,
-                [
-                    "-c",
-                    "--environment", Object.entries( env ).map(([key, value]) => `${key}:${value}`).join(",")
-                ],
-                IS_WINDOWS ? { shell: POWER_SHELL_PATH } :
-                /*        */ {}
-            );
 
             this._getFuncs("after-build").forEach(func => func(this));
 
             const end = new Date();
             const duration = (end.getTime() - start.getTime());
 
-            const status = result.status ?? 1;
-
             const info = this._updateInfo({
                 status,
                 start, end, duration,
-                stdout: result.stdout.toString(),
-                stderr: result.stderr.toString(),
+                stdout,
+                stderr,
             });
 
             console.log(

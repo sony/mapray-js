@@ -5,6 +5,7 @@ import type GLEnv from "./GLEnv";
 import type Globe from "./Globe";
 import { cfa_assert } from "./util/assertion";
 import { DemSamplerProvider } from "./DemSampler";
+import DemUtil from "./DemUtil";
 import BindGroupSlots from "./BindGroupSlots";
 import GpuBuffer from "./gpu/GpuBuffer";
 import type Device from "./gpu/Device";
@@ -225,7 +226,7 @@ class FlakeMesh {
                 const h_raw = heights[iv * grid_w + iu];
                 var height = is_edge ? h_raw - edge_depth : h_raw;
 
-                if ( !is_edge ) {
+                if ( !is_edge && !isNaN( height ) ) {
                     sum_height += height;
                     sum_count++;
                 }
@@ -320,14 +321,16 @@ class FlakeMesh {
             }
         }
 
+        const representative = ( sum_count > 0 ) ?
+            { base_height: sum_height / sum_count, height_min, height_max } :
+            DemUtil.getNoDataRepresentative();
+
         return {
             array:        array,
             num_vertices: num_vertices,
             num_quads_x:  u_step_count,
             num_quads_y:  v_step_count,
-            height_min: height_min,
-            height_max: height_max,
-            base_height: sum_height / sum_count,
+            ...representative,
         };
     }
 

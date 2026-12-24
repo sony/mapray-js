@@ -244,6 +244,16 @@ export class Tiles3DNode implements Tiles3DTile
     }
 
 
+    /**
+     * 読み込み済みの splat を持つか
+     * @internal
+     */
+    hasLoadedSplat()
+    {
+        return this._contents.some( content => content.getLoadedSplat() !== null );
+    }
+
+
     hasValidContent()
     {
         return this._contents.some( content => content.getType() !== "NONE" );

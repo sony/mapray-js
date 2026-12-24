@@ -45,6 +45,24 @@ export const TonemapMode = Enum({
 export type TonemapMode = EnumType<typeof TonemapMode>;
 
 
+const TONEMAP_MODES: readonly TonemapMode[] = Object.values( TonemapMode );
+
+
+/**
+ * 定義されていないトーンマップモードを弾く。
+ *
+ * @throws Error  {@link TonemapMode} に無い値を指定した場合
+ *
+ * @internal
+ */
+export function checkTonemapMode( mode: TonemapMode ): void
+{
+    if ( !TONEMAP_MODES.includes( mode ) ) {
+        throw new Error( "unknown tonemap mode: " + String( mode ) );
+    }
+}
+
+
 /**
  * シェーダーの `u_tonemap_mode` に渡す値
  * (`common/tonemap_curve.glsl` は同じ番号を MAPRAY_TONEMAP_MODE_* マクロで受ける)。
