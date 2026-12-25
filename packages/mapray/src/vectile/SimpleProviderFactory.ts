@@ -20,7 +20,7 @@ import type { OJson } from "../util/json_type";
  *   プロパティの値が `http://` または `https://` で始まり `/` で終わ
  *   るものに限られる。
  * - この `url` プロパティの値が {@link StandardTileProvider.constructor} の
- *   `prefix` パラメータとして使用される。
+ *   第1引数 (`ResourceInfo` の `url`) として使用される。
  *
  * スプライト用のプロバイダに関しては次の制限がある。
  *
@@ -72,7 +72,7 @@ class SimpleProviderFactory extends ProviderFactory {
             return null;
         }
 
-        return new StandardTileProvider( { url, ...this._tile_options } );
+        return new StandardTileProvider( { url }, this._tile_options );
     }
 
 

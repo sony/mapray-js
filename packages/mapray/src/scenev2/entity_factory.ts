@@ -22,11 +22,12 @@ import type { ImageIconLoader } from "../IconLoader";
 import { LogCode, describeValue } from "../MaprayError";
 import { type LogSink, errorText, isFiniteNumber, isPlainObject, warnUnknownKeys } from "./diagnostics";
 import { attachImageBinding, attachTextColorBindings } from "./binding_catalog";
+import { isValidDash, MAX_DASH_ELEMENTS } from "../LineDash";
 
 export const CLOUD_DATASET_TYPES: readonly string[] = ["point_cloud", "b3d_tile"];
 const LOADER_KEYS = ["id", "type", "availability", "delete"];
 const BASE_KEYS = ["visibility", "altitude_mode", "pickable", "render_type", "bake_target"];
-const LINE_KEYS = ["line_width", "color", "opacity", "extruded_height", "start_arrow", "end_arrow"];
+const LINE_KEYS = ["line_width", "color", "opacity", "extruded_height", "start_arrow", "end_arrow", "arc_type", "arc_height_ratio", "dash", "dash_gap_color", "dash_gap_opacity", "outline_color", "outline_width"];
 const PIN_KEYS = ["size", "fg_color", "bg_color", "border_color", "border_width"];
 const TYPE_KEYS = new Map<string, readonly string[]>([
     ["marker_line", ["points", ...LINE_KEYS]],
@@ -135,6 +136,8 @@ export function createEntity(ctx: EntityContext, json: Record<string, unknown>):
     const vec3 = vector([3]);
     const color = vector([3], n => n >= 0 && n <= 1);
     const color34 = vector([3, 4], n => n >= 0 && n <= 1);
+    const dash: Reader<number[]> = (v, w) => isValidDash(v)
+        ? v as number[] : bad(w, "an array of up to " + MAX_DASH_ELEMENTS + " non-negative numbers whose sum is positive unless empty");
     const points = (minimum: number): Reader<number[]> =>
         (v, w) => Array.isArray(v) && v.length % 3 === 0 && v.length >= minimum * 3 && v.every(isFiniteNumber)
             ? v : bad(w, "a flat array [longitude, latitude, altitude, ...] of " + minimum + " or more points");
@@ -160,6 +163,13 @@ export function createEntity(ctx: EntityContext, json: Record<string, unknown>):
         set("extruded_height", number, 0, v => e.setExtrudedHeight(v));
         set("start_arrow", flag, false, v => { e.setStartArrow( v ); });
         set("end_arrow", flag, false, v => { e.setEndArrow( v ); });
+        set("arc_type", oneOf(Object.values(Entity.ArcType)), Entity.ArcType.STRAIGHT, v => e.setArcType(v));
+        set("arc_height_ratio", bounded(0), 0, v => e.setArcHeightRatio(v));
+        set("dash", dash, [], v => e.setDash(v));
+        set("dash_gap_color", color, undefined, v => e.setDashGapColor(new Float64Array(v)));
+        set("dash_gap_opacity", bounded(0, 1), 1, v => e.setDashGapOpacity(v));
+        set("outline_color", color, undefined, v => e.setOutlineColor(new Float64Array(v)));
+        set("outline_width", bounded(0), 0, v => e.setOutlineWidth(v));
     };
     const pinStyle = (e: PinEntity): void => {
         set("size", vector([2], n => n > 0), undefined, v => e.setSize([v[0], v[1]]));

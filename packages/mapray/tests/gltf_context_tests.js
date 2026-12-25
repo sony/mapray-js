@@ -167,6 +167,49 @@ test( "loadBinary is stopped by the URL filter of a user-defined Resource", asyn
 } );
 
 
+describe( "glb chunks", () => {
+
+    /** 12 バイトヘッダの後に chunks を並べた glb。各 chunk は { type: 4 文字, bytes: 長さ 4 の倍数の Uint8Array } */
+    function buildGlb( chunks )
+    {
+        const length = 12 + chunks.reduce( ( sum, c ) => sum + 8 + c.bytes.length, 0 );
+        const glb = new ArrayBuffer( length );
+        const view = new DataView( glb );
+        view.setUint32( 0, 0x46546C67, true );  // "glTF"
+        view.setUint32( 4, 2, true );
+        view.setUint32( 8, length, true );
+        let offset = 12;
+        for ( const chunk of chunks ) {
+            view.setUint32( offset, chunk.bytes.length, true );
+            new Uint8Array( glb, offset + 4, 4 ).set( new TextEncoder().encode( chunk.type ) );
+            new Uint8Array( glb, offset + 8 ).set( chunk.bytes );
+            offset += 8 + chunk.bytes.length;
+        }
+        return glb;
+    }
+
+    const JSON_CHUNK = { type: "JSON", bytes: new TextEncoder().encode( '{"asset":{"version":"2.0"}}\x20' ) };  // 28 バイト
+    const BIN_CHUNK  = { type: "BIN\0", bytes: new Uint8Array( [ 1, 2, 3, 4, 5, 6, 7, 8 ] ) };
+    const UNKNOWN_CHUNK = { type: "XYZW", bytes: new Uint8Array( [ 9, 10, 11, 12 ] ) };
+
+    test( "the BIN chunk is buffer 0 and an unknown chunk after it is skipped", () => {
+        const ctx = new Context( buildGlb( [ JSON_CHUNK, BIN_CHUNK, UNKNOWN_CHUNK ] ) );
+
+        // ヘッダ検査の失敗はコンストラクタでは投げず _glb_error に残るので、ここで通ったことを確かめる
+        expect( ctx._glb_error ).toBeNull();
+        expect( Array.from( new Uint8Array( ctx.getBinary( 0 ) ) ) ).toEqual( [ 1, 2, 3, 4, 5, 6, 7, 8 ] );
+        expect( ctx.getBinary( 1 ) ).toBeUndefined();
+    } );
+
+    test( "an unknown chunk without a BIN chunk is not read as buffer 0", () => {
+        const ctx = new Context( buildGlb( [ JSON_CHUNK, UNKNOWN_CHUNK ] ) );
+
+        expect( ctx._glb_error ).toBeNull();
+        expect( ctx.getBinary( 0 ) ).toBeUndefined();
+    } );
+} );
+
+
 describe( "gltf.Texture source selection", () => {
     const ctx = ( textures, usable = () => true, extensionsRequired = [], reports = [] ) => ( {
         gjson: { textures, samplers: [], extensionsRequired },

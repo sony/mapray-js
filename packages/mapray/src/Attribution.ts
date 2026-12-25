@@ -105,6 +105,9 @@ class Attribution {
     private _logo_display?: Attribution.ReadonlyLogoDisplay;
 
 
+    /**
+     * @throws Error `logo_display.position` が {@link mapray.ContainerController.ContainerPosition} に無い値のとき
+     */
     constructor( display: string, link?: string, description?: string, logo?: string, logo_display?: Attribution.LogoDisplay )
     {
         this._display = display;
@@ -204,6 +207,8 @@ class Attribution {
 
     /**
      * 画面でのロゴの出し方を変更
+     *
+     * @throws Error `logo_display.position` が {@link mapray.ContainerController.ContainerPosition} に無い値のとき。出し方は変わらない
      */
     setLogoDisplay( logo_display?: Attribution.LogoDisplay )
     {
@@ -249,7 +254,17 @@ class Attribution {
     static createFromJson( json: Attribution.Json ) {
         // データから来た JSON は形が合わないことがある。文字列でない項目は無いものとする
         const { display, link, description, logo, logo_display } = ( json !== null && typeof json === "object" ? json : {} ) as Partial<Attribution.Json>;
-        return new Attribution( _stringOr( display, "" ), _stringOr( link ), _stringOr( description ), _stringOr( logo ), logo_display );
+        // データの誤りで読み込みを止めないよう、未定義の位置はここで捨てる (コンストラクタは例外にする)。
+        // 残りは名前で読む。スプレッドでは継承した項目や列挙できない項目を落とすため
+        let known_display: Attribution.LogoDisplay | undefined;
+        if ( logo_display && typeof logo_display === "object" ) {
+            const { position, height, margin, show_text } = logo_display;
+            known_display = { height, margin, show_text };
+            if ( position !== undefined && LOGO_POSITIONS.includes( position ) ) {
+                known_display.position = position;
+            }
+        }
+        return new Attribution( _stringOr( display, "" ), _stringOr( link ), _stringOr( description ), _stringOr( logo ), known_display );
     }
 
 }
@@ -293,7 +308,8 @@ export interface Json {
  * 画面でのロゴの出し方
  *
  * 値は出典を渡す側が決める。
- * 型の合わない項目は無視し、負の余白は 0 にする。
+ * `height` と `margin` の値は検査せず、渡された値をそのまま保持して画面に使う。
+ * position 以外の型の合わない項目は無視する。
  */
 export interface LogoDisplay {
 
@@ -301,13 +317,14 @@ export interface LogoDisplay {
      * ロゴを置く場所
      *
      * 省略すると出典欄に付け、出典欄の位置 ({@link mapray.AttributionController.setPosition}) に付いて動く。
+     * 未定義の値を指定すると、{@link Attribution} の生成と {@link Attribution.setLogoDisplay} は例外を投げる。
      */
     position?: ContainerController.ContainerPosition,
 
-    /** ロゴの高さ (px)。省略すると画像の本来の大きさ */
+    /** ロゴの高さ (px)。0 より大きい有限の値で指定する。省略すると画像の本来の大きさ */
     height?: number,
 
-    /** ロゴの周りの余白 (px、上・右・下・左)。省略すると 0 */
+    /** ロゴの周りの余白 (px、上・右・下・左)。0 以上の有限の 4 つの値で指定する。省略すると 0 */
     margin?: [ number, number, number, number ],
 
     /**
@@ -390,7 +407,7 @@ const LOGO_POSITIONS: readonly string[] = [ "top-left", "top-right", "bottom-lef
 
 /**
  * 渡した側が後から書き換えても、表示とハッシュが変わらないよう複製して凍結する。
- * データから来た値でも例外にならないよう、型の合わない項目は捨て、余白は 0 以上にそろえる
+ * position が未定義の値のときは例外にする。それ以外の型の合わない項目は捨てる。高さと余白の値は検査せず、そのまま保持する
  */
 function _copyLogoDisplay( logo_display?: Attribution.LogoDisplay ): Attribution.ReadonlyLogoDisplay | undefined
 {
@@ -399,14 +416,19 @@ function _copyLogoDisplay( logo_display?: Attribution.LogoDisplay ): Attribution
     }
     const { position, height, margin, show_text } = logo_display;
     const copy: Attribution.LogoDisplay = {};
-    if ( typeof position === "string" && LOGO_POSITIONS.includes( position ) ) {
+    // 未定義の位置は、状態を変える前にここで例外にする
+    if ( position !== undefined ) {
+        if ( !LOGO_POSITIONS.includes( position ) ) {
+            // 値は文字列にしない。null プロトタイプの値や toString が投げる値で、この例外が別の例外に置き換わるため
+            throw new Error( "invalid logo_display.position: expected one of " + LOGO_POSITIONS.join( ", " ) );
+        }
         copy.position = position;
     }
-    if ( typeof height === "number" && Number.isFinite( height ) && height > 0 ) {
+    if ( typeof height === "number" ) {
         copy.height = height;
     }
-    if ( Array.isArray( margin ) && margin.length === 4 && margin.every( value => typeof value === "number" && Number.isFinite( value ) ) ) {
-        copy.margin = Object.freeze( margin.map( value => Math.max( 0, value ) ) ) as [ number, number, number, number ];
+    if ( Array.isArray( margin ) && margin.every( value => typeof value === "number" ) ) {
+        copy.margin = Object.freeze( [ ...margin ] ) as [ number, number, number, number ];
     }
     if ( typeof show_text === "boolean" ) {
         copy.show_text = show_text;

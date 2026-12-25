@@ -156,6 +156,34 @@ describe( "a camera at rest", () => {
 } );
 
 
+describe( "the receiver generation", () => {
+
+    test( "advances when a LUT that receivers read is first drawn", () => {
+        const { lut } = createLUT( "high" );
+        update( lut, viewToGocs() );
+        expect( lut.receiver_generation ).toBeGreaterThan( 0 );
+    } );
+
+    test( "stays while nothing is redrawn", () => {
+        const { lut } = createLUT( "high" );
+        update( lut, viewToGocs() );
+        const first = lut.receiver_generation;
+        for ( let i = 0; i < FRAMES; ++i ) update( lut, viewToGocs() );
+        expect( lut.receiver_generation ).toBe( first );
+    } );
+
+    test( "advances when a scattering coefficient changes", () => {
+        const { lut, viewer } = createLUT( "high" );
+        update( lut, viewToGocs() );
+        const first = lut.receiver_generation;
+        // 散乱の係数を変えると、カメラも太陽も動かないまま透過率の LUT を焼き直す
+        viewer.atmosphere.parameters.g_kr *= 2;
+        update( lut, viewToGocs() );
+        expect( lut.receiver_generation ).toBeGreaterThan( first );
+    } );
+} );
+
+
 // 境界の両側 (しきい値の 0.9 倍と 1.1 倍) を通し、しきい値の位置そのものを固定する。
 const BELOW_THRESHOLD = 0.9;
 const BEYOND_THRESHOLD = 1.1;

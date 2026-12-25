@@ -63,6 +63,7 @@ export function postToMeshWorker( data, self_fields = {} )
     const done = new Promise( resolve => { resolve_message = resolve; } );
 
     const worker_self = {
+        location: globalThis.location,
         ...self_fields,
         addEventListener: ( type, fn ) => { ( listeners[type] ??= [] ).push( fn ); },
         postMessage: message => { resolve_message( message ); },

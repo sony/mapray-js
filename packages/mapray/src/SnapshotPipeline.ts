@@ -38,6 +38,9 @@ export interface Variant {
     /** 深度だけをコピーするか。コピー先は色のアタッチメントを持たず、{@link color_msaa} は使わない */
     depth_only?: boolean;
 
+    /** {@link depth_only} でマルチサンプルの深度をコピーするとき、サンプルの平均ではなく最も奥の値にするか */
+    depth_farthest?: boolean;
+
 }
 
 
@@ -58,13 +61,14 @@ const LAYOUTS = [
                               : BindGroupLayout.TextureKind.UNFILTERABLE_FLOAT_2D },
         depthEntry( depth_msaa ),
     ] ) ) ),
-    ...[ false, true ].map( depth_msaa => new BindGroupLayout( 0, [ depthEntry( depth_msaa ) ] ) ),
+    // 最後の 1 つはマルチサンプルの最も奥の値
+    ...[ false, true, true ].map( depth_msaa => new BindGroupLayout( 0, [ depthEntry( depth_msaa ) ] ) ),
 ];
 
 
 function indexOf( variant: Variant ): number
 {
-    if ( variant.depth_only ) return 4 + ( variant.depth_msaa ? 1 : 0 );
+    if ( variant.depth_only ) return !variant.depth_msaa ? 4 : variant.depth_farthest ? 6 : 5;
     return ( variant.color_msaa ? 2 : 0 ) + ( variant.depth_msaa ? 1 : 0 );
 }
 
@@ -96,7 +100,9 @@ function definesOf( variant: Variant ): { [name: string]: string }
     const defines: { [name: string]: string } = {};
     if ( !variant.depth_only && variant.color_msaa ) defines.MAPRAY_SCENE_COLOR_MSAA = "";
     if ( variant.depth_only ) defines.DEPTH_ONLY = "";
-    if ( variant.depth_only && variant.depth_msaa ) defines.DEPTH_MSAA_AVERAGE = "";
+    if ( variant.depth_only && variant.depth_msaa ) {
+        defines[variant.depth_farthest ? "DEPTH_MSAA_FARTHEST" : "DEPTH_MSAA_AVERAGE"] = "";
+    }
     return defines;
 }
 
@@ -143,7 +149,7 @@ export function optionFor( pass:    RenderPass,
 
 /** {@link indexOf} のインデックスごとのバリアント */
 const VARIANTS = new VariantTable<Variant>( index => index >= 4
-    ? { color_msaa: false, depth_msaa: ( index & 1 ) !== 0, depth_only: true }
+    ? { color_msaa: false, depth_msaa: index > 4, depth_only: true, depth_farthest: index === 6 }
     : { color_msaa: ( index & 2 ) !== 0, depth_msaa: ( index & 1 ) !== 0 } );
 
 

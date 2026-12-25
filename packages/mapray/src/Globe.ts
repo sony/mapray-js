@@ -260,13 +260,11 @@ class Globe {
     {
         if ( !dst ) dst = GeoMath.createVector2();
 
-        const lon = point.longitude;
-        const lat = point.latitude;
-
         // 正規化緯経度 (Degrees)
-        const _lon = lon + 180 * Math.floor( (90 - lat) / 360 + Math.floor( (90 + lat) / 360 ) );
-        const nlat = 90 - Math.abs( 90 - lat + 360 * Math.floor( (90 + lat) / 360 ) );  // 正規化緯度 [-90,90]
-        const nlon = _lon - 360 - 360 * Math.floor( (_lon - 180) / 360 );               // 正規化緯度 [-180,180)
+        const lonlat = GeoMath.normalizeLatitude( point.longitude, point.latitude, TILE_POS_LONLAT_BUF );
+        const _lon = lonlat[0];
+        const nlat = lonlat[1];                                            // 正規化緯度 [-90,90]
+        const nlon = _lon - 360 - 360 * Math.floor( (_lon - 180) / 360 );  // 正規化経度 [-180,180)
 
         // 単位球メルカトル座標
         const mx = nlon * GeoMath.DEGREE;
@@ -3722,6 +3720,8 @@ const VECTOR3_BUF: Quad<Vector3> = [
 const GEO_POINT_BUF: GeoPoint = new GeoPoint();
 
 const ZERO_HEIGHTS: Quad<number> = [0, 0, 0, 0];
+
+const TILE_POS_LONLAT_BUF = GeoMath.createVector2();
 
 /**
  * Quad タイプ

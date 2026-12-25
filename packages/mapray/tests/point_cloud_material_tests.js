@@ -189,19 +189,6 @@ test( "the RID pass never binds the atmosphere uniforms", () => {
 } );
 
 
-// WebGPU のパイプラインは作成時に頂点レイアウトと uniform ブロックの配置が決まる。
-// 実行時の追加を要求する API は例外を投げる。
-test( "parameters cannot be added at run time on WebGPU", () => {
-    const { viewer } = createViewer( { backend: "webgpu" } );
-    const material = new PointCloudMaterial( viewer, {} );
-
-    expect( () => material.registerUniform( { name: "u_extra", type: "float", value: 1.0 } ) )
-        .toThrow( /registerUniform is not available on the WebGPU backend/ );
-    expect( () => material.registerVertexAttribute( { name: "a_extra", type: "vec3" } ) )
-        .toThrow( /registerVertexAttribute is not available on the WebGPU backend/ );
-} );
-
-
 // WebGPU のマテリアルは GL のテクスチャユニットを持たない。アプリが内蔵のマテリアルにテクスチャを渡すと、上と同じ例外にする
 test( "textures cannot be bound by the application on WebGPU", () => {
     const { viewer } = createViewer( { backend: "webgpu" } );
@@ -224,24 +211,6 @@ test( "textures are bound by the application on WebGL2", () => {
 
     const bound = stub.calls.filter( c => c.name === "bindTexture" ).map( c => c.args );
     expect( bound ).toEqual( [ [ stub.gl.TEXTURE_2D, texture_2d ], [ stub.gl.TEXTURE_3D, texture_3d ] ] );
-} );
-
-
-// 実行時に追加した uniform と頂点属性はマテリアル自身の GLSL プログラムでだけ使える。
-// WebGL2 ではディスクリプタを返さず、WebGL を直接呼ぶ描画に切り替える。
-test( "a material with registerUniform returns no descriptor", () => {
-    const { viewer } = createViewer();
-    const material = new PointCloudMaterial( viewer, {} );
-    const stage = createStage( viewer );
-    const pass = {}, render_state = {};
-
-    // 登録が無ければディスクリプタを返す。これを確かめないと下の期待値は何も証明しない
-    material.updatePointCloudMaterial( stage, createBox() );
-    expect( material.pipelineOption( pass, render_state ) ).not.toBeNull();
-
-    material.registerUniform( { name: "u_extra", type: "float", value: 1.0 } );
-    material.updatePointCloudMaterial( stage, createBox() );
-    expect( material.pipelineOption( pass, render_state ) ).toBeNull();
 } );
 
 
@@ -333,7 +302,7 @@ test.each( [
  * アプリが継承したマテリアルの形
  *
  * 箱 1 個の内側の点を描かず (`getVisibility` の上書き)、SCENE では範囲の点に色を混ぜる。
- * uniform は `registerUniform` を使わず、`setDebugBoundsParameter` の中で名前で送る。
+ * uniform は `setDebugBoundsParameter` の中で名前で送る。
  */
 class AppPointCloudMaterial extends PointCloudMaterial {
 

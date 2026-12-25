@@ -3,6 +3,7 @@ import RenderStage from "./RenderStage";
 import Scene from "./Scene";
 import Entity from "./Entity";
 import Type from "./animation/Type";
+import EasyBindingBlock from "./animation/EasyBindingBlock";
 import AbstractLineEntity from "./AbstractLineEntity";
 import LineMaterial from "./LineMaterial";
 
@@ -13,11 +14,15 @@ import LineMaterial from "./LineMaterial";
  *
  * @animationBinding
  *
- * | Name        | Type                      |
- * | ----------- | ------------------------- |
- * | width       | number                    |
- * | color       | vector3                   |
- * | opacity     | number                    |
+ * | Name             | Type                      |
+ * | ---------------- | ------------------------- |
+ * | width            | number                    |
+ * | color            | vector3                   |
+ * | opacity          | number                    |
+ * | dash_gap_color   | vector3                   |
+ * | dash_gap_opacity | number                    |
+ * | outline_color    | vector3                   |
+ * | outline_width    | number                    |
  *
  */
 class MarkerLineEntity extends AbstractLineEntity {
@@ -48,7 +53,7 @@ class MarkerLineEntity extends AbstractLineEntity {
      */
     private _setupAnimationBindingBlock()
     {
-        const block = this.animation;  // 実体は EasyBindingBlock
+        const block = this._animation as EasyBindingBlock;
 
         const number  = Type.find( "number"  );
         const vector3 = Type.find( "vector3" );
@@ -72,6 +77,34 @@ class MarkerLineEntity extends AbstractLineEntity {
         //   不透明度
         block.addEntry( "opacity", [number], null, (value: number) => {
             this.setOpacity( value );
+        } );
+
+        // パラメータ名: dash_gap_color
+        // パラメータ型: vector3
+        //   破線の隙間の色
+        block.addEntry( "dash_gap_color", [vector3], null, (value: Vector3) => {
+            this.setDashGapColor( value );
+        } );
+
+        // パラメータ名: dash_gap_opacity
+        // パラメータ型: number
+        //   破線の隙間の不透明度
+        block.addEntry( "dash_gap_opacity", [number], null, (value: number) => {
+            this.setDashGapOpacity( value );
+        } );
+
+        // パラメータ名: outline_color
+        // パラメータ型: vector3
+        //   縁取りの色
+        block.addEntry( "outline_color", [vector3], null, (value: Vector3) => {
+            this.setOutlineColor( value );
+        } );
+
+        // パラメータ名: outline_width
+        // パラメータ型: number
+        //   縁取りの幅
+        block.addEntry( "outline_width", [number], null, (value: number) => {
+            this.setOutlineWidth( value );
         } );
     }
 
@@ -120,8 +153,9 @@ class MarkerLineEntity extends AbstractLineEntity {
     /**
      * 指定された頂点座標を変更する
      * @experimental
-     * @param index 変更対象の頂点Index
+     * @param index 変更対象の頂点の index。負の値は末尾から数える(-1 が最後の頂点)
      * @param point 変更後の座標
+     * @throws Error index が範囲外のとき
      */
     replacePointAt( index: number, point: Vector3 ) {
         // 負の値は後ろから数える
@@ -154,6 +188,13 @@ class MarkerLineEntity extends AbstractLineEntity {
         if ( json.line_width !== undefined ) this.setLineWidth( json.line_width );
         if ( json.color      !== undefined ) this.setColor( json.color );
         if ( json.opacity    !== undefined ) this.setOpacity( json.opacity );
+    }
+
+
+    /** @internal */
+    protected override supportsLineStyles(): boolean
+    {
+        return true;
     }
 
 

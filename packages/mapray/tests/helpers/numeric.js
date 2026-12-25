@@ -24,6 +24,13 @@ export const DIGITS_DEGREES_FROM_RADIANS = 9;
 export const DIGITS_ACCUMULATED_RATIO = 12;
 
 /**
+ * キーフレームの間を線形補間した値
+ *
+ * 値は数百以下で、比率の 1 回の除算と積和の丸め誤差（約 1e-13）しか入らない。
+ */
+export const DIGITS_LINEAR_INTERPOLATION = 9;
+
+/**
  * 地球半径に角度[rad]を掛けて求めた地表の長さ[m]
  *
  * 値は地球半径 (約 6.4e6 m) 程度なので倍精度の刻みは約 1e-9 m。数十回の積算で積み上がっても µm より十分細かい。
@@ -40,6 +47,16 @@ export const DIGITS_QUANTIZED_LENGTH = 9;
 
 /** uint8 を [0, 1] に正規化した値 */
 export const DIGITS_UNORM8 = 9;
+
+/**
+ * float16 に丸めた 2 未満の値
+ *
+ * 仮数は 10 bit なので相対誤差は 2^-11 以下、2 未満の値の絶対誤差は 1e-3 未満。2 桁 (差 5e-3 未満) で一致とみなす。
+ */
+export const DIGITS_FLOAT16 = 2;
+
+/** [-1, 1) を u8 に量子化した SH の係数 (刻み 1/128、丸めの誤差は 1/256 ≈ 3.9e-3 以下) */
+export const DIGITS_SH_UNORM8 = 2;
 
 /**
  * GOCS の 2 点の距離の差[m]
@@ -84,3 +101,31 @@ export const DIGITS_LUMINOUS_FLUX = 10;
  * 補間は数回の乗算と加算なので、丸め誤差は 1e-14 程度。補間の比率を取り違えたずれ (値の 1 割程度) と明確に区別できる。
  */
 export const DIGITS_INTERPOLATED_VALUE = 9;
+
+/**
+ * 三角関数と逆三角関数を数回通して求めた経度・緯度[度]
+ *
+ * 値は 360 以下なので倍精度の刻みは約 6e-14 度。数十回の演算で積み上がっても 1e-10 度より十分細かい。
+ */
+export const DIGITS_COMPUTED_DEGREES = 9;
+
+/**
+ * 単位ベクトルどうしの内積と、そこから求めた角度[rad]
+ *
+ * 成分は絶対値 1 以下で、数回の三角関数と積和の丸め誤差（約 1e-15）しか入らない。
+ */
+export const DIGITS_UNIT_VECTOR = 12;
+
+/**
+ * splat のソートの鍵 (0〜2^24 − 1) を倍精度で求めた値
+ *
+ * 射影の行列から near/far を戻す丸めで鍵は 1e-8 程度ずれる。鍵を 1 つ取り違えたずれと明確に区別できる。
+ */
+export const DIGITS_SPLAT_SORT_KEY = 3;
+
+/**
+ * float32 の頂点属性に入れた [0, 1] の割合
+ *
+ * float32 の仮数は 23 bit なので、1 以下の値の丸め誤差は 6e-8 以下。6 桁 (差 5e-7 未満) で一致とみなす。
+ */
+export const DIGITS_FLOAT32_RATIO = 6;

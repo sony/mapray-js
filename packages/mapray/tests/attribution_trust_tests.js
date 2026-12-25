@@ -254,14 +254,16 @@ describe( "Attribution.logo_display from data", () => {
         expect( attribution.logo_display ).toEqual( {} );
     } );
 
-    test( "ignores a margin that is not four finite numbers and a height that is not positive", () => {
-        expect( Attribution.createFromJson( { display: "P", logo_display: { margin: [ 1, 2, 3 ], height: 0 } } ).logo_display ).toEqual( {} );
-        expect( Attribution.createFromJson( { display: "P", logo_display: { margin: [ 1, 2, 3, NaN ], height: -5 } } ).logo_display ).toEqual( {} );
+    test.each( [
+        [ "a margin of length 3 and a zero height", { margin: [ 1, 2, 3 ], height: 0 } ],
+        [ "negative values and NaN", { margin: [ -9999, 2, -1, NaN ], height: -5 } ],
+    ] )( "keeps a height and a margin as given for %s", ( _label, logo_display ) => {
+        expect( Attribution.createFromJson( { display: "P", logo_display } ).logo_display ).toEqual( logo_display );
     } );
 
-    test( "raises a negative margin to zero", () => {
-        expect( Attribution.createFromJson( { display: "P", logo_display: { margin: [ -9999, 2, -1, 4 ] } } ).logo_display )
-            .toEqual( { margin: [ 0, 2, 0, 4 ] } );
+    test( "ignores a margin that has a non-number entry", () => {
+        expect( Attribution.createFromJson( { display: "P", logo_display: { margin: [ { toString: null }, 0, 0, 0 ] } } ).logo_display )
+            .toEqual( {} );
     } );
 
     test( "returns a frozen logo_display so that it cannot change behind the hash", () => {

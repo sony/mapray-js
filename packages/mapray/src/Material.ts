@@ -101,9 +101,6 @@ class Material {
         this._vertex_attribs   = shader_unit?.vertex_attribs ?? [];
         this._uniform_location = shader_unit?.uniform_location ?? {};
         this._shader_units     = shader_unit ? { DEFAULT_KEY: shader_unit } : {};
-        this.parameters = new Map<string, Material.Parameter>();
-        // シェーダ頂点属性名 → メッシュ側のバインドキー。ドローコールごとの Map 全走査を避けるためのキャッシュ
-        this._attrib_bind_names = new Map<string, string>();
     }
 
 
@@ -169,7 +166,6 @@ class Material {
             gl.deleteProgram( shader_unit.program );
         }
         const unit = this._build_shaders( vs_code, fs_code );
-        Material.applyUniformAliases( unit.uniform_location, this.parameters );
         this._shader_units[key] = unit;
     }
 
@@ -1047,10 +1043,6 @@ class Material {
     /**
      * uniform location 取得
      *
-     * 別名 (alias_name) は登録時に {@link Material.applyUniformAliases} で
-     * ロケーション辞書へ展開済みのため、辞書検索 1 回で解決できる
-     * (毎フレーム全 uniform が通るホットパスで Map.get や instanceof を実行しない)。
-     *
      * @param name  uniform 名
      */
     private _getUniformLocation( name: string )
@@ -1090,10 +1082,7 @@ class Material {
         for ( let i = 0; i < num_attribs; ++i ) {
             const mtl_attrib  = mtl_attribs[i];
 
-            // 事前構築した逆引きを使う (parameters 全走査は hot path に載せない)
-            const attrib_name = this._attrib_bind_names.get( mtl_attrib.name ) ?? mtl_attrib.name;
-
-            const mesh_attrib = mesh_attribs[attrib_name];
+            const mesh_attrib = mesh_attribs[mtl_attrib.name];
             const location    = mtl_attrib.location;
 
             if ( mesh_attrib !== undefined ) {
@@ -1285,44 +1274,6 @@ class Material {
 
 
     /**
-     * 点群のマテリアルの継承に使う ({@link mapray.PointCloudMaterial})。
-     * @experimental
-     */
-    public registerVertexAttribute( option: Material.VertexAttributeOption ): void
-    {
-        this._assertRuntimeParameterAvailable( "registerVertexAttribute" );
-        this.parameters.set( option.alias_name ?? option.name, new Material.VertexAttribute( option ));
-        this._attrib_bind_names = Material.buildAttribBindNameMap( this.parameters );
-    }
-
-    /**
-     * Uniformパラメータを登録します
-     *
-     * 点群のマテリアルの継承に使う ({@link mapray.PointCloudMaterial})。
-     * @experimental
-     */
-    public registerUniform( option: Material.UniformOption ): void
-    {
-        this._assertRuntimeParameterAvailable( "registerUniform" );
-        this.parameters.set( option.alias_name ?? option.name, new Material.Uniform( option ));
-        // 別名を全シェーダのロケーション辞書へ展開する (setXxx のホットパスで解決しない)
-        for ( const unit of Object.values( this._shader_units ) ) {
-            Material.applyUniformAliases( unit.uniform_location, this.parameters );
-        }
-    }
-
-    /**
-     * 実行時にパラメータを足せるか確かめる
-     *
-     * WebGPU のパイプラインは頂点レイアウトと uniform ブロックの並びを生成時に固定するので、実行時に足せない。
-     */
-    private _assertRuntimeParameterAvailable( what: string ): void
-    {
-        this.glenv.assertWebGL2Only( what, "A pipeline fixes its vertex layout and uniform block when it is created." );
-    }
-
-
-    /**
      * GL のテクスチャユニットへ直接バインドできるか確かめる
      *
      * WebGPU のテクスチャはバインドグループで渡すので、ユニットが無い。
@@ -1331,21 +1282,6 @@ class Material {
     {
         this.glenv.assertWebGL2Only( what, "A pipeline takes its textures from a bind group and has no texture units." );
     }
-
-    /**
-     * Uniformパラメータの値を更新します
-     *
-     * 点群のマテリアルの継承に使う ({@link mapray.PointCloudMaterial})。
-     * @experimental
-     */
-    public setUniformValue( name: string, value: any ): void {
-        const parameter = this.parameters.get( name );
-        if ( !(parameter instanceof Material.Uniform) ) {
-            throw new Error( "unsupported value: " + name );
-        }
-        parameter.value = value;
-    }
-
 
     /**
      * 点群のマテリアルの継承に使う ({@link mapray.PointCloudMaterial})。
@@ -1378,17 +1314,6 @@ class Material {
 
     private _vertex_attribs:        VertexAttributeEntry[];
     private _uniform_location:      UniformLocationDict;
-
-    /**
-     * 点群のマテリアルの継承に使う ({@link mapray.PointCloudMaterial})。
-     * @experimental
-     */
-    protected readonly parameters: Map<string, Material.Parameter>;
-
-    /**
-     * shader 頂点属性名 → メッシュ側の bind キー
-     */
-    private _attrib_bind_names: Map<string, string>;
 
 }
 
@@ -1517,151 +1442,11 @@ const DEFAULT_KEY: string = "DEFAULT";
 namespace Material {
 
 
-/**
- * 点群のマテリアルの継承に使う ({@link mapray.PointCloudMaterial})。
- * @experimental
- */
-export type UniformType = "float" | "int" | "vec3" | "ivec3";
-
-/**
- * 点群のマテリアルの継承に使う ({@link mapray.PointCloudMaterial})。
- * @experimental
- */
-export type AttributeType = "float" | "vec3" | "vec4";
-
-
 /** {@link Material.endRecording} のキー。テクスチャはユニット番号、uniform バッファはエントリの名前 @internal */
 export type RecordedKey = number | string;
 
 /** {@link Material.endRecording} が返すリソース @internal */
 export type RecordedResource = GpuTexture | UniformBuffer;
-
-
-/**
- * parameters から shader attrib 名 → bind キーの逆引きを構築する
- *
- * {@link Material.bindVertexAttribs} の毎 draw 全走査を避けるために使う。
- * @internal
- */
-export function buildAttribBindNameMap( parameters: Map<string, Parameter> ): Map<string, string>
-{
-    const map = new Map<string, string>();
-
-    for ( const [key, value] of parameters ) {
-        if ( value instanceof Material.VertexAttribute ) {
-            map.set( value.name, key );
-        }
-    }
-
-    return map;
-}
-
-
-/**
- * uniform の別名 (alias_name) をロケーション辞書へ焼き込む
- *
- * 別名は登録時に確定するので、{@link Material._getUniformLocation} で
- * 毎回引き直す必要はない。別名のキーへ実 uniform 名のロケーションを写して
- * おけば、setXxx 側は辞書 1 回引きになる。
- * @internal
- */
-export function applyUniformAliases( uniform_location: UniformLocationDict,
-                                     parameters: Map<string, Parameter> ): void
-{
-    for ( const [key, value] of parameters ) {
-        if ( value instanceof Material.Uniform && key !== value.name ) {
-            // 配列の uniform は辞書に "name[0]" "name[1]" … でしか入らないので、実名で見つからなければ
-            // 先頭要素を写し、残りの要素も別名側 "key[i]" へ写す
-            uniform_location[key] = uniform_location[value.name] ?? uniform_location[`${value.name}[0]`];
-            const prefix = `${value.name}[`;
-            for ( const name of Object.keys( uniform_location ) ) {
-                if ( name.startsWith( prefix ) ) {
-                    uniform_location[key + name.slice( value.name.length )] = uniform_location[name];
-                }
-            }
-        }
-    }
-}
-
-
-/**
- * 点群のマテリアルの継承に使う ({@link mapray.PointCloudMaterial})。
- * @experimental
- */
-export class Parameter {
-    constructor() {
-    }
-}
-
-
-/**
- * 点群のマテリアルの継承に使う ({@link mapray.PointCloudMaterial})。
- * @experimental
- */
-export interface UniformOption {
-    /**
-     * シェーダーに定義されている uniform 名
-     */
-    name: string;
-    /**
-     * 設定時に使用する uniform 名
-     */
-    alias_name?: string;
-    type: UniformType;
-    initialValue: any;
-}
-
-
-/**
- * 点群のマテリアルの継承に使う ({@link mapray.PointCloudMaterial})。
- * @experimental
- */
-export class Uniform extends Parameter {
-    name: string;
-    type: UniformType;
-    value: any;
-
-    constructor( option: UniformOption ) {
-        super();
-        this.name = option.name;
-        this.value = option.initialValue;
-        this.type = option.type;
-    }
-}
-
-
-/**
- * 点群のマテリアルの継承に使う ({@link mapray.PointCloudMaterial})。
- * @experimental
- */
-export interface VertexAttributeOption {
-    /**
-     * シェーダーに定義されている attribute 名
-     */
-    name: string;
-    /**
-     * 設定時に使用する attribute 名
-     */
-    alias_name?: string;
-    type: AttributeType;
-}
-
-
-/**
- * 点群のマテリアルの継承に使う ({@link mapray.PointCloudMaterial})。
- * @experimental
- */
-export class VertexAttribute extends Parameter {
-    name: string;
-    type: AttributeType;
-
-    constructor( option: VertexAttributeOption ) {
-        super();
-        this.name = option.name;
-        this.type = option.type;
-    }
-}
-
 
 
 /**

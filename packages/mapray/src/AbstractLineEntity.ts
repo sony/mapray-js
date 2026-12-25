@@ -15,16 +15,57 @@ import QAreaManager from "./QAreaManager";
 import RenderStage from "./RenderStage";
 import DemSampler, { DemSamplerProvider } from "./DemSampler";
 import { cfa_assert } from "./util/assertion";
+import { describeValue, LogCode, LogLevel } from "./MaprayError";
+import { subdivideLine, normalizeLatitudes, wrapLongitudeDifference, type SubdividedLine, type ArcLift } from "./LineSubdivision";
+import { isValidDash, isDashedPattern, normalizeDash, dashEnds, dashCycle, type DashProperties } from "./LineDash";
+import { normalizeLineOutline, LINE_PASS_BAND, LINE_PASS_CORE, type LineOutlineProperties } from "./LineOutline";
 
+
+/**
+ * 頂点の間に足す点の間隔 (Radians)
+ */
+const GRANULARITY = 1 * GeoMath.DEGREE;
+
+const ARC_HEIGHT_RATIO_FEATURE = "AbstractLineEntity.setArcHeightRatio()";
+const ARC_HEIGHT_RATIO_SUBJECT = "the arc height ratio";
+const CLAMP_ARC_HEIGHT_RATIO_SUBJECT = "the arc height ratio of a CLAMP line";
+const DASH_FEATURE = "AbstractLineEntity.setDash()";
+const DASH_SUBJECT = "the dash pattern";
+const OUTLINE_WIDTH_FEATURE = "AbstractLineEntity.setOutlineWidth()";
+const OUTLINE_WIDTH_SUBJECT = "the outline width";
+const START_ARROW_FEATURE = "AbstractLineEntity.setStartArrow()";
+const START_ARROW_SUBJECT = "the start arrow";
+const END_ARROW_FEATURE = "AbstractLineEntity.setEndArrow()";
+const END_ARROW_SUBJECT = "the end arrow";
+const UNSUPPORTED_ARROW_MESSAGE = " is true, but only lines with AltitudeMode.CLAMP and Entity.RenderType.BAKE can draw arrows; drawn without the arrow";
+
+
+/**
+ * 2 つの色が同じか。null は null どうしだけを同じとみなす
+ */
+function sameColor( a: Readonly<Vector3> | null, b: Readonly<Vector3> | null ): boolean
+{
+    return a === null || b === null ? a === b : GeoMath.equals3( a, b );
+}
+
+
+/**
+ * 縁取りの帯と芯を分けて描くパスのプロパティ
+ *
+ * 基本のプロパティを prototype に持つので、基本のプロパティを書き換えると同じフレームで読める。
+ */
+function createPassProperties( properties: object, line_pass: number ): object
+{
+    const pass_properties = Object.create( properties ) as { line_pass?: number };
+    pass_properties.line_pass = line_pass;
+    return pass_properties;
+}
 
 
 /**
  * 線エンティティ
  *
  * {@link mapray.MarkerLineEntity} と {@link mapray.PathEntity} の共通機能を提供するクラスである。
- *
- * 高度モードが {@link mapray.AltitudeMode.CLAMP | CLAMP} のとき、線エンティティは
- * 頂点の間をメルカトル図法の地図上の直線で結び、経度の差が 180° 以下の側を通る。経度の差がちょうど 180° のときは東へ向かう。
  */
 abstract class AbstractLineEntity extends Entity {
 
@@ -52,6 +93,26 @@ abstract class AbstractLineEntity extends Entity {
     protected _start_arrow: boolean;
     protected _end_arrow: boolean;
 
+    private _arc_type: Entity.ArcType;
+
+    private _arc_height_ratio: number;
+
+    private _dash: number[];
+
+    private _dash_gap_color: Vector3 | null;
+
+    private _dash_gap_opacity: number;
+
+    private _dash_properties?: DashProperties;
+
+    private _outline_width: number;
+
+    private _outline_color: Vector3;
+
+    private _line_outline?: LineOutlineProperties;
+
+    private _line_outline_valid: boolean;
+
 
     /**
      * @param scene        所属可能シーン
@@ -71,6 +132,14 @@ abstract class AbstractLineEntity extends Entity {
         this._extrude = 0.0;
         this._start_arrow = false;
         this._end_arrow = false;
+        this._arc_type = Entity.ArcType.STRAIGHT;
+        this._arc_height_ratio = 0;
+        this._dash = [];
+        this._dash_gap_color = null;
+        this._dash_gap_opacity = 1;
+        this._outline_width = 0;
+        this._outline_color = GeoMath.createVector3( [ 0, 0, 0 ] );
+        this._line_outline_valid = false;
     }
 
     /** @internal */
@@ -115,9 +184,11 @@ abstract class AbstractLineEntity extends Entity {
 
     setExtrudedHeight( extrude: number )
     {
-        this._extrude = extrude;
-        this._producer.onChangePoints();
-        this._producer.onChangeProperty();
+        if ( !Object.is( this._extrude, extrude ) ) {
+            this._extrude = extrude;
+            this._producer.onChangePoints();
+            this._producer.onChangeProperty();
+        }
     }
 
     getExtrudedHeight()
@@ -136,8 +207,10 @@ abstract class AbstractLineEntity extends Entity {
 
     override setBakeTarget( bake_target: Entity.BakeTarget ): void
     {
-        this._bake_target = bake_target;
-        this._producer.onChangeProperty();
+        if ( this._bake_target !== bake_target ) {
+            this._bake_target = bake_target;
+            this._producer.onChangeProperty();
+        }
     }
 
     get start_arrow():boolean { return this._start_arrow; }
@@ -147,23 +220,31 @@ abstract class AbstractLineEntity extends Entity {
     /**
      * 始点に矢印を付けるかを設定。
      *
+     * 矢印は高度モードが {@link mapray.AltitudeMode.CLAMP | CLAMP} で描画方法が {@link mapray.Entity.RenderType.BAKE | BAKE} の線にだけ描く。
+     *
      * @param arrow  矢印を付けるとき true
      */
     setStartArrow( arrow: boolean ): void
     {
-        this._start_arrow = arrow;
-        this._producer.onChangeProperty();
+        if ( this._start_arrow !== arrow ) {
+            this._start_arrow = arrow;
+            this._producer.onChangeProperty();
+        }
     }
 
     /**
      * 終点に矢印を付けるかを設定。
      *
+     * 矢印は高度モードが {@link mapray.AltitudeMode.CLAMP | CLAMP} で描画方法が {@link mapray.Entity.RenderType.BAKE | BAKE} の線にだけ描く。
+     *
      * @param arrow  矢印を付けるとき true
      */
     setEndArrow( arrow: boolean ): void
     {
-        this._end_arrow = arrow;
-        this._producer.onChangeProperty();
+        if ( this._end_arrow !== arrow ) {
+            this._end_arrow = arrow;
+            this._producer.onChangeProperty();
+        }
     }
 
 
@@ -194,7 +275,7 @@ abstract class AbstractLineEntity extends Entity {
      */
     setLineWidth( width: number )
     {
-        if ( this._width !== width ) {
+        if ( !Object.is( this._width, width ) ) {
             this._width = width;
             this._producer.onChangeProperty();
         }
@@ -218,10 +299,7 @@ abstract class AbstractLineEntity extends Entity {
      */
     setColor( color: Vector3 )
     {
-        if ( this._color[0] !== color[0] ||
-             this._color[1] !== color[1] ||
-             this._color[2] !== color[2] ) {
-            // 位置が変更された
+        if ( !sameColor( this._color, color ) ) {
             GeoMath.copyVector3( color, this._color );
             this._producer.onChangeProperty();
         }
@@ -235,9 +313,392 @@ abstract class AbstractLineEntity extends Entity {
      */
     setOpacity( opacity: number )
     {
-        if ( this._opacity !== opacity ) {
+        if ( !Object.is( this._opacity, opacity ) ) {
             this._opacity = opacity;
             this._producer.onChangeProperty();
+        }
+    }
+
+
+    /**
+     * 頂点の間を結ぶ線の種類
+     *
+     * @see {@link AbstractLineEntity.setArcType}
+     * @readonly
+     */
+    get arc_type(): Entity.ArcType
+    {
+        return this._arc_type;
+    }
+
+
+    /**
+     * 頂点の間を結ぶ線の種類を設定する。
+     *
+     * 各値の意味は {@link mapray.Entity.ArcType} を参照。
+     *
+     * @remarks
+     * 曲線は折れ線で近似して描く。近似の細かさや方法は将来のバージョンで変わることがあり、そのときは描画結果も変わりうる。
+     *
+     * @see {@link AbstractLineEntity.setArcHeightRatio}
+     *
+     * @param value  線の種類。{@link mapray.Entity.ArcType} の値
+     *
+     * @throws RangeError  `value` が {@link mapray.Entity.ArcType} の値でない場合 (線の種類は変わらない)
+     *
+     * @defaultValue {@link mapray.Entity.ArcType.STRAIGHT | STRAIGHT}
+     */
+    setArcType( value: Entity.ArcType ): void
+    {
+        if ( !(Object.values( Entity.ArcType ) as unknown[]).includes( value ) ) {
+            throw new RangeError( "arc_type must be an ArcType: " + describeValue( value ) );
+        }
+        if ( this._arc_type !== value ) {
+            this._arc_type = value;
+            this._producer.onChangePoints();
+            // CLAMP の矢印の長さの比は線の全長から求めるので、全長が変わったことを伝える
+            this._producer.onChangeProperty();
+        }
+    }
+
+
+    /**
+     * 頂点の間の線を弧の形に持ち上げる量の倍率 (0 以上)
+     *
+     * @see {@link AbstractLineEntity.setArcHeightRatio}
+     * @readonly
+     */
+    get arc_height_ratio(): number
+    {
+        return this._arc_height_ratio;
+    }
+
+
+    /**
+     * 頂点の間の線を弧の形に持ち上げる量の倍率を設定する。
+     *
+     * 隣り合う頂点の間 (区間) ごとに、{@link AbstractLineEntity.arc_type | arc_type} の線を弧の形に持ち上げる。
+     * value は区間の長さに対する倍率で、区間の中央が区間の長さ × value / 2 だけ持ち上がる。
+     *
+     * - 高度モードが {@link mapray.AltitudeMode.RELATIVE | RELATIVE} のときは、両端の頂点を地表からの高さに置き、その 2 点を結ぶ線を持ち上げる。弧の途中の高さは真下の地表に沿わない。
+     * - 高度モードが {@link mapray.AltitudeMode.CLAMP | CLAMP} のときは持ち上げない。
+     *
+     * @remarks
+     * 弧は折れ線で近似して描く。近似の細かさや方法は将来のバージョンで変わることがあり、そのときは描画結果も変わりうる。
+     *
+     * @param value  持ち上げる量の倍率。0 以上
+     *
+     * @defaultValue 0
+     */
+    setArcHeightRatio( value: number ): void
+    {
+        const prev = this._arc_height_ratio;
+        if ( Object.is( prev, value ) ) {
+            return;
+        }
+        this._arc_height_ratio = value;
+        // CLAMP の線は持ち上げないので、作り直すのは持ち上げを無視したことのログが変わりうるときだけ
+        if ( this.altitude_mode !== AltitudeMode.CLAMP || ( prev > 0 ) !== ( value > 0 ) ) {
+            this._producer.onChangePoints();
+        }
+    }
+
+
+    /**
+     * 破線の模様
+     *
+     * {@link AbstractLineEntity.setDash | setDash} で設定した配列。
+     *
+     * @see {@link AbstractLineEntity.setDash}
+     * @readonly
+     */
+    get dash(): readonly number[]
+    {
+        return this._dash;
+    }
+
+
+    /**
+     * 破線の模様を設定する。
+     *
+     * 模様は、描く長さと隙間の長さを交互に並べた配列で表す。
+     * 例えば [ 12, 3, 2, 3 ] は、12 描いて 3 空け、2 描いて 3 空けることを繰り返す。
+     * 奇数個の配列は 2 回繰り返して偶数個にする。空の配列は実線である。
+     *
+     * 要素は 16 個まで。描けない配列は実線で描く。
+     *
+     * ピックでは隙間も線の一部として扱う。
+     *
+     * @see {@link AbstractLineEntity.setDashGapColor}
+     *
+     * @param array  描く長さと隙間の長さを交互に並べた配列
+     *
+     * @defaultValue []
+     */
+    setDash( array: readonly number[] ): void
+    {
+        const prev = this._dash;
+        if ( prev.length === array.length && prev.every( ( v, i ) => Object.is( v, array[i] ) ) ) {
+            return;
+        }
+        const dash = Array.from( array );
+        this._dash = dash;
+        this._dash_properties = undefined;
+        if ( isDashedPattern( prev ) !== isDashedPattern( dash ) || isValidDash( prev ) !== isValidDash( dash ) ) {
+            // 破線の頂点属性を足す・除くため、また描けない配列のログの印を描画時に付ける・消すために、メッシュを作り直す
+            this._producer.onChangePoints();
+        }
+        this._producer.onChangeProperty();
+    }
+
+
+    /**
+     * 破線の隙間の色
+     *
+     * @see {@link AbstractLineEntity.setDashGapColor}
+     * @readonly
+     */
+    get dash_gap_color(): Readonly<Vector3> | null
+    {
+        return this._dash_gap_color;
+    }
+
+
+    /**
+     * 破線の隙間を塗る色を設定する。
+     *
+     * null のときは隙間を描かない。ただし縁取りがあるときは、隙間は縁取りの色で塗る。
+     *
+     * @see {@link AbstractLineEntity.setDashGapOpacity}
+     *
+     * @param color  隙間の色、または null
+     *
+     * @defaultValue null
+     */
+    setDashGapColor( color: Vector3 | null ): void
+    {
+        if ( sameColor( this._dash_gap_color, color ) ) {
+            return;
+        }
+        this._dash_gap_color = color && GeoMath.createVector3( color );
+        this._dash_properties = undefined;
+        this._producer.onChangeProperty();
+    }
+
+
+    /**
+     * 破線の隙間の不透明度 (0〜1)
+     *
+     * @see {@link AbstractLineEntity.setDashGapOpacity}
+     * @readonly
+     */
+    get dash_gap_opacity(): number
+    {
+        return this._dash_gap_opacity;
+    }
+
+
+    /**
+     * 破線の隙間の不透明度を設定する。
+     *
+     * 隙間は {@link AbstractLineEntity.setOpacity | setOpacity} の不透明度にこの値を掛けた不透明度で、
+     * {@link AbstractLineEntity.setDashGapColor | setDashGapColor} の色で塗る。
+     *
+     * @param opacity  隙間の不透明度 (0〜1)
+     *
+     * @defaultValue 1
+     */
+    setDashGapOpacity( opacity: number ): void
+    {
+        if ( !Object.is( this._dash_gap_opacity, opacity ) ) {
+            this._dash_gap_opacity = opacity;
+            this._dash_properties = undefined;
+            this._producer.onChangeProperty();
+        }
+    }
+
+
+    /**
+     * 破線などの線の装飾を描く線の種類か
+     * @internal
+     */
+    protected supportsLineStyles(): boolean
+    {
+        return false;
+    }
+
+
+    /**
+     * 描けない矢印を、端ごとに 1 回だけログに出す
+     * @internal
+     */
+    logUnsupportedArrows(): void
+    {
+        const unsupported = this.supportsLineStyles() && this.render_type !== Entity.RenderType.BAKE;
+        this._logUnsupportedArrow( unsupported && this._start_arrow, START_ARROW_FEATURE, START_ARROW_SUBJECT );
+        this._logUnsupportedArrow( unsupported && this._end_arrow, END_ARROW_FEATURE, END_ARROW_SUBJECT );
+    }
+
+
+    private _logUnsupportedArrow( unsupported: boolean, feature: string, subject: string ): void
+    {
+        if ( !unsupported ) {
+            this.__clearRenderValueLog( subject );
+        }
+        else if ( !this.__hasRenderValueLog( subject ) ) {
+            this.__logRenderValueOnce( feature, subject, LogLevel.WARNING, LogCode.UNSUPPORTED_FEATURE, subject + UNSUPPORTED_ARROW_MESSAGE );
+        }
+    }
+
+
+    /**
+     * 破線で描くか
+     * @internal
+     */
+    isDashed(): boolean
+    {
+        if ( !this.supportsLineStyles() ) {
+            return false;
+        }
+        const dash = this._dash;
+        if ( isValidDash( dash ) ) {
+            this.__clearRenderValueLog( DASH_SUBJECT );
+            return dash.length > 0;
+        }
+        // 描くたびに呼ばれることがあるので、ログに出すときだけ文を作る
+        if ( !this.__hasRenderValueLog( DASH_SUBJECT ) ) {
+            this.__logRenderValueOnce( DASH_FEATURE, DASH_SUBJECT, LogLevel.WARNING, LogCode.INVALID_VALUE,
+                DASH_SUBJECT + " is [" + dash.join( ", " ) + "], which rendering cannot draw; a solid line is drawn instead" );
+        }
+        return false;
+    }
+
+
+    /**
+     * 描画用の破線のプロパティ
+     * @internal
+     */
+    getDashProperties(): DashProperties
+    {
+        if ( this._dash_properties === undefined ) {
+            const dash = normalizeDash( this._dash );
+            this._dash_properties = {
+                dash_ends:        dashEnds( dash ),
+                dash_cycle:       dashCycle( dash ),
+                dash_count:       dash.length,
+                dash_gap_color:   this._dash_gap_color,
+                dash_gap_opacity: this._dash_gap_opacity,
+            };
+        }
+        return this._dash_properties;
+    }
+
+
+    /**
+     * 縁取りの色
+     *
+     * @see {@link AbstractLineEntity.setOutlineColor}
+     * @readonly
+     */
+    get outline_color(): Readonly<Vector3>
+    {
+        return this._outline_color;
+    }
+
+
+    /**
+     * 縁取りの色を設定する。
+     *
+     * 縁取りは {@link AbstractLineEntity.setOpacity | setOpacity} の不透明度で描く。
+     *
+     * @see {@link AbstractLineEntity.setOutlineWidth}
+     *
+     * @param color  縁取りの色
+     *
+     * @defaultValue [0, 0, 0]
+     */
+    setOutlineColor( color: Vector3 ): void
+    {
+        if ( sameColor( this._outline_color, color ) ) {
+            return;
+        }
+        this._outline_color = GeoMath.createVector3( color );
+        this._line_outline_valid = false;
+        this._producer.onChangeProperty();
+    }
+
+
+    /**
+     * 縁取りの幅 (画素単位、0 以上)
+     *
+     * @see {@link AbstractLineEntity.setOutlineWidth}
+     * @readonly
+     */
+    get outline_width(): number
+    {
+        return this._outline_width;
+    }
+
+
+    /**
+     * 縁取りの幅を設定する。
+     *
+     * 線の両側の外に、width の幅の縁取りを {@link AbstractLineEntity.setOutlineColor | setOutlineColor} の色で描く。
+     * 線全体の見た目の太さは、{@link AbstractLineEntity.setLineWidth | setLineWidth} の太さに 2 × width を足した太さになる。
+     * 0 のときは縁取りを描かない。
+     *
+     * 破線の隙間でも縁取りはつながり、{@link AbstractLineEntity.setDashGapColor | 隙間の色}が null のときは、隙間の線の部分も縁取りの色で塗る。
+     * ピックでは縁取りも線の一部として扱う。
+     *
+     * @param width  片側の縁取りの幅 (画素単位、0 以上)
+     *
+     * @defaultValue 0
+     */
+    setOutlineWidth( width: number ): void
+    {
+        if ( !Object.is( this._outline_width, width ) ) {
+            this._outline_width = width;
+            this._line_outline_valid = false;
+            this._producer.onChangeProperty();
+        }
+    }
+
+
+    /**
+     * 描画用の線の縁取り
+     *
+     * 縁取りを描かないときは undefined。描けない値はログに出す。
+     *
+     * @internal
+     */
+    getLineOutline(): LineOutlineProperties | undefined
+    {
+        // 破線と同じく、LineMaterial で描く線だけに縁取りを付ける
+        if ( !this.supportsLineStyles() ) {
+            return undefined;
+        }
+        this._logLineOutlineValues();
+        if ( !this._line_outline_valid ) {
+            this._line_outline = normalizeLineOutline( this._outline_width, this._outline_color );
+            this._line_outline_valid = true;
+        }
+        return this._line_outline;
+    }
+
+
+    /**
+     * 描けない縁取りの値をログに出す
+     */
+    private _logLineOutlineValues(): void
+    {
+        const width = this._outline_width;
+        if ( !( width < 0 ) ) {
+            this.__guardRenderValue( OUTLINE_WIDTH_FEATURE, OUTLINE_WIDTH_SUBJECT, width, 0 );
+        }
+        // 描くたびに呼ばれるので、ログに出すときだけ文を作る
+        else if ( !this.__hasRenderValueLog( OUTLINE_WIDTH_SUBJECT ) ) {
+            this.__logRenderValueOnce( OUTLINE_WIDTH_FEATURE, OUTLINE_WIDTH_SUBJECT, LogLevel.WARNING, LogCode.INVALID_VALUE,
+                OUTLINE_WIDTH_SUBJECT + " is " + width + ", which is negative; 0 is used instead" );
         }
     }
 
@@ -264,7 +725,8 @@ abstract class AbstractLineEntity extends Entity {
     /**
      * 指定された頂点を削除する
      * @experimental
-     * @param index 対象頂点のindex
+     * @param index 対象頂点の index。負の値は末尾から数える(-1 が最後の頂点)
+     * @throws Error index が範囲外のとき
      */
     removePointAt( index: number ) {
         // 負の値は後ろから数える
@@ -296,7 +758,8 @@ abstract class AbstractLineEntity extends Entity {
     /**
      * 指定された頂点座標を返す
      * @experimental
-     * @param index
+     * @param index 対象頂点の index。負の値は末尾から数える(-1 が最後の頂点)
+     * @throws Error index が範囲外のとき
      */
     getPointAt( index: number ): Vector3 | undefined {
         // 負の値は後ろから数える
@@ -334,6 +797,74 @@ abstract class AbstractLineEntity extends Entity {
     }
 
 
+    /**
+     * 描画する点列を作る
+     *
+     * points を arc_type・持ち上げ・属性の設定に従って分割する。
+     * 頂点の間に点を足さず持ち上げもしないときは、points の緯度を {@link normalizeLatitudes} で収めた点列と属性の配列を返す。
+     *
+     * @param points  頂点と同じ数の点 [lon_0, lat_0, alt_0, ...] (Degrees, Meters)。頂点そのものか、頂点の高度だけを変えたもの
+     *
+     * @internal
+     */
+    createSubdividedLine( points: Float64Array ): SubdividedLine
+    {
+        const arc_type = this._arc_type;
+        const height_ratio = this.getLiftedHeightRatio();
+        const lifts = height_ratio !== 0;
+        if ( !lifts && ( arc_type === Entity.ArcType.STRAIGHT || !this._usesGranularity() ) ) {
+            return {
+                points:     normalizeLatitudes( points, this._num_points ),
+                num_points: this._num_points,
+                attributes: this.getAttributeArray(),
+            };
+        }
+        const lift: ArcLift | undefined = lifts ? { height_ratio } : undefined;
+        return subdivideLine( points, this._num_points, this.getAttributeArray(),
+            arc_type, GRANULARITY, lift );
+    }
+
+
+    /**
+     * GRANULARITY の間隔で頂点の間に点を足すか
+     */
+    private _usesGranularity(): boolean
+    {
+        // CLAMP はメルカトル図法の地図上の直線で結ぶので、その直線がそのまま等角航路になる。
+        // 経度の差は LineAreaManager が線分ごとに 180° 以下の側へ畳むので、STRAIGHT と同じ線になる
+        return this._arc_type !== Entity.ArcType.STRAIGHT &&
+               !( this.altitude_mode === AltitudeMode.CLAMP && this._arc_type === Entity.ArcType.RHUMB );
+    }
+
+
+    /**
+     * 頂点の間の線を弧の形に持ち上げる量の倍率。持ち上げないときは 0
+     *
+     * @internal
+     */
+    getLiftedHeightRatio(): number
+    {
+        const ratio = this._arc_height_ratio;
+        if ( this.altitude_mode === AltitudeMode.CLAMP ) {
+            if ( ratio > 0 ) {
+                if ( !this.__hasRenderValueLog( CLAMP_ARC_HEIGHT_RATIO_SUBJECT ) ) {
+                    this.__logRenderValueOnce( ARC_HEIGHT_RATIO_FEATURE, CLAMP_ARC_HEIGHT_RATIO_SUBJECT, LogLevel.WARNING, LogCode.UNSUPPORTED_FEATURE,
+                        ARC_HEIGHT_RATIO_SUBJECT + " is " + ratio + ", but lines with AltitudeMode.CLAMP cannot be lifted; drawn without the lift" );
+                }
+            }
+            else {
+                this.__clearRenderValueLog( CLAMP_ARC_HEIGHT_RATIO_SUBJECT );
+            }
+            return 0;
+        }
+        this.__clearRenderValueLog( CLAMP_ARC_HEIGHT_RATIO_SUBJECT );
+        if ( ratio < 0 ) {
+            this.__logRenderValueOnce( ARC_HEIGHT_RATIO_FEATURE, ARC_HEIGHT_RATIO_SUBJECT, LogLevel.WARNING, LogCode.INVALID_VALUE,
+                ARC_HEIGHT_RATIO_SUBJECT + " is " + ratio + ", which is negative; 0 is used instead" );
+            return 0;
+        }
+        return this.__guardRenderValue( ARC_HEIGHT_RATIO_FEATURE, ARC_HEIGHT_RATIO_SUBJECT, ratio, 0 );
+    }
 
 
     /**
@@ -343,8 +874,9 @@ abstract class AbstractLineEntity extends Entity {
      */
     override getBounds(): GeoRegion
     {
+        const line = this.createSubdividedLine( this._point_array );
         const region = new GeoRegion();
-        region.addPointsAsArray( this._point_array, 0, this._num_points * 3 );
+        region.addPointsAsArray( line.points, 0, line.num_points * 3 );
         return region;
     }
 
@@ -403,6 +935,8 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
         opacity: number;
         lower_length?: number;
         upper_length?: number;
+        dash?: DashProperties;
+        outline?: LineOutlineProperties;
     };
 
     protected _geom_dirty: boolean;
@@ -414,6 +948,17 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
     protected _primitives!: Primitive[];
 
     protected _pickPrimitives!: Primitive[];
+
+    /**
+     * 縁取りの帯を描いてから芯を描く 2 パスのプリミティブ
+     */
+    private _twoPassPrimitives!: Primitive[];
+
+    /** {@link PrimitiveProducer._getBaseLine} のキャッシュ */
+    private _base_line?: BaseLine;
+
+    /** メッシュが破線の頂点属性を持つか */
+    private _mesh_dashed: boolean;
 
 
     /**
@@ -435,13 +980,10 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
             opacity: 1.0,
         };
 
-        const { primitives, pickPrimitives } = this.createPrimitives();
-        this._primitive = primitives[0];
-        this._pickPrimitive = pickPrimitives[0];
-        this._primitives = primitives;
-        this._pickPrimitives = pickPrimitives;
+        this._setPrimitives();
 
         this._geom_dirty = true;
+        this._mesh_dashed = false;
     }
 
 
@@ -452,12 +994,35 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
 
 
     /**
+     * 標高を足す前の点列
+     *
+     * 高度は線の高度モードのまま (RELATIVE では地面からの高さ) である。持ち上げた RELATIVE の線は頂点の列で、絶対高度にしてから分割する。それ以外の線は描画する点列。
+     */
+    private _getBaseLine(): BaseLine
+    {
+        if ( this._base_line === undefined ) {
+            const entity = this.getEntity();
+            // 分割した点ごとに標高を足すと地形の凹凸が弧に写るので、持ち上げた弧は頂点の標高を結んだ上に置く
+            const subdivides_absolute = entity.altitude_mode === AltitudeMode.RELATIVE && entity.getLiftedHeightRatio() !== 0;
+            this._base_line = {
+                line: subdivides_absolute
+                    ? { points: entity.getPointArray(), num_points: entity.num_points }
+                    : entity.createSubdividedLine( entity.getPointArray() ),
+                subdivides_absolute,
+            };
+        }
+        return this._base_line;
+    }
+
+
+    /**
      */
     override createRegions()
     {
         const region = new EntityRegion();
+        const { line } = this._getBaseLine();
 
-        region.addPoints( this.getEntity().getPointArray(), 0, 3, this.getEntity().num_points );
+        region.addPoints( line.points, 0, 3, line.num_points );
 
         return [region];
     }
@@ -481,8 +1046,24 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
         }
         else {
             this._updatePrimitive();
-            return stage.getRenderTarget() === RenderStage.RenderTarget.SCENE ? this._primitives : this._pickPrimitives;
+            if ( stage.getRenderTarget() !== RenderStage.RenderTarget.SCENE ) {
+                return this._pickPrimitives;
+            }
+            return this._drawsInTwoPasses( stage ) ? this._twoPassPrimitives : this._primitives;
         }
+    }
+
+
+    /**
+     * 縁取りの帯と芯を 2 パスに分けて描くか
+     *
+     * 深度を書かずに描く半透明の線は、描く順で折れ目の重なりの上下が決まるので、帯をすべて描いてから芯を描く。
+     * 不透明な線は深度テストで上下が決まるので分けない。
+     * 半透明の判定は、プリミティブを振り分ける Scene と同じく、更新したプロパティから求める。
+     */
+    private _drawsInTwoPasses( stage: RenderStage ): boolean
+    {
+        return this._properties.outline !== undefined && !this.getEntity().anchor_mode && this._primitive.isTranslucent( stage );
     }
 
 
@@ -506,10 +1087,30 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
         pickPrimitive.bbox       = this._bbox;
         pickPrimitive.properties = this._properties;
 
+        const createPassPrimitive = ( line_pass: number ) => {
+            const pass_primitive = new Primitive( entity.scene.glenv, null, material, this._transform );
+            pass_primitive.pivot      = this._pivot;
+            pass_primitive.bbox       = this._bbox;
+            pass_primitive.properties = createPassProperties( this._properties, line_pass );
+            return pass_primitive;
+        };
+
         return {
             primitives: [primitive],
             pickPrimitives: [pickPrimitive],
+            twoPassPrimitives: [ createPassPrimitive( LINE_PASS_BAND ), createPassPrimitive( LINE_PASS_CORE ) ],
         };
+    }
+
+
+    private _setPrimitives(): void
+    {
+        const { primitives, pickPrimitives, twoPassPrimitives } = this.createPrimitives();
+        this._primitive = primitives[0];
+        this._pickPrimitive = pickPrimitives[0];
+        this._primitives = primitives;
+        this._pickPrimitives = pickPrimitives;
+        this._twoPassPrimitives = twoPassPrimitives;
     }
 
 
@@ -518,6 +1119,7 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
      */
     onChangePoints()
     {
+        this._base_line = undefined;
         this.needToCreateRegions();
         this._geom_dirty = true;
     }
@@ -538,12 +1140,10 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
      *
      * 入力:
      * - this._geom_dirty
-     * - this.entity._point_array
-     * - this.entity._num_points
+     * - this._getAbsoluteLine()
      * - this.entity._width
      * - this.entity._color
      * - this.entity._opacity
-     * - this.entity._attribute_array
      * 出力:
      * - this._transform
      * - this._pivot
@@ -555,18 +1155,18 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
      */
     protected _updatePrimitive()
     {
-        this._updateProperties();
-
         if ( !this._geom_dirty ) {
             // メッシュは更新する必要がない
+            this._updateProperties();
             return;
         }
 
         const entity = this.getEntity();
+        const line   = this._getAbsoluteLine();
 
         // GeoPoint 平坦化配列を GOCS 平坦化配列に変換
-        const  num_points = entity.num_points;
-        const gocs_buffer = GeoPoint.toGocsArray( this._getFlatGeoPoints_with_Absolute(), num_points,
+        const  num_points = line.num_points;
+        const gocs_buffer = GeoPoint.toGocsArray( line.points, num_points,
                                                   new Float64Array( num_points * 3 ) );
 
         // プリミティブの更新
@@ -576,7 +1176,8 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
         this._updateTransformPivotBBox( gocs_buffer, num_points );
 
         const attribute_info = entity.attribute_info;
-        const attribute_array = entity.getAttributeArray();
+        const attribute_array = line.attributes;
+        const is_dashed = entity.isDashed();
 
         // メッシュ生成
         const mesh_data = {
@@ -586,32 +1187,37 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
                 { name: "a_up",        size: 3 },
                 { name: "a_where",     size: 2 }
             ],
-            vertices: this._createVertices( gocs_buffer, num_points, attribute_info, attribute_array ),
-            indices:  this._createIndices()
+            vertices: this._createVertices( gocs_buffer, num_points, attribute_info, attribute_array, is_dashed ),
+            indices:  this._createIndices( num_points )
         };
 
         for ( const info of entity.attribute_info ) {
             mesh_data.vtype.push( info );
         }
 
+        if ( is_dashed ) {
+            mesh_data.vtype.push( ...DASH_VTYPE );
+        }
+        this._mesh_dashed = is_dashed;
+
         const mesh = new Mesh( entity.scene.glenv, mesh_data );
 
         // メッシュ設定
         //   primitive.mesh
-        const primitive = this._primitive;
-        if ( primitive.mesh ) {
-            primitive.mesh.dispose();
+        // すべてのプリミティブが同じメッシュを共有する
+        const old_mesh = this._primitive.mesh;
+        if ( old_mesh ) {
+            old_mesh.dispose();
         }
-        primitive.mesh = mesh;
-
-        const pickPrimitive = this._pickPrimitive;
-        if ( pickPrimitive.mesh ) {
-            pickPrimitive.mesh.dispose();
+        for ( const primitive of [ ...this._primitives, ...this._twoPassPrimitives, ...this._pickPrimitives ] ) {
+            primitive.mesh = mesh;
         }
-        pickPrimitive.mesh = mesh;
 
         // 更新終了
         this._geom_dirty = false;
+
+        // 破線のプロパティはメッシュが破線の頂点属性を持つかで決まる
+        this._updateProperties();
     }
 
 
@@ -641,19 +1247,39 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
         GeoMath.copyVector3( entity.getColor(), props.color );
         // @ts-ignore
         props.opacity = entity._opacity;
+        props.dash = ( this._mesh_dashed && entity.isDashed() ) ? entity.getDashProperties() : undefined;
+        props.outline = entity.getLineOutline();
+        entity.logUnsupportedArrows();
+    }
+
+
+    /**
+     * 描画する点列を絶対高度で作る
+     */
+    private _getAbsoluteLine(): SubdividedLine
+    {
+        const { line, subdivides_absolute } = this._getBaseLine();
+        const points = this._getFlatGeoPoints_with_Absolute();
+        if ( subdivides_absolute ) {
+            return this.getEntity().createSubdividedLine( points );
+        }
+        return { points, num_points: line.num_points, attributes: line.attributes };
     }
 
 
     /**
      * GeoPoint 平坦化配列を取得 (絶対高度)
      *
+     * {@link PrimitiveProducer._getBaseLine} の点列を絶対高度にする。
+     *
      * @return GeoPoint 平坦化配列
      */
     protected _getFlatGeoPoints_with_Absolute(): Float64Array
     {
         const entity      = this.getEntity();
-        const point_array = entity.getPointArray();
-        const num_points  = entity.num_points;
+        const { line }    = this._getBaseLine();
+        const point_array = line.points;
+        const num_points  = line.num_points;
 
         let abs_buffer = null;
 
@@ -765,10 +1391,12 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
      *
      * @protected
      */
-    _createVertices( gocs_buffer: Float64Array, num_points: number, attributeInfo: AttributeInfo[], attribute_array?: Float64Array )
+    _createVertices( gocs_buffer: Float64Array, num_points: number, attributeInfo: AttributeInfo[], attribute_array?: Float64Array, is_dashed = false )
     {
         // 頂点の距離を追加するか
         const add_length = (attribute_array !== undefined);
+        const dash_offset = 11 + (add_length ? 2 : 0);
+        const stride = dash_offset + (is_dashed ? DASH_VERTEX_SIZE : 0);
 
         // モデル座標系の原点 (GOCS)
         const ox = gocs_buffer[0];
@@ -777,7 +1405,7 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
 
         const num_segments = num_points - 1;
         const num_vertices = 4 * num_segments;
-        const vertices     = new Float32Array( (add_length ? 12 : 11) * num_vertices );
+        const vertices     = new Float32Array( stride * num_vertices );
         const geo_point    = new GeoPoint();
         const upward_vec    = GeoMath.createVector3();
 
@@ -792,7 +1420,7 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
             const dx = gocs_buffer[b + 3] - gocs_buffer[b];
             const dy = gocs_buffer[b + 4] - gocs_buffer[b + 1];
             const dz = gocs_buffer[b + 5] - gocs_buffer[b + 2];
-            const  v = (add_length ? 12 : 11) * 4 * i;
+            const  v = stride * 4 * i;
             geo_point.setFromGocs([
                     gocs_buffer[b],
                     gocs_buffer[b + 1],
@@ -803,7 +1431,7 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
             // 始左、始右、終左、終右のループ
             for ( let j = 0; j < 4; ++j ) {
                 const start = j < 2;
-                const idx = v + j * ( add_length ? 12 : 11 );
+                const idx = v + j * stride;
 
                 vertices[idx]      = start ? sx : ex;  // a_position.x
                 vertices[idx +  1] = start ? sy : ey;  // a_position.y
@@ -835,7 +1463,12 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
                 }
 
                 if ( add_length ) {
-                    vertices[idx + 11] = attribute_array[start ? i : i + 1];
+                    vertices[idx + 11] = attribute_array[i];      // a_length.x
+                    vertices[idx + 12] = attribute_array[i + 1];  // a_length.y
+                }
+
+                if ( is_dashed ) {
+                    writeDashAttributes( vertices, idx + dash_offset, gocs_buffer, i, ox, oy, oz, start ? 0 : 1 );
                 }
             }
         }
@@ -848,17 +1481,16 @@ export class PrimitiveProducer extends Entity.PrimitiveProducer {
      *
      * @desc
      * <pre>
-     * 条件: this.entity._num_points >= 2
-     * 入力: this.entity._num_points
+     * 条件: num_points >= 2
      * </pre>
      *
+     * @param  num_points  描画する点の数
      * @return {Uint32Array}  インデックス配列
      *
      * @protected
      */
-    _createIndices()
+    _createIndices( num_points: number )
     {
-        const num_points   = this.getEntity().num_points;
         const num_segments = num_points - 1;
         const num_indices = 6 * num_segments;
         const indices     = new Uint32Array( num_indices );
@@ -895,6 +1527,22 @@ export class FlakePrimitiveProducer extends Entity.FlakePrimitiveProducer {
 
     private _render_type: Entity.RenderType;
 
+    private _dash_points_valid: boolean;
+
+    /**
+     * 破線の周期を収めるピースの端の点列 (GOCS)
+     *
+     * 高さは 0 (楕円体高) で、DEM やカメラに依らない。
+     * 地表断片のメッシュどうしでピースの端が揃い、周期の数と位置が断片の境目で食い違わない。
+     */
+    private _dash_points: Float64Array;
+
+    /** _dash_points の単位球メルカトル座標 {x, y} と、次の点までの x の差 */
+    private _dash_mercator: Float64Array;
+
+    /** 縁取りの帯と芯のパスのプロパティ。基本のプロパティが替わるまで使い回す */
+    private _pass_properties?: [ object, object ];
+
     /**
      * @param entity
      */
@@ -912,6 +1560,9 @@ export class FlakePrimitiveProducer extends Entity.FlakePrimitiveProducer {
         this._area_manager = new LineAreaManager( entity );
 
         this._render_type = entity.render_type;
+        this._dash_points_valid = false;
+        this._dash_points = new Float64Array( 0 );
+        this._dash_mercator = new Float64Array( 0 );
     }
 
 
@@ -961,6 +1612,7 @@ export class FlakePrimitiveProducer extends Entity.FlakePrimitiveProducer {
             if ( line_info_list === null ) return null;
 
             const cb_data = new LinePrismer( line_info_list, entity, area, sampler_provider, height_range );
+            const dash_indices = this._prepareDashIndices( trim_line_list );
 
             // メッシュ生成
             mesh_data = {
@@ -974,7 +1626,7 @@ export class FlakePrimitiveProducer extends Entity.FlakePrimitiveProducer {
                     { name: "a_progress", size: 2},
                     { name: "a_line_side",  size: 1 },
                 ],
-                vertices: this._createVerticesForPrism( area, sampler_provider, cb_data, entity.attribute_info ),
+                vertices: this._createVerticesForPrism( area, sampler_provider, cb_data, entity.attribute_info, trim_line_list, dash_indices ),
                 indices:  this._createIndicesForPrism( cb_data )
             };
 
@@ -983,11 +1635,17 @@ export class FlakePrimitiveProducer extends Entity.FlakePrimitiveProducer {
                     mesh_data.vtype.push( { name: "a_length", size: 2 }) ;
                 }
             }
+
+            if ( dash_indices ) {
+                mesh_data.vtype.push( ...PRISM_DASH_VTYPE );
+            }
         } else {
             const segments: LineSegment[] = [];
             for(const trim_line of trim_line_list ){
                 segments.push(trim_line.segment_data.segment);
             }
+
+            const dash_indices = this._prepareDashIndices( trim_line_list );
 
             mesh_data = {
                 vtype: [
@@ -996,16 +1654,38 @@ export class FlakePrimitiveProducer extends Entity.FlakePrimitiveProducer {
                     { name: "a_up",        size: 3 },
                     { name: "a_where",     size: 2 }
                 ],
-                vertices: this._createVertices( area, sampler_provider, segments, entity.attribute_info ),
+                vertices: this._createVertices( area, sampler_provider, segments, entity.attribute_info, dash_indices ),
                 indices:  this._createIndices( segments.length )
             };
 
             for ( const info of entity.attribute_info ) {
                 mesh_data.vtype.push( info );
             }
+
+            if ( dash_indices ) {
+                mesh_data.vtype.push( ...DASH_VTYPE );
+            }
         }
 
         return new Mesh( entity.scene.glenv, mesh_data );
+    }
+
+
+    /**
+     * 分割した線分ごとの、破線の周期を収めるピースの番号
+     *
+     * ピースは細分した線の隣り合う 2 点を結ぶ部分で、通常の描画とベイクで同じものを使う。
+     * 破線で描くときは、ピースの端の点列を用意する。
+     *
+     * @return 破線で描かないときは undefined
+     */
+    private _prepareDashIndices( trim_line_list: TrimLine[] ): number[] | undefined
+    {
+        if ( !this.getEntity().isDashed() ) {
+            return undefined;
+        }
+        this._prepareDashPoints();
+        return trim_line_list.map( trim_line => trim_line.segment_data.line_number - 1 );
     }
 
 
@@ -1015,6 +1695,7 @@ export class FlakePrimitiveProducer extends Entity.FlakePrimitiveProducer {
     {
         if ( !this._properties ) {
             const entity = this.getEntity();
+            entity.logUnsupportedArrows();
             this._properties = {
                 // @ts-ignore
                 width:   entity._width,
@@ -1023,12 +1704,16 @@ export class FlakePrimitiveProducer extends Entity.FlakePrimitiveProducer {
                 // @ts-ignore
                 opacity: entity._opacity,
 
-                start_arrow: entity.start_arrow,
-                end_arrow: entity.end_arrow,
+                // 非有限の頂点に接する端では矢印の向きが決まらない
+                start_arrow: entity.start_arrow && this._area_manager.is_first_segment_finite,
+                end_arrow: entity.end_arrow && this._area_manager.is_last_segment_finite,
                 all_distance: this._area_manager.all_length,
                 volume: entity.render_type === Entity.RenderType.BAKE,
                 render_type: entity.render_type,
-                bake_target: entity.bake_target
+                bake_target: entity.bake_target,
+                dash: entity.isDashed() ? entity.getDashProperties() : undefined,
+                outline: entity.getLineOutline(),
+                ground_plane_depth: true,
             };
         }
 
@@ -1040,12 +1725,89 @@ export class FlakePrimitiveProducer extends Entity.FlakePrimitiveProducer {
 
 
     /**
+     * 縁取りのある通常描画の線は、縁取りの帯をすべての地表断片で描いてから芯を描く
+     *
+     * 地表断片の線は深度を書かずに描くので、描く順で折れ目の重なりの上下が決まる。
+     */
+    override getDrawPassProperties( stage: RenderStage, properties: object ): object[] | undefined
+    {
+        const outline = ( properties as { outline?: LineOutlineProperties } ).outline;
+        if ( stage.getRenderTarget() !== RenderStage.RenderTarget.SCENE ||
+             outline === undefined || this.getEntity().anchor_mode ) {
+            return undefined;
+        }
+        let pass_properties = this._pass_properties;
+        if ( pass_properties === undefined || Object.getPrototypeOf( pass_properties[0] ) !== properties ) {
+            pass_properties = [ createPassProperties( properties, LINE_PASS_BAND ), createPassProperties( properties, LINE_PASS_CORE ) ];
+            this._pass_properties = pass_properties;
+        }
+        return pass_properties;
+    }
+
+
+    /**
      * @summary 頂点が変更されたことを通知
      */
     onChangePoints()
     {
         this._area_manager.notifyForUpdateContent();
+        // all_distance と矢印の有無が頂点から決まる
+        this._properties = undefined;
         this.notifyForUpdate();
+        this._dash_points_valid = false;
+        this._dash_points = new Float64Array( 0 );
+        this._dash_mercator = new Float64Array( 0 );
+    }
+
+
+    /**
+     * 破線の周期を収めるピースの端の点列を、無ければ作る
+     */
+    private _prepareDashPoints(): void
+    {
+        if ( this._dash_points_valid ) {
+            return;
+        }
+        const entity = this.getEntity();
+        const line = entity.createSubdividedLine( entity.getPointArray() );
+        const num_points = line.num_points;
+        const geo_points = new Float64Array( 3 * num_points );
+        geo_points.set( line.points.subarray( 0, 3 * num_points ) );
+        const mercator = new Float64Array( 3 * num_points );
+        for ( let i = 0; i < num_points; ++i ) {
+            const lon = geo_points[3 * i];
+            const lat = geo_points[3 * i + 1];
+            // 有限でない頂点の線分は描かないので、その点は NaN にする
+            geo_points[3 * i + 2] = ( Number.isFinite( lon ) && Number.isFinite( lat ) ) ? 0 : NaN;
+            const x = lon * GeoMath.DEGREE;
+            const y = lat * GeoMath.DEGREE;
+            mercator[3 * i]     = x;
+            mercator[3 * i + 1] = Math.abs( y ) < Math.PI / 2 ? GeoMath.invGudermannian( y ) : NaN;
+            mercator[3 * i + 2] = ( i + 1 < num_points ) ? segmentEndMercatorX( lon, geo_points[3 * i + 3] ) - x : NaN;
+        }
+        this._dash_points = GeoPoint.toGocsArray( geo_points, num_points, new Float64Array( 3 * num_points ) );
+        this._dash_mercator = mercator;
+        this._dash_points_valid = true;
+    }
+
+
+    /**
+     * 単位球メルカトル座標 (vx, vy) の点の、ピース piece の中での位置 (0〜1)
+     *
+     * ピースの端は _dash_mercator の点 piece と piece + 1。経度の差は LineAreaManager と同じく segmentEndMercatorX で決める。
+     */
+    private _pieceFraction( vx: number, vy: number, piece: number ): number
+    {
+        const mercator = this._dash_mercator;
+        const x0 = mercator[3 * piece];
+        const y0 = mercator[3 * piece + 1];
+        const dx = mercator[3 * piece + 2];
+        const dy = mercator[3 * piece + 4] - y0;
+        // vx は 2π の倍数だけずれていることがある。端点との差は ±π の境目に来うるので、中点との差で 2π の倍数を外す
+        const mx = vx - x0 - dx / 2;
+        const ux = mx - 2 * Math.PI * Math.round( mx / ( 2 * Math.PI ) ) + dx / 2;
+        const f  = ( ux * dx + ( vy - y0 ) * dy ) / ( dx * dx + dy * dy );
+        return f >= 0 ? Math.min( f, 1 ) : 0;
     }
 
 
@@ -1384,15 +2146,17 @@ export class FlakePrimitiveProducer extends Entity.FlakePrimitiveProducer {
      *
      * @return Mesh 用の頂点配列
      */
-    private _createVertices( area: Area, sampler_provider: DemSamplerProvider, segments: LineSegment[], attribute_info: AttributeInfo[] ): Float32Array
+    private _createVertices( area: Area, sampler_provider: DemSamplerProvider, segments: LineSegment[], attribute_info: AttributeInfo[], dash_indices?: number[] ): Float32Array
     {
         const sampler = sampler_provider.newLinearSampler();
         const attribute_length = attribute_info.reduce((size,info) => size + info.size, 0);
+        const dash_offset = 11 + attribute_length;
+        const stride = dash_offset + (dash_indices ? DASH_VERTEX_SIZE : 0);
         const [ox, oy, oz] = AreaUtil.getCenter( area, GeoMath.createVector3() );
 
         const num_segments = segments.length;
         const num_vertices = 4 * num_segments;
-        const vertices     = new Float32Array( ( 11 + attribute_length ) * num_vertices );
+        const vertices     = new Float32Array( stride * num_vertices );
         const geo_point    = new GeoPoint();
         const upward_vec    = GeoMath.createVector3();
 
@@ -1414,7 +2178,7 @@ export class FlakePrimitiveProducer extends Entity.FlakePrimitiveProducer {
             const dy = egy - sgy;
             const dz = egz - sgz;
 
-            const v = (11 + attribute_length) * 4 * i;
+            const v = stride * 4 * i;
 
             geo_point.setFromGocs([sgx, sgy, sgz]);
             geo_point.getUpwardVector( upward_vec );
@@ -1422,7 +2186,7 @@ export class FlakePrimitiveProducer extends Entity.FlakePrimitiveProducer {
             // 始左、始右、終左、終右のループ
             for ( let j = 0; j < 4; ++j ) {
                 const start = j < 2;
-                const idx = v + j * ( 11 + attribute_length );
+                const idx = v + j * stride;
 
                 vertices[idx]      = start ? sx : ex;  // a_position.x
                 vertices[idx +  1] = start ? sy : ey;  // a_position.y
@@ -1454,7 +2218,14 @@ export class FlakePrimitiveProducer extends Entity.FlakePrimitiveProducer {
                 }
 
                 if ( attribute_info.length > 0 ) {
-                    vertices[idx +  11] = start ? prev_length : next_length;
+                    vertices[idx + 11] = prev_length;  // a_length.x
+                    vertices[idx + 12] = next_length;  // a_length.y
+                }
+
+                if ( dash_indices ) {
+                    const piece = dash_indices[i];
+                    const t = start ? this._pieceFraction( smx, smy, piece ) : this._pieceFraction( emx, emy, piece );
+                    writeDashAttributes( vertices, idx + dash_offset, this._dash_points, piece, ox, oy, oz, t );
                 }
             }
         }
@@ -1562,7 +2333,11 @@ export class FlakePrimitiveProducer extends Entity.FlakePrimitiveProducer {
     }
 
 
-    private _createVerticesForPrism( area: Area, sampler_provider: DemSamplerProvider, cb_data: LinePrismer, attribute_info: AttributeInfo[] ): Float32Array
+    /**
+     * @param trim_line_list  cb_data の元の分割した線分。dash_indices があるときに使う
+     * @param dash_indices    分割した線分ごとの、破線の周期を収めるピースの番号。破線で描かないときは undefined
+     */
+    private _createVerticesForPrism( area: Area, sampler_provider: DemSamplerProvider, cb_data: LinePrismer, attribute_info: AttributeInfo[], trim_line_list?: TrimLine[], dash_indices?: number[] ): Float32Array
     {
         const add_length = ( attribute_info.length > 0 );
 
@@ -1583,7 +2358,8 @@ export class FlakePrimitiveProducer extends Entity.FlakePrimitiveProducer {
         const progress = 2; //a_progress
         const add_length_size = add_length ? 2 : 0;
 
-        const vertex_size = pos_size + start_end_size + normal_size  + progress + right_or_left + add_length_size;
+        const dash_offset = pos_size + start_end_size + normal_size  + progress + right_or_left + add_length_size;
+        const vertex_size = dash_offset + ( dash_indices ? PRISM_DASH_VERTEX_SIZE : 0 );
 
         const num_vertices_floats = vertex_size * ( num_vertices_box ) * num_segments;
         const vertices = new Float32Array( num_vertices_floats );
@@ -1700,6 +2476,20 @@ export class FlakePrimitiveProducer extends Entity.FlakePrimitiveProducer {
                 vertex_data.side = 1;
                 this._setVertexValueForPrism( vertices, vertex_data, index += vertex_size );
             }
+
+            if ( dash_indices && trim_line_list ) {
+                // _setVertexValueForPrism は a_length の無い線でもその位置へ書くので、プリズムの頂点を書き終えてから書く
+                const piece = dash_indices[i];
+                const segment = trim_line_list[i].segment_data.segment;
+                const t0 = this._pieceFraction( segment[0], segment[1], piece );
+                const t1 = this._pieceFraction( segment[4], segment[5], piece );
+                const base = i * num_vertices_box * vertex_size + dash_offset;
+                for ( let k = 0; k < num_vertices_box; ++k ) {
+                    const offset = base + k * vertex_size;
+                    writeDashAttributes( vertices, offset, this._dash_points, piece, origin[0], origin[1], origin[2], t0 );
+                    vertices[offset + DASH_VERTEX_SIZE] = t1;  // a_dash_range.y
+                }
+            }
         }
         return vertices;
     }
@@ -1781,6 +2571,69 @@ export class FlakePrimitiveProducer extends Entity.FlakePrimitiveProducer {
 
 
 
+/** 破線の頂点属性 */
+const DASH_VTYPE = [
+    { name: "a_dash_start", size: 3 },
+    { name: "a_dash_end",   size: 3 },
+    { name: "a_dash_t",     size: 1 },
+];
+
+
+const DASH_VERTEX_SIZE = DASH_VTYPE.reduce( ( sum, { size } ) => sum + size, 0 );
+
+
+/**
+ * ベイクする線のプリズムの、破線の頂点属性
+ *
+ * ピースの端 (モデル座標系) と、プリズムの始端と終端のピースの中での長さの割合。並びは {@link writeDashAttributes} の後に終端の割合を足したもの。
+ */
+const PRISM_DASH_VTYPE = [
+    { name: "a_dash_start", size: 3 },
+    { name: "a_dash_end",   size: 3 },
+    { name: "a_dash_range", size: 2 },
+];
+
+
+const PRISM_DASH_VERTEX_SIZE = PRISM_DASH_VTYPE.reduce( ( sum, { size } ) => sum + size, 0 );
+
+
+/**
+ * 破線の頂点属性を書く
+ *
+ * ピースの端はメッシュのモデル座標で持つ。同じピースの頂点はすべて同じ値になり、頂点シェーダが求める周期の数が揃う。
+ *
+ * @param points  ピースの端の点列 (GOCS)
+ * @param piece   ピースの番号。端は点 piece と piece + 1
+ * @param ox      メッシュのモデル座標系の原点の GOCS 座標 x
+ * @param t       頂点の、ピースの中での長さの割合
+ */
+function writeDashAttributes( vertices: Float32Array, offset: number, points: Float64Array, piece: number, ox: number, oy: number, oz: number, t: number ): void
+{
+    const s = 3 * piece;
+    vertices[offset]     = points[s]     - ox;  // a_dash_start
+    vertices[offset + 1] = points[s + 1] - oy;
+    vertices[offset + 2] = points[s + 2] - oz;
+    vertices[offset + 3] = points[s + 3] - ox;  // a_dash_end
+    vertices[offset + 4] = points[s + 4] - oy;
+    vertices[offset + 5] = points[s + 5] - oz;
+    vertices[offset + 6] = t;                   // a_dash_t
+}
+
+
+/**
+ * 経度 lon0 から lon1 (Degrees) へ向かう線分の、終点の単位球メルカトル座標 x
+ *
+ * lon1 を 360° の倍数だけずらし、lon0 との差を (-180°, 180°] に収める。度で畳むのは、ちょうど 180° の線分の向きをラジアンへの変換の丸めに左右させないため。
+ */
+function segmentEndMercatorX( lon0: number, lon1: number ): number
+{
+    const dlon = lon1 - lon0;
+    const wrapped_dlon = wrapLongitudeDifference( dlon );
+    // 畳まない線分は入力の経度をそのまま使い、隣の線分と共有する頂点の x を一致させる
+    return ( wrapped_dlon === dlon ) ? lon1 * GeoMath.DEGREE : lon0 * GeoMath.DEGREE + wrapped_dlon * GeoMath.DEGREE;
+}
+
+
 /**
  * @private
  */
@@ -1800,13 +2653,21 @@ toGocs( x: number, y: number, sampler: DemSampler )
 
 
 /**
- * 経度の差を (-180, 180] に畳む (Degrees)
+ * 単位球メルカトル座標系で直線になる経路 (等角航路) の地表での長さ
+ *
+ * @param lat0  始点の緯度 (Degrees)
+ * @param dlon  終点と始点の経度の差 (Degrees)
+ * @param lat1  終点の緯度 (Degrees)
  */
-function wrapLongitudeDifference( d: number ): number
+function rhumbLineLength( lat0: number, dlon: number, lat1: number ): number
 {
-    // % は剰余を正確に求めるので、巨大な差でも範囲内に収まる
-    const r = d % 360;
-    return (r > 180) ? r - 360 : (r <= -180) ? r + 360 : r;
+    const φ0 = lat0 * GeoMath.DEGREE;
+    const φ1 = lat1 * GeoMath.DEGREE;
+    const dφ = φ1 - φ0;
+    const dψ = GeoMath.invGudermannian( φ1 ) - GeoMath.invGudermannian( φ0 );
+    // 東西に近い線分では dφ / dψ が桁落ちするので、極限の cosφ で置き換える
+    const q  = (Math.abs( dψ ) > 1e-6) ? dφ / dψ : Math.cos( (φ0 + φ1) / 2 );
+    return GeoMath.EARTH_RADIUS * GeoMath.length2([ dφ, q * dlon * GeoMath.DEGREE ]);
 }
 
 
@@ -1814,6 +2675,7 @@ function wrapLongitudeDifference( d: number ): number
  * @summary 線分の領域管理
  *
  * @private
+ * @internal
  */
 export class LineAreaManager extends QAreaManager<SegmentData[]> {
 
@@ -1822,9 +2684,24 @@ export class LineAreaManager extends QAreaManager<SegmentData[]> {
 
     private _entity: AbstractLineEntity;
 
-    private _segmentDataList: SegmentData[];
+    /** line_number から x_offset が 0 の線分への索引 */
+    private _lineInfoMap: Map<number, SegmentData>;
 
     all_length: number;
+
+    /**
+     * 最初の線分の座標がすべて有限かどうか
+     *
+     * @internal
+     */
+    is_first_segment_finite: boolean;
+
+    /**
+     * 最後の線分の座標がすべて有限かどうか
+     *
+     * @internal
+     */
+    is_last_segment_finite: boolean;
 
     /**
      * @param entity  管理対象のエンティティ
@@ -1834,8 +2711,10 @@ export class LineAreaManager extends QAreaManager<SegmentData[]> {
         super();
 
         this._entity = entity;
-        this._segmentDataList = [];
+        this._lineInfoMap = new Map();
         this.all_length = 0;
+        this.is_first_segment_finite = true;
+        this.is_last_segment_finite  = true;
     }
 
 
@@ -1851,24 +2730,34 @@ export class LineAreaManager extends QAreaManager<SegmentData[]> {
         const segment_data_list: SegmentData[] = [];
 
         // 頂点データ
-        const points    = this._entity.getPointArray();
-        // @ts-ignore
-        const end_index = this._entity._num_points * 3;
+        const line      = this._entity.createSubdividedLine( this._entity.getPointArray() );
+        const points    = line.points;
+        const end_index = line.num_points * 3;
 
         if ( end_index < 6 ) {
             // 線分なし
+            this.is_first_segment_finite = true;
+            this.is_last_segment_finite  = true;
             return segment_data_list;
         }
 
+        // 非有限の頂点に接する線分は長さ 0 として数え、残りの線分の progress と全長に NaN を持ち込まない
+        const finite_list: boolean[] = [];
         let dist_list = [0];
         let dist = 0;
         for ( let i = 0; i < end_index - 3; i+=3 ) {
-            const d = GeoMath.length2([ wrapLongitudeDifference( points[i+3] - points[i] ), points[i+4] - points[i+1] ]);
-            dist += GeoMath.EARTH_RADIUS * d * Degree;
+            // 有限の経度どうしでも、差は Infinity に溢れることがある
+            const dlon = points[i+3] - points[i];
+            const is_finite = Number.isFinite( points[i] ) && Number.isFinite( points[i+1] ) &&
+                              Number.isFinite( points[i+3] ) && Number.isFinite( points[i+4] ) && Number.isFinite( dlon );
+            finite_list.push( is_finite );
+            if ( is_finite ) {
+                dist += rhumbLineLength( points[i+1], wrapLongitudeDifference( dlon ), points[i+4] );
+            }
             dist_list.push(dist);
         }
 
-        const attribute_array = this._entity.getAttributeArray();
+        const attribute_array = line.attributes;
 
         // 線分の始点 (ラジアン)
         let lon0 = points[0] * Degree;
@@ -1890,11 +2779,7 @@ export class LineAreaManager extends QAreaManager<SegmentData[]> {
             attribute1 = (attribute_array ? attribute_array[i / 3] : 0);
             progress1 = dist_list[ i / 3 ] / dist;
 
-            // 有限の経度どうしでも、差は Infinity に溢れることがある
-            const dlon = points[i] - points[i - 3];
-
-            if ( !Number.isFinite( lon0 ) || !Number.isFinite( lat0 ) ||
-                 !Number.isFinite( lon1 ) || !Number.isFinite( lat1 ) || !Number.isFinite( dlon ) ) {
+            if ( !finite_list[i / 3 - 1] ) {
                 ++num_invalid_segments;
                 continue;
             }
@@ -1912,9 +2797,7 @@ export class LineAreaManager extends QAreaManager<SegmentData[]> {
             const l0 = attribute0;
             const p0 = progress0;
 
-            // 畳まない線分は入力の経度をそのまま使い、隣の線分と共有する頂点の x を一致させる
-            const wrapped_dlon = wrapLongitudeDifference( dlon );
-            const x1 = (wrapped_dlon === dlon) ? lon1 : lon0 + wrapped_dlon * Degree;
+            const x1 = segmentEndMercatorX( points[i - 3], points[i] );
             const y1 = GeoMath.invGudermannian( lat1 );
             const l1 = attribute1;
             const p1 = progress1;
@@ -1965,8 +2848,15 @@ export class LineAreaManager extends QAreaManager<SegmentData[]> {
             console.warn( `mapray: ${num_invalid_segments} line segment(s) with non-finite coordinates are not drawn.` );
         }
 
-        this._segmentDataList = segment_data_list;
+        this._lineInfoMap = new Map();
+        for ( const segment_data of segment_data_list ) {
+            if ( segment_data.x_offset === 0 && !this._lineInfoMap.has( segment_data.line_number ) ) {
+                this._lineInfoMap.set( segment_data.line_number, segment_data );
+            }
+        }
         this.all_length = dist;
+        this.is_first_segment_finite = finite_list[0];
+        this.is_last_segment_finite  = finite_list[finite_list.length - 1];
 
         return segment_data_list;
     }
@@ -2082,14 +2972,7 @@ export class LineAreaManager extends QAreaManager<SegmentData[]> {
 
     getLineInfo( line_number: number ): SegmentData | null
     {
-        let target_line_info = null;
-        for( const line_info of this._segmentDataList ) {
-            if( line_info.line_number === line_number && line_info.x_offset === 0 ){
-                target_line_info = line_info;
-                break;
-            }
-        }
-        return target_line_info;
+        return this._lineInfoMap.get( line_number ) ?? null;
     }
 
 }
@@ -2301,6 +3184,20 @@ setVec2ToArray( vec: Vector2, array: [ x: number, y: number ] | Float32Array, in
     array[index + 1] = vec[1];
 }
 
+
+
+/**
+ * 標高を足す前の点列
+ */
+interface BaseLine {
+
+    /** 線の高度モードの高度で表した点列 */
+    readonly line: SubdividedLine;
+
+    /** line を絶対高度にしてから分割するか。line が頂点の列のとき true */
+    readonly subdivides_absolute: boolean;
+
+}
 
 
 type LineSegment = [

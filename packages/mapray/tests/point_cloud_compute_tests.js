@@ -366,16 +366,6 @@ test( "a backend without compute builds no descriptor", () => {
 } );
 
 
-test( "a material with uniforms added at runtime gets no compute descriptor", () => {
-    const viewer = createViewer();
-    const material = new PointCloudMaterial( viewer, {} );
-    material.registerUniform( { name: "u_extra", type: "float", initialValue: 1.0 } );
-
-    material.updatePointCloudMaterial( createStage( viewer ), createBox() );
-    expect( material.computePipelineOptions() ).toBeNull();
-} );
-
-
 // ---------------- compute の uniform ----------------
 
 test( "the compute uniforms keep the quad path layout as their prefix", () => {

@@ -19,6 +19,7 @@ import point_sprite_wgsl from "./point_sprite.wgsl";
 import punctual_wgsl from "./punctual.wgsl";
 import shadow_caster_wgsl from "./shadow_caster.wgsl";
 import sigmoid_wgsl from "./sigmoid.wgsl";
+import splat_depth_wgsl from "./splat_depth.wgsl";
 import tiles3d_uv_transform_wgsl from "./tiles3d_uv_transform.wgsl";
 import tonemap_inverse_wgsl from "./tonemap_inverse.wgsl";
 import transmittance_lut_wgsl from "./transmittance_lut.wgsl";
@@ -41,6 +42,7 @@ export const WGSL_INCLUDES: { [path: string]: string } = {
     "common/punctual.wgsl":           punctual_wgsl,
     "common/shadow_caster.wgsl":      shadow_caster_wgsl,
     "common/sigmoid.wgsl":            sigmoid_wgsl,
+    "common/splat_depth.wgsl":        splat_depth_wgsl,
     "common/tiles3d_uv_transform.wgsl": tiles3d_uv_transform_wgsl,
     "common/tonemap_inverse.wgsl":    tonemap_inverse_wgsl,
     "common/transmittance_lut.wgsl":  transmittance_lut_wgsl,

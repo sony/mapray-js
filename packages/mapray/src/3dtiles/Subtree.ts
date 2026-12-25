@@ -7,6 +7,9 @@ import { MaprayError, LogCode } from "../MaprayError";
 /** subtree バイナリ先頭 4 バイト "subt" (little endian) */
 const SUBTREE_MAGIC = 0x74627573;
 
+/** subtree バイナリのヘッダの version (Implicit Tiling「Subtree Binary Format」は常に 1) */
+const SUBTREE_VERSION = 1;
+
 /** subtree バイナリのヘッダ長 (magic + version + json 長 + binary 長) */
 const SUBTREE_HEADER_SIZE = 24;
 
@@ -413,6 +416,11 @@ class Subtree {
         if ( !is_binary ) {
             const str = decoder.decode( new Uint8Array( data_view.buffer, base, data_view.byteLength ) );
             return { json: JSON.parse( str ) as Subtree.SubtreeJson, internal_binary: new ArrayBuffer( 0 ) };
+        }
+
+        const version = data_view.getUint32( 4, true );
+        if ( version !== SUBTREE_VERSION ) {
+            throw new MaprayError( LogCode.PARSE_ERROR, `subtree version ${version} is not ${SUBTREE_VERSION}` );
         }
 
         const json_size = Number( data_view.getBigUint64( 8, true ) );

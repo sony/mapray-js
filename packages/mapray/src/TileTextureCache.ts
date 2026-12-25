@@ -603,6 +603,10 @@ class Belt {
         }
 
         const d_max = this._max_image_z;
+        if ( isNaN( zlimit ) ) {
+            // NaN のままだと、下の for ( ;; ) の終了条件 depth == d_lo が成り立たない
+            zlimit = d_min;
+        }
         const  d_lo = GeoMath.clamp( zlimit - 1, d_min, d_max );
         const  d_hi = GeoMath.clamp( zlimit,     d_min, d_max );
         let  tex_lo: CacheNode | null = null;

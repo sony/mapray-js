@@ -85,6 +85,147 @@ test("line opacity defaults to the table value after invalid input", () => {
     expect(e._opacity).toBe(1);
 });
 
+test.each([
+    ["geodesic", Entity.ArcType.GEODESIC],
+    ["rhumb", Entity.ArcType.RHUMB],
+    ["straight", Entity.ArcType.STRAIGHT],
+])("marker lines apply the arc type %s", (value, arc_type) => {
+    expect(createEntity(context(), line({ arc_type: value })).arc_type).toBe(arc_type);
+});
+
+test("paths apply the arc type", () => {
+    const e = createEntity(context(), { type: "path", points: POINTS.slice(0, 6), lengths: [3, 11], arc_type: "rhumb" });
+    expect(e.arc_type).toBe(Entity.ArcType.RHUMB);
+});
+
+test("omitted arc_type uses straight without warnings", () => {
+    const ctx = context();
+    const e = createEntity(ctx, line());
+    expect([e.arc_type, ctx.warn.mock.calls.length]).toEqual([Entity.ArcType.STRAIGHT, 0]);
+});
+
+test.each(["great_circle", "GEODESIC", null, 3])("an invalid arc_type %j uses the table default with one warning", value => {
+    const ctx = context();
+    const e = createEntity(ctx, line({ arc_type: value }));
+    expect([e.arc_type, ctx.warn.mock.calls]).toEqual([Entity.ArcType.STRAIGHT, [['arc_type of marker_line entity must be one of "straight", "geodesic", "rhumb"; ignored', expect.any(String), expect.any(String)]]]);
+});
+
+test("arc_type is kept when altitude_mode is clamp", () => {
+    const e = createEntity(context(), line({ altitude_mode: "clamp", arc_type: "geodesic" }));
+    expect([e.altitude_mode, e.arc_type]).toEqual([AltitudeMode.CLAMP, Entity.ArcType.GEODESIC]);
+});
+
+test.each(["marker_line", "path"])("entity keys of %s include arc_type", type => {
+    expect(entityKeys(type)).toContain("arc_type");
+});
+
+test("entity keys of polygon do not include arc_type", () => {
+    expect(entityKeys("polygon")).not.toContain("arc_type");
+});
+
+test("marker lines apply dash, dash_gap_color and dash_gap_opacity", () => {
+    const ctx = context();
+    const e = createEntity(ctx, line({ dash: [5, 3, 1], dash_gap_color: [0, 0.5, 1], dash_gap_opacity: 0.25 }));
+    expect([e.dash, Array.from(e.dash_gap_color), e.dash_gap_opacity, ctx.warn.mock.calls.length]).toEqual([[5, 3, 1], [0, 0.5, 1], 0.25, 0]);
+});
+
+test("paths apply dash", () => {
+    const e = createEntity(context(), { type: "path", points: POINTS.slice(0, 6), lengths: [3, 11], dash: [12, 3] });
+    expect(e.dash).toEqual([12, 3]);
+});
+
+test("omitted dash keys draw a solid line without warnings", () => {
+    const ctx = context();
+    const e = createEntity(ctx, line());
+    expect([e.dash, e.dash_gap_color, e.dash_gap_opacity, ctx.warn.mock.calls.length]).toEqual([[], null, 1, 0]);
+});
+
+test.each([["12,3"], [[-1, 2]], [[0, 0]], [[null]], [new Array(17).fill(1)]])("an invalid dash %j uses the table default with one warning", value => {
+    const ctx = context();
+    const e = createEntity(ctx, line({ dash: value }));
+    expect([e.dash, ctx.warn.mock.calls]).toEqual([[], [["dash of marker_line entity must be an array of up to 16 non-negative numbers whose sum is positive unless empty; ignored", expect.any(String), expect.any(String)]]]);
+});
+
+test("an invalid dash_gap_color is ignored with one warning", () => {
+    const ctx = context();
+    const e = createEntity(ctx, line({ dash_gap_color: [2, 0, 0] }));
+    expect([e.dash_gap_color, ctx.warn.mock.calls]).toEqual([null, [["dash_gap_color of marker_line entity must be an array of 3 numbers; ignored", expect.any(String), expect.any(String)]]]);
+});
+
+test.each([-0.1, 1.5, "1"])("an invalid dash_gap_opacity %j uses the table default with one warning", value => {
+    const ctx = context();
+    const e = createEntity(ctx, line({ dash_gap_opacity: value }));
+    expect([e.dash_gap_opacity, ctx.warn.mock.calls]).toEqual([1, [["dash_gap_opacity of marker_line entity must be a number in [0, 1]; ignored", expect.any(String), expect.any(String)]]]);
+});
+
+test.each(["marker_line", "path"])("entity keys of %s include the dash keys", type => {
+    expect(entityKeys(type)).toEqual(expect.arrayContaining(["dash", "dash_gap_color", "dash_gap_opacity"]));
+});
+
+test("marker lines apply outline_color and outline_width", () => {
+    const ctx = context();
+    const e = createEntity(ctx, line({ outline_color: [0, 0.5, 1], outline_width: 2 }));
+    expect([Array.from(e.outline_color), e.outline_width, ctx.warn.mock.calls.length]).toEqual([[0, 0.5, 1], 2, 0]);
+});
+
+test("paths apply outline_width", () => {
+    const e = createEntity(context(), { type: "path", points: POINTS.slice(0, 6), lengths: [3, 11], outline_width: 3 });
+    expect(e.outline_width).toBe(3);
+});
+
+test("omitted outline keys draw no outline without warnings", () => {
+    const ctx = context();
+    const e = createEntity(ctx, line());
+    expect([Array.from(e.outline_color), e.outline_width, e.getLineOutline(), ctx.warn.mock.calls.length]).toEqual([[0, 0, 0], 0, undefined, 0]);
+});
+
+test("an invalid outline_width uses the table default with one warning", () => {
+    const ctx = context();
+    const e = createEntity(ctx, line({ outline_width: -1 }));
+    expect([e.outline_width, ctx.warn.mock.calls]).toEqual([0, [["outline_width of marker_line entity must be a number in [0, Infinity]; ignored", expect.any(String), expect.any(String)]]]);
+});
+
+test("an invalid outline_color is ignored with one warning", () => {
+    const ctx = context();
+    const e = createEntity(ctx, line({ outline_color: [0, 0] }));
+    expect([Array.from(e.outline_color), ctx.warn.mock.calls]).toEqual([[0, 0, 0], [["outline_color of marker_line entity must be an array of 3 numbers; ignored", expect.any(String), expect.any(String)]]]);
+});
+
+test.each(["marker_line", "path"])("entity keys of %s include the outline keys", type => {
+    expect(entityKeys(type)).toEqual(expect.arrayContaining(["outline_color", "outline_width"]));
+});
+
+test("marker lines apply arc_height_ratio", () => {
+    expect(createEntity(context(), line({ arc_height_ratio: 0.5 })).arc_height_ratio).toBe(0.5);
+});
+
+test("paths apply arc_height_ratio", () => {
+    const e = createEntity(context(), { type: "path", points: POINTS.slice(0, 6), lengths: [3, 11], arc_height_ratio: 100 });
+    expect(e.arc_height_ratio).toBe(100);
+});
+
+test("omitted arc_height_ratio uses 0 without warnings", () => {
+    const ctx = context();
+    const e = createEntity(ctx, line());
+    expect([e.arc_height_ratio, ctx.warn.mock.calls.length]).toEqual([0, 0]);
+});
+
+test.each([-0.5, "1", null])("an invalid arc_height_ratio %j uses the table default with one warning", value => {
+    const ctx = context();
+    const e = createEntity(ctx, line({ arc_height_ratio: value }));
+    expect([e.arc_height_ratio, ctx.warn.mock.calls]).toEqual([0, [["arc_height_ratio of marker_line entity must be a number in [0, Infinity]; ignored", expect.any(String), expect.any(String)]]]);
+});
+
+test.each([0, 1])("arc_height_ratio %j with clamp is kept without warnings", value => {
+    const ctx = context();
+    const e = createEntity(ctx, line({ altitude_mode: "clamp", arc_height_ratio: value }));
+    expect([e.arc_height_ratio, ctx.warn.mock.calls.length]).toEqual([value, 0]);
+});
+
+test.each(["marker_line", "path"])("entity keys of %s include arc_height_ratio", type => {
+    expect(entityKeys(type)).toContain("arc_height_ratio");
+});
+
 test("path lengths are paired with points and the visible range is applied", () => {
     const e = createEntity(context(), { type: "path", points: POINTS.slice(0, 6), lengths: [3, 11], lower_length: 4, upper_length: 9 });
     expect(e).toBeInstanceOf(PathEntity);

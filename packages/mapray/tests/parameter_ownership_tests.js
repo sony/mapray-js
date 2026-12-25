@@ -290,6 +290,17 @@ test( "the Viewer constructor wires the owners through connectViewer only", () =
 } );
 
 
+test( "the Viewer constructor checks the render effects modes before creating anything", () => {
+    // 接続した後に投げると大気の接続が残り、同じ大気を次の Viewer で使えなくなる。
+    // canvas も container に足される前に投げる。
+    const src = fs.readFileSync( path.join( SRC_DIR, "Viewer.ts" ), "utf8" );
+    const check = src.indexOf( "RenderEffects.__checkOptions( options.render_effects )" );
+    expect( check ).toBeGreaterThan( 0 );
+    expect( check ).toBeLessThan( src.indexOf( "this._createCanvas(" ) );
+    expect( check ).toBeLessThan( src.indexOf( "ParameterRouting.connectViewer(" ) );
+} );
+
+
 // --- 2. 置き場は 1 つ ---------------------------------------------------------
 
 const ROUTED_NAME = /tonemap|illuminance|aureole|glow|intensity|radius|angular/;

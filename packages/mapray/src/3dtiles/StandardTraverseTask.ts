@@ -141,6 +141,11 @@ class StandartTraverseTask extends TraverseTask {
         // 親は、それ自身が絵に出るときだけ描く (走査の対象でも、絵に出ないノードがある)
         const draws_parent = this._frame_state.isNodeVisible( node );
 
+        // splat は箱のステンシルで切り抜けず、届いた子と親を重ねると密度が倍になるので、子がそろうまで親だけを描く
+        if ( empty.length > 0 && draws_parent && node.hasLoadedSplat() ) {
+            return [node];
+        }
+
         // 届いた子が無ければ、箱で切り抜くより親をそのまま描くほうが安い
         if ( loaded.length === 0 ) {
             return draws_parent ? [node] : [];

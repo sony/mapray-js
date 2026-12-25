@@ -1,7 +1,6 @@
 import RenderStage from "./RenderStage";
 import { Matrix } from "./GeoMath";
 import PointCloud from "./PointCloud";
-import Material from "./Material";
 import RenderState from "./gpu/RenderState";
 import Device from "./gpu/Device";
 import { cfa_assert } from "./util/assertion";
@@ -280,40 +279,12 @@ class PointCloudBoxRenderObject {
             }
             material.bindProgram();
             material.bindVertexAttribs( box.vertex_attribs );
-            PointCloudBoxRenderObject._sendRuntimeParameters( material );
             // GL を直接呼ぶ描画も同じ uniform を要求する。省くと u_point_size が既定の 10 のままで点が塗り潰される
             setParameters();
             ++render_stage.viewer.point_cloud_draw_counts.immediate;
             gl.drawArrays( gl.POINTS, first_point, point_count );
             gl.bindBuffer( gl.ARRAY_BUFFER, null );
         }, PointCloudBoxRenderObject._DRAW_STATE );
-    }
-
-
-    /** 公開 API で実行時に足された uniform の値をマテリアルのプログラムへ送る */
-    private static _sendRuntimeParameters( material: PointCloudMaterial ): void
-    {
-        // apply uniform values to the material
-        // @ts-ignore
-        for ( const [name, parameter] of material.parameters ) {
-            if ( parameter instanceof Material.Uniform ) {
-                if ( parameter.type === "float" ) {
-                    material.setFloat( name, parameter.value );
-                }
-                else if ( parameter.type === "vec3" ) {
-                    material.setVector3( name, parameter.value );
-                }
-                else if ( parameter.type === "ivec3" ) {
-                    material.setIVector3( name, parameter.value );
-                }
-                else if ( parameter.type === "int" ) {
-                    material.setInteger( name, parameter.value );
-                }
-                else {
-                    console.log("unsupported type: " + parameter.type);
-                }
-            }
-        }
     }
 
 

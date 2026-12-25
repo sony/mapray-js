@@ -184,15 +184,28 @@ export interface RootInfo {
 
 
 /**
+ * mapray cloud のデータセット情報
+ */
+export interface CloudInfo {
+
+    /** tileset の URL */
+    url: string;
+
+    /** 出典。要素の形は使う側で確かめる */
+    attributions: unknown[];
+}
+
+
+/**
  * mapray cloud のデータセット情報か。
  *
- * `url` と `attributions` を持つ JSON をデータセット情報と判定する。
+ * 文字列の `url` と配列の `attributions` を持つ JSON をデータセット情報と判定する。
  *
  * @param json  判定する JSON
  */
-export function isCloudInfo( json: object )
+export function isCloudInfo( json: object ): json is CloudInfo
 {
-    return "url" in json && "attributions" in json;
+    return "url" in json && typeof json.url === "string" && "attributions" in json && Array.isArray( json.attributions );
 }
 
 

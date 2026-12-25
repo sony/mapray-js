@@ -40,11 +40,15 @@ class WasmTool {
         // Emscripten モジュールを生成
         const es_module = await em_factory( {
             // 生成用プロパティを設定
-            wasmBinary: wasm_binary
+            wasmBinary: wasm_binary,
+            // wasmBinary を渡してもグルーは wasm の URL を組み立てる。既定の基準はページの URL で、
+            // about:blank や srcdoc の iframe では new URL() が Invalid URL を投げるので、基準を使わない
+            locateFile: ( path: string ) => path
         } );
 
         // 生成が済んだので生成用プロパティを削除
         delete es_module.wasmBinary;
+        delete es_module.locateFile;
 
         return es_module;
     }

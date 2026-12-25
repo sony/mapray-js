@@ -97,58 +97,60 @@ class DracoDecoder
 
         const attribute = decoder.GetAttributeByUniqueId( geometry, attribute_id );
 
-        let buffer;
-        let points;
+        let data_type;
+        let ArrayType;
 
         switch ( attribute.data_type() ) {
             case 1:  // DT_INT8
             case 11: // DT_BOOL
-                buffer = new draco.DracoInt8Array();
-                decoder.GetAttributeInt8ForAllPoints( geometry, attribute, buffer );
-                points = new Int8Array( buffer.size() );
+                data_type = draco.DT_INT8;
+                ArrayType = Int8Array;
                 break;
             case 2:  // DT_UINT8
-                buffer = new draco.DracoUInt8Array();
-                decoder.GetAttributeUInt8ForAllPoints( geometry, attribute, buffer );
-                points = new Uint8Array( buffer.size() );
+                data_type = draco.DT_UINT8;
+                ArrayType = Uint8Array;
                 break;
             case 3:  // DT_INT16
-                buffer = new draco.DracoInt16Array();
-                decoder.GetAttributeInt16ForAllPoints( geometry, attribute, buffer );
-                points = new Int16Array( buffer.size() );
+                data_type = draco.DT_INT16;
+                ArrayType = Int16Array;
                 break;
             case 4:  // DT_UINT16
-                buffer = new draco.DracoUInt16Array();
-                decoder.GetAttributeUInt16ForAllPoints( geometry, attribute, buffer );
-                points = new Uint16Array( buffer.size() );
+                data_type = draco.DT_UINT16;
+                ArrayType = Uint16Array;
                 break;
             case 5:  // DT_INT32
             case 7:  // DT_INT64
-                buffer = new draco.DracoInt32Array();
-                decoder.GetAttributeInt32ForAllPoints( geometry, attribute, buffer );
-                points = new Int32Array( buffer.size() );
+                data_type = draco.DT_INT32;
+                ArrayType = Int32Array;
                 break;
             case 6:  // DT_UINT32
             case 8:  // DT_UINT64
-                buffer = new draco.DracoUInt32Array();
-                decoder.GetAttributeUInt32ForAllPoints( geometry, attribute, buffer );
-                points = new Uint32Array( buffer.size() );
+                data_type = draco.DT_UINT32;
+                ArrayType = Uint32Array;
                 break;
             case 9:  // DT_FLOAT32
             case 10: // DT_FLOAT64
-                buffer = new draco.DracoFloat32Array();
-                decoder.GetAttributeFloatForAllPoints( geometry, attribute, buffer );
-                points = new Float32Array( buffer.size() );
+                data_type = draco.DT_FLOAT32;
+                ArrayType = Float32Array;
                 break;
+            default:
+                throw new Error( `Draco attribute ${attribute_id} has an unsupported data type ${attribute.data_type()}` );
         }
 
-        for ( let i = 0; i < buffer.size(); ++i ) {
-            points[i] =  buffer.GetValue( i );
+        const num_values = geometry.num_points() * attribute.num_components();
+        const byte_length = num_values * ArrayType.BYTES_PER_ELEMENT;
+
+        const ptr = draco._malloc( byte_length );
+        try {
+            if ( !decoder.GetAttributeDataArrayForAllPoints( geometry, attribute, data_type, byte_length, ptr ) ) {
+                throw new Error( `draco::GetAttributeDataArrayForAllPoints failed for attribute ${attribute_id}` );
+            }
+            // 取り出し中に wasm のメモリが伸びると HEAP のビューは作り直されるので、取り出しの後で参照する
+            return new ArrayType( draco.HEAPU8.buffer, ptr, num_values ).slice().buffer;
         }
-
-        draco.destroy( buffer );
-
-        return points.buffer;
+        finally {
+            draco._free( ptr );
+        }
     }
 
     /**
@@ -187,22 +189,19 @@ class DracoDecoder
             draco.destroy( index_buffer );
         }
         else {
-            const num_faces = geometry.num_faces();
-            const num_indices = num_faces * 3;
+            const num_indices = geometry.num_faces() * 3;
+            const byte_length = num_indices * 4;
 
-            indices = new Uint32Array( num_indices );
-
-            const index_buffer = new draco.DracoUInt32Array();
-
-            for ( let i = 0; i < num_faces; ++i ) {
-                decoder.GetFaceFromMesh( geometry, i, index_buffer );
-                const index = i * 3;
-                indices[index] = index_buffer.GetValue(0);
-                indices[index + 1] = index_buffer.GetValue(1);
-                indices[index + 2] = index_buffer.GetValue(2);
+            const ptr = draco._malloc( byte_length );
+            try {
+                if ( !decoder.GetTrianglesUInt32Array( geometry, byte_length, ptr ) ) {
+                    throw new Error( "draco::GetTrianglesUInt32Array failed" );
+                }
+                indices = new Uint32Array( draco.HEAPU8.buffer, ptr, num_indices ).slice();
             }
-
-            draco.destroy( index_buffer );
+            finally {
+                draco._free( ptr );
+            }
         }
 
         return indices.buffer;

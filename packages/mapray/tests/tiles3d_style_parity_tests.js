@@ -51,6 +51,15 @@ test( "hsl() / hsla() follow the CSS Color 4 hue-to-rgb conversion", () => {
 } );
 
 
+test.each( [
+    // 色相 2.5 と -1.5 は 1 周ずつ折り返して 0.5 (180deg) = #00ffff
+    [ "hsl(2.5, 1, 0.5)" ],
+    [ "hsl(-1.5, 1, 0.5)" ],
+] )( "%s wraps the hue by whole turns to hsl(0.5, 1, 0.5)", ( source ) => {
+    expectColor( Tiles3DStyleExpression.parse( source ).evaluate( {} ), [ 0, 1, 1, 1 ] );
+} );
+
+
 // ---- style JSON 全体: OGC Styling の式例に対する結果を定数で固定 ----
 
 // 各行は style JSON と props から、期待する show と color を出す。

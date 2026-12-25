@@ -36,6 +36,7 @@ function createViewerStub( light_shadow, depth_materials = {} )
     viewer._tile_texture_cache = { dispose: noop };
     viewer._layers = { dispose: noop };
     viewer._b3d_collection = { clearScenes: noop };
+    viewer._gaussian_splat_collection = { dispose: noop };
     viewer._scene = { cancelLoaders: noop, clearEntities: noop, dispose: noop };
     viewer._material_cache = new MaterialCache();
     viewer._logo_controller = { destroy: noop };

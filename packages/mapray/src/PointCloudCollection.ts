@@ -70,6 +70,8 @@ class PointCloudCollection {
     /**
      * 点群オブジェクトを追加
      *
+     * 点群の初期化に失敗したときは、追加した点群をコレクションから外して破棄し、その例外で拒否する。
+     *
      * @param item 点群プロバイダ
      * @param options 追加のオプション
      * @return 追加された点群
@@ -82,6 +84,8 @@ class PointCloudCollection {
 
     /**
      * 点群オブジェクトを指定した位置に追加
+     *
+     * 点群の初期化に失敗したときは、追加した点群をコレクションから外して破棄し、その例外で拒否する。
      *
      * @param index  番号
      * @param item 点群プロバイダ

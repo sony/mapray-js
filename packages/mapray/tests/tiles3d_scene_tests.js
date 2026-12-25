@@ -12,7 +12,7 @@ import Resource from "../dist/es/Resource";
 import Tiles3DStyle from "../dist/es/3dtiles/style/Tiles3DStyle";
 import ShadowDirtyState from "../dist/es/ShadowDirtyState";
 import { MaprayError } from "../dist/es/MaprayError";
-import { createBoxVolumeAt, createAttributionSceneMock, flushMicrotasks, createStyleSceneStub, createSceneMock, loadErrorFields } from "./helpers/tiles3d";
+import { createBoxVolumeAt, createAttributionSceneMock, flushMicrotasks, createStyleSceneStub, createSceneMock, loadErrorFields, createStageMock } from "./helpers/tiles3d";
 import { createGLStub } from "./mocks/webgl2-stub.cjs";
 import { createGLEnvStub } from "./mocks/glenv-stub.js";
 import { withLogger, collectLogs } from "./helpers/logs";
@@ -46,6 +46,85 @@ test( "Tiles3DScene takes the vertical offset from the options and from setVerti
 
     scene.setVerticalOffset( -80 );
     expect( scene.vertical_offset ).toBe( -80 );
+} );
+
+
+describe( "Tiles3DScene splat SH degrees", () => {
+
+    function create( options, log = () => {} )
+    {
+        const viewer = { glenv: createGLEnvStub( createGLStub() ), atmosphere: undefined, attribution_controller: {},
+                         getVisibility: () => true, scene: { punctual_ready: false }, log };
+        const provider = { init: () => new Promise( () => {} ) };
+        return new Tiles3DScene( { viewer, shader_cache: {} }, provider, { getThreadCount: () => 1 }, options );
+    }
+
+    test.each( [ "splat_sh_degree", "splat_max_sh_degree" ] )( "%s is 3 by default", ( name ) => {
+        expect( create()[name] ).toBe( 3 );
+    } );
+
+    test.each( [
+        [ "splat_sh_degree", -1 ],
+        [ "splat_sh_degree", 2.7 ],
+        [ "splat_max_sh_degree", 7 ],
+        [ "splat_max_sh_degree", NaN ],
+    ] )( "keeps %s %s from the options as given", ( name, value ) => {
+        expect( create( { [name]: value } )[name] ).toBe( value );
+    } );
+
+    test( "keeps the degree passed to setSplatShDegree as given", () => {
+        const scene = create();
+        scene.setSplatShDegree( -1 );
+        expect( scene.splat_sh_degree ).toBe( -1 );
+    } );
+
+    test.each( [
+        [ 2.7, 2 ],
+        [ 5,   5 ],
+        [ -1,  0 ],
+        [ NaN, 3 ],
+    ] )( "draws with a splat SH degree of %s as %s", ( degree, want ) => {
+        expect( create( { splat_sh_degree: degree } ).splatShDegreeToDraw() ).toBe( want );
+    } );
+
+    test( "logs an invalid splat SH degree once while it stays invalid", () => {
+        const log = jest.fn();
+        const scene = create( { splat_sh_degree: NaN }, log );
+        scene.splatShDegreeToDraw();
+        scene.splatShDegreeToDraw();
+        expect( log.mock.calls.map( ( [ e ] ) => [ e.code, e.feature, e.target ] ) )
+            .toEqual( [ [ "invalid_value", "Tiles3DScene.setSplatShDegree()", scene ] ] );
+    } );
+
+    test( "logs an invalid splat SH degree again after a valid one", () => {
+        const log = jest.fn();
+        const scene = create( { splat_sh_degree: -1 }, log );
+        scene.splatShDegreeToDraw();
+        scene.setSplatShDegree( 1 );
+        scene.splatShDegreeToDraw();
+        scene.setSplatShDegree( -2 );
+        scene.splatShDegreeToDraw();
+        expect( log ).toHaveBeenCalledTimes( 2 );
+    } );
+
+    test.each( [
+        [ 7,   3 ],
+        [ 1.5, 1 ],
+        [ -1,  0 ],
+        [ NaN, 3 ],
+    ] )( "loads with a splat max SH degree of %s as %s", ( degree, want ) => {
+        expect( create( { splat_max_sh_degree: degree } ).splatMaxShDegreeToLoad() ).toBe( want );
+    } );
+
+    test( "logs an invalid splat max SH degree once for the scene", () => {
+        const log = jest.fn();
+        const scene = create( { splat_max_sh_degree: -1 }, log );
+        scene.splatMaxShDegreeToLoad();
+        scene.splatMaxShDegreeToLoad();
+        expect( log.mock.calls.map( ( [ e ] ) => [ e.code, e.feature, e.target ] ) )
+            .toEqual( [ [ "invalid_value", "Tiles3DScene.Option.splat_max_sh_degree", scene ] ] );
+    } );
+
 } );
 
 
@@ -205,6 +284,33 @@ test( "Tiles3DScene stops shadow caster collection, depth drawing, and hashing o
     expect( scene.encodeShadowCasters( {} ) ).toBe( 0 );
     expect( depth_calls ).toBe( 1 );
     expect( hashOf() ).toBe( emptyHash() );
+} );
+
+
+// splat は影を落とさないので、splat だけのシーンは影のために走査しない (走査すると画面外のタイルを読む)
+test( "Tiles3DScene skips the shadow caster traversal while it has loaded only splats", () => {
+    let traversals = 0;
+    let shadow_tiles = [ {} ];
+    const scene = Object.create( Tiles3DScene.prototype );
+    Object.assign( scene, {
+        _canceled: false, _draw_failed: false, _visibility: true, _frame_count: 0,
+        _sse_threshold: 16, _lod_factor: 1, _cache_delete_interval: 1, _min_distance: 0, _max_distance: Infinity,
+        _owner: { viewer: withLogger( { getVisibility: () => true } ) },
+        _tile_tree: {
+            collectShadowCasters: () => { traversals++; },
+            clearShadowCasters: () => { shadow_tiles = []; },
+        },
+    } );
+    const stage = createStageMock( [ 0, 0, 0 ] );
+
+    scene.noteLoadedContent( "splat" );
+    scene.collectShadowCasters( stage, [] );
+    expect( traversals ).toBe( 0 );
+    expect( shadow_tiles ).toEqual( [] );
+
+    scene.noteLoadedContent( "mesh" );
+    scene.collectShadowCasters( stage, [] );
+    expect( traversals ).toBe( 1 );
 } );
 
 

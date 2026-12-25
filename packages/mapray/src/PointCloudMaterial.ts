@@ -65,8 +65,7 @@ class PointCloudMaterial extends Material {
     /**
      * この箱を GL を直接呼ぶ描画で描くか
      *
-     * 継承したマテリアルのフックと名前で送る uniform、実行時に足された uniform / 頂点属性は、
-     * マテリアル自身の GLSL プログラムにしか届かない。箱の追加頂点バッファもディスクリプタのスロット 0 には入らない
+     * 継承したマテリアルのフックと名前で送る uniform は、マテリアル自身の GLSL プログラムにしか届かない。箱の追加頂点バッファもディスクリプタのスロット 0 には入らない
      */
     private _draws_immediately: boolean = false;
 
@@ -102,7 +101,6 @@ class PointCloudMaterial extends Material {
                 return;
             }
         }
-        await this._validateParameters( point_cloud );
     }
 
 
@@ -119,35 +117,6 @@ class PointCloudMaterial extends Material {
 
 
     /**
-     * 登録済みの頂点属性が点群データ側に存在するかを検証します。
-     */
-    private async _validateParameters( point_cloud: PointCloud ): Promise<void>
-    {
-        await point_cloud.provider.init();
-        const metadata = point_cloud.provider.getMetadata();
-
-        ENTRIES: for ( const [name, parameter] of this.parameters.entries() ) {
-            if ( parameter instanceof Material.VertexAttribute ) {
-                if ( !metadata ) {
-                    console.error( `Error: PointCloud data doesn't have metadata: ${parameter.name} is required by the renderer.` );
-                    break ENTRIES;
-                }
-                for ( const metadataEntry of metadata.entries ) {
-                    if ( parameter.name === metadataEntry.name ) {
-                        if ( metadataEntry.type !== "float32" || parameter.type !== "float" ) {
-                            console.error( `Error: ${parameter.name} was found. But type didn't match. ${metadataEntry.type} - ${parameter.type}` );
-                            break;
-                        }
-                        continue ENTRIES;
-                    }
-                }
-                console.error( `Error: ${parameter.name} couldn't be found in the PointCloud data.` );
-            }
-        }
-    }
-
-
-    /**
      * 点群のマテリアルの継承に使う ({@link PointCloudMaterial})。
      * @experimental
      */
@@ -155,7 +124,7 @@ class PointCloudMaterial extends Material {
     {
         const id = this.getShaderId( stage, box );
 
-        this._draws_immediately = !this.is_builtin || this.parameters.size > 0 || box.has_extra_vertex_buffers;
+        this._draws_immediately = !this.is_builtin || box.has_extra_vertex_buffers;
 
         // 合成結果はバリアントごとに 1 回だけ作る
         let sources = this._sources.get( id );

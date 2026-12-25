@@ -17,7 +17,7 @@ function align4( n )
 }
 
 
-async function encodeDracoMesh( { positions, indices, feature_ids } )
+async function encodeDracoMesh( { positions, indices, feature_ids, edgebreaker = false } )
 {
     // eslint-disable-next-line
     const draco3d = require( "draco3d" );
@@ -35,6 +35,10 @@ async function encodeDracoMesh( { positions, indices, feature_ids } )
 
     const encoder = new enc.Encoder();
     encoder.SetSpeedOptions( 10, 10 );
+    if ( edgebreaker ) {
+        // 速度 10 は sequential を選ぶ。縮退した三角形を落とすのは edgebreaker だけ
+        encoder.SetEncodingMethod( enc.MESH_EDGEBREAKER_ENCODING );
+    }
     encoder.SetAttributeQuantization( enc.POSITION, 16 );
 
     const out = new enc.DracoInt8Array();
@@ -199,6 +203,28 @@ test( "Draco POSITION accessor.count smaller than the decoded point count is cor
     // 頂点側が切り捨てられていれば、インデックスは確保された頂点数を超えて参照してしまう
     const indices = new Uint32Array( message.model_data[0].indices.buffer );
     expect( Math.max( ...indices ) ).toBeLessThan( message.model_data[0].num_vertices );
+} );
+
+
+test( "a Draco index accessor.count that still counts a degenerate triangle dropped by edgebreaker is corrected to the decoded count", async () => {
+    // 3 つ目の面 (0, 2, 2) は縮退している。頂点 0 と 2 は他の面でも使うので展開後の点数は 4 のまま
+    const indices = new Uint32Array( [ 0, 1, 2,  0, 2, 3,  0, 2, 2 ] );
+    const { buffer: drc, position_attr_id } = await encodeDracoMesh( {
+        positions: QUAD_POSITIONS, indices, edgebreaker: true,
+    } );
+
+    const gltf_json = createDracoGltfJson( {
+        bufferview_byte_length: drc.byteLength,
+        position_count: 4,
+        position_attr_id,
+        index_count: indices.length,  // エンコード前の 9
+    } );
+
+    const message = await loadInWorker( { buffer: buildGlb( gltf_json, drc ), transform: translationTransform( RTC ) } );
+
+    expect( message.error ).toBeUndefined();
+    // 縮退していない 2 面 × 3
+    expect( new Uint32Array( message.model_data[0].indices.buffer ).length ).toBe( 6 );
 } );
 
 

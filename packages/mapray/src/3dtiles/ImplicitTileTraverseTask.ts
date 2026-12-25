@@ -85,7 +85,14 @@ class ImplicitTileTraverseTask extends TraverseTask {
         }
 
         const mesh_nodes = this._getMeshNodes( node );
-        if ( !this._isChildMeshLoaded( mesh_nodes ) ) {
+        // ADD の splat の親は子を待たず、届いた子と一緒に描く。下の分岐は親を _post_render_nodes に回すので、splat が集められず描かれない
+        const is_add_splat = node.getRefine() === "ADD" && node.hasLoadedSplat();
+        if ( !this._isChildMeshLoaded( mesh_nodes ) && !is_add_splat ) {
+            // splat は箱のステンシルで切り抜けず、届いた子と親を重ねると密度が倍になるので、子がそろうまで親だけを描く
+            if ( node.hasLoadedSplat() && this._frame_state.isNodeVisible( node ) ) {
+                return [node];
+            }
+
             const result = [];
             // 直接の子でなく各枝の最初のメッシュを見る。content の無い子を返すと、その下のメッシュも親も描かれず穴になる
             for ( const child of mesh_nodes ) {

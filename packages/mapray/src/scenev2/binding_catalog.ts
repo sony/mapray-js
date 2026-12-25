@@ -40,6 +40,7 @@ const COLOR: AnimatableParameter = { types: ["vector3"], range: UNIT };
 const OPACITY: AnimatableParameter = { types: ["number"], range: UNIT };
 const NUMBER: AnimatableParameter = { types: ["number"] };
 const LINE_WIDTH: AnimatableParameter = { binding: "width", types: ["number"], range: NON_NEGATIVE };
+const OUTLINE_WIDTH: AnimatableParameter = { types: ["number"], range: NON_NEGATIVE };
 const POSITION: AnimatableParameter = { types: ["vector3"] };
 const TEXT_COLOR: AnimatableParameter = { types: ["vector3", "vector4"], loader: true, range: UNIT };
 const SIZE: AnimatableParameter = { types: ["vector2"], range: POSITIVE };
@@ -52,8 +53,14 @@ export const ANIMATABLE_PARAMETERS: Readonly<Record<string, Readonly<Record<stri
         orientation: { types: ["vector3", "vector4"] },
         scale: { types: ["vector3"] },
     },
-    marker_line: { color: COLOR, opacity: OPACITY, line_width: LINE_WIDTH },
-    path: { color: COLOR, opacity: OPACITY, line_width: LINE_WIDTH, lower_length: NUMBER, upper_length: NUMBER },
+    marker_line: {
+        color: COLOR, opacity: OPACITY, line_width: LINE_WIDTH,
+        dash_gap_color: COLOR, dash_gap_opacity: OPACITY, outline_color: COLOR, outline_width: OUTLINE_WIDTH,
+    },
+    path: {
+        color: COLOR, opacity: OPACITY, line_width: LINE_WIDTH, lower_length: NUMBER, upper_length: NUMBER,
+        dash_gap_color: COLOR, dash_gap_opacity: OPACITY, outline_color: COLOR, outline_width: OUTLINE_WIDTH,
+    },
     polygon: { color: COLOR, opacity: OPACITY, extruded_height: { binding: "height", types: ["number"] } },
     text: {
         position: POSITION, color: TEXT_COLOR,

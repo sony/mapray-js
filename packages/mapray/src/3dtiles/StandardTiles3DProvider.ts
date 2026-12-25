@@ -82,6 +82,9 @@ export interface Option extends Tiles3DProvider.Option {
  */
 export class Hook implements Tiles3DProvider.Hook {
 
+    /** コンストラクタに渡されたリソース (tileset か cloud info)。init() のたびにここから読む */
+    private _info_resource: Resource;
+
     private _resource: Resource;
 
     private _attributions: readonly ( string | Attribution.Json )[];
@@ -94,14 +97,15 @@ export class Hook implements Tiles3DProvider.Hook {
     constructor( resource: Resource | StandardTiles3DProvider.ResourceInfo, attributions?: readonly ( string | Attribution.Json )[] )
     {
         if ( resource instanceof Resource ) {
-            this._resource = resource;
+            this._info_resource = resource;
         }
         else if ( resource.url ) {
-            this._resource = new URLResource( resource.url, resource.option );
+            this._info_resource = new URLResource( resource.url, resource.option );
         }
         else {
             throw new Error( "unsupported resource" );
         }
+        this._resource = this._info_resource;
         this._attributions = Object.freeze( ( attributions ?? [] ).map( copyAttributionSource ) );
     }
 
@@ -130,9 +134,10 @@ export class Hook implements Tiles3DProvider.Hook {
     private async _loadRootInfo( options?: Tiles3DProvider.RequestOption ): Promise<Tiles3DProvider.RootInfo>
     {
         const load_opts = options?.signal ? { signal: options.signal } : undefined;
-        const json = await this._resource.loadAsJson( load_opts );
+        const json = await this._info_resource.loadAsJson( load_opts );
 
         if ( !Tiles3DProvider.isCloudInfo( json ) ) {
+            this._resource = this._info_resource;
             return {
                 tile_json: json as TileJson,
                 attributions: [ ...this._attributions ]
@@ -142,10 +147,8 @@ export class Hook implements Tiles3DProvider.Hook {
         const attributions: ( string | Attribution.Json )[] = [ ...this._attributions ];
 
         // logo_display は Mapray Cloud から読んだときだけ使う
-        const trusted = this._resource.isFromMaprayCloud();
-        // @ts-ignore: isCloudInfo は型述語ではないので json は object のまま
-        const json_attributions: unknown = json.attributions;
-        for ( const attribution of Array.isArray( json_attributions ) ? json_attributions : [] ) {
+        const trusted = this._info_resource.isFromMaprayCloud();
+        for ( const attribution of json.attributions ) {
             // 形が合わない要素は捨てる。文字列はそのまま、オブジェクトは Attribution.createFromJson() が項目をそろえる
             if ( typeof attribution !== "string" && ( attribution === null || typeof attribution !== "object" ) ) {
                 continue;
@@ -154,8 +157,7 @@ export class Hook implements Tiles3DProvider.Hook {
             attributions.push( trusted || typeof copy === "string" ? copy : dropLogoDisplay( [ copy ] )[0] );
         }
 
-        // @ts-ignore: 同上
-        this._resource = this._resource.resolveResource( json.url as string );
+        this._resource = this._info_resource.resolveResource( json.url );
 
         const tile_json = await this._resource.loadAsJson( load_opts );
         return {

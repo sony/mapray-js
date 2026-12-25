@@ -80,6 +80,7 @@ function createStage( viewer, { target = "SCENE", planes = [], encode = false } 
         pushed: [],
         encodeOrSkipPrimitive() {},
         encodeOpaquePrimitives: RenderStage.prototype.encodeOpaquePrimitives,
+        drawPendingGaussianSplats: () => {},
         requested: [],
         encodeRenderable( _pass, material, renderable ) { this.requested.push( { material, renderable } ); return true; },
     };

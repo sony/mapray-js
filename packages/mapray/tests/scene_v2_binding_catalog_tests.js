@@ -30,8 +30,8 @@ const ref = property => ({ target: "a", pointer: [property] });
 
 test.each([
     ["model", ["position", "orientation", "scale"]],
-    ["marker_line", ["color", "opacity", "line_width"]],
-    ["path", ["color", "opacity", "line_width", "lower_length", "upper_length"]],
+    ["marker_line", ["color", "opacity", "line_width", "dash_gap_color", "dash_gap_opacity", "outline_color", "outline_width"]],
+    ["path", ["color", "opacity", "line_width", "lower_length", "upper_length", "dash_gap_color", "dash_gap_opacity", "outline_color", "outline_width"]],
     ["polygon", ["color", "opacity", "extruded_height"]],
     ["text", ["position", "color", "text", "font_size", "font_style", "font_weight", "stroke_color", "stroke_line_width", "background_color"]],
     ["text_pin", ["position", "text", "fg_color", "bg_color", "size"]],
@@ -103,6 +103,10 @@ test.each([
     ["text", "color", [[0.2, 0.4, 0.6, 0.8], [0.3, 0.5, 0.7, 1.1]], [1]],
     ["text", "font_style", ["normal", "italic", "oblique", "slanted"], [3]],
     ["text", "font_weight", ["normal", "bold", "light"], [2]],
+    ["marker_line", "dash_gap_color", [[0.2, 0.4, 0.6], [0.3, -0.1, 0.7]], [1]],
+    ["path", "dash_gap_opacity", [0.2, 1.1, -0.1], [1, 2]],
+    ["path", "outline_color", [[0.2, 0.4, 0.6], [0.3, 1.1, 0.7]], [1]],
+    ["marker_line", "outline_width", [0, -1, 3], [1]],
     ["path", "lower_length", [-3, 7], []],
     ["polygon", "extruded_height", [-3, 7], []],
     ["image_icon", "image", ["./a.png", "", "./b.png"], [1]],
@@ -191,6 +195,28 @@ test.each([["color", "color"], ["stroke_color", "stroke_color"], ["background_co
         expect(entity.entries[0][TEXT_ENTRY_GETTERS[read]]()[3]).toBe(1);
     },
 );
+
+test.each([
+    ["marker_line", "dash_gap_color", "vector3", [0.2, 0.4, 0.6], e => Array.from(e.dash_gap_color)],
+    ["path", "dash_gap_color", "vector3", [0.2, 0.4, 0.6], e => Array.from(e.dash_gap_color)],
+    ["marker_line", "dash_gap_opacity", "number", 0.3, e => e.dash_gap_opacity],
+    ["path", "dash_gap_opacity", "number", 0.3, e => e.dash_gap_opacity],
+    ["marker_line", "outline_color", "vector3", [0.2, 0.4, 0.6], e => Array.from(e.outline_color)],
+    ["path", "outline_color", "vector3", [0.2, 0.4, 0.6], e => Array.from(e.outline_color)],
+    ["marker_line", "outline_width", "number", 3, e => e.outline_width],
+    ["path", "outline_width", "number", 3, e => e.outline_width],
+])("%s %s is updated through the entity binding", (type, property, type_name, value, read) => {
+    const points = [139, 35, 12, 140, 36, 23];
+    const entity = createEntity(context(), type === "path" ? { type, points, lengths: [0, 1] } : { type, points });
+    const slot = resolveEntitySlot({ entity, type }, ref(property), "a#/" + property, jest.fn());
+    const updater = new Updater();
+    const curve = new ConstantCurve(Type.find(type_name));
+    curve.setConstantValue(value);
+    slot.bind(updater, curve);
+    updater.update(Time.fromNumber(2));
+    expect(read(entity)).toEqual(value);
+    slot.unbind();
+});
 
 function bindPosition(entity, type = "text") {
     const slot = resolveEntitySlot({ entity, type }, ref("position"), "a#/position", jest.fn());

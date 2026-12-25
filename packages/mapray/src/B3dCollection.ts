@@ -8,6 +8,7 @@ import type B3dSceneBase from "./B3dSceneBase";
 import WasmTool from "./WasmTool";
 import b3dtile_base64 from "./wasm/b3dtile.wasm";
 import Tiles3DScene from "./3dtiles/Tiles3DScene";
+import type TileSplat from "./3dtiles/TileSplat";
 import Tiles3DMeshLoader from "./3dtiles/MeshLoader";
 import type Tiles3DProvider from "./3dtiles/Tiles3DProvider";
 import type { Vector3, Vector4 } from "./GeoMath";
@@ -206,6 +207,23 @@ class B3dCollection {
         this._b3d_scenes.add( scene );
 
         return scene;
+    }
+
+
+    /**
+     * このフレームの描画で選んだ 3D Tiles のタイルの splat を、そのシーンと組にして 1 つずつ `add` へ渡す
+     *
+     * @internal
+     */
+    collectRenderSplats( add: ( scene: Tiles3DScene, splat: TileSplat ) => void ): void
+    {
+        const splats: TileSplat[] = [];
+        for ( const scene of this._b3d_scenes ) {
+            if ( !( scene instanceof Tiles3DScene ) ) continue;
+            splats.length = 0;
+            scene.collectRenderSplats( splats );
+            for ( const splat of splats ) add( scene, splat );
+        }
     }
 
 

@@ -188,6 +188,7 @@ test( "the scene snapshot is taken once, after other opaque entities and before 
         getRenderTarget:      () => "SCENE",
         encodeOrSkipPrimitive: primitive => primitive.record(),
         encodeOpaquePrimitives: RenderStage.prototype.encodeOpaquePrimitives,
+        drawPendingGaussianSplats: () => {},
         onPushPrimitive:      () => {},
         captureSceneSnapshot: () => draws.push( "snapshot" ),
         beginSnapshotMipmaps: () => draws.push( "mipmaps" ),
@@ -220,6 +221,7 @@ test( "on WebGL2 drawPbrMeshes marks the opaque faces through the render state a
         getRenderTarget:       () => "SCENE",
         encodeOrSkipPrimitive: ( primitive, state ) => { primitive.record(); states[draws[draws.length - 1]] = state; },
         encodeOpaquePrimitives: RenderStage.prototype.encodeOpaquePrimitives,
+        drawPendingGaussianSplats: () => {},
         onPushPrimitive:       () => {},
         captureSceneSnapshot:  () => {},
     };
@@ -249,6 +251,7 @@ test.each( [ [ "SCENE", true ], [ "RID", false ] ] )(
         getRenderTarget:       () => target,
         encodeOrSkipPrimitive: ( primitive, state ) => calls.push( [ primitive, state ] ),
         encodeOpaquePrimitives: RenderStage.prototype.encodeOpaquePrimitives,
+        drawPendingGaussianSplats: () => {},
     };
     const a = {}, b = {};
     stub.clear();
@@ -301,6 +304,7 @@ test( "on WebGPU the entity primitives without a pipeline are noted and not draw
         // ディスクリプタを持つマテリアルが無いので、RenderStage は描かずに名前を残す
         encodeOrSkipPrimitive: primitive => skipped.push( primitive ),
         encodeOpaquePrimitives: RenderStage.prototype.encodeOpaquePrimitives,
+        drawPendingGaussianSplats: () => {},
     };
     stub.clear();
     scene.drawPbrMeshes( stage );
@@ -337,6 +341,7 @@ test( "transmissive node renderables are drawn after the water with the snapshot
         getRenderTarget:      () => "SCENE",
         encodeOrSkipPrimitive: primitive => primitive.record(),
         encodeOpaquePrimitives: RenderStage.prototype.encodeOpaquePrimitives,
+        drawPendingGaussianSplats: () => {},
         encodeRenderable( _pass, material ) { draws.push( material.name ); return true; },
         gocs_to_view:         GeoMath.setIdentity( GeoMath.createMatrix() ),
         getVolumePlanes:      () => [],
@@ -399,6 +404,7 @@ test( "no snapshot is taken when no entity reads it", () => {
         getRenderTarget:      () => "SCENE",
         encodeOrSkipPrimitive: primitive => primitive.record(),
         encodeOpaquePrimitives: RenderStage.prototype.encodeOpaquePrimitives,
+        drawPendingGaussianSplats: () => {},
         onPushPrimitive:      () => {},
         captureSceneSnapshot: () => draws.push( "snapshot" ),
     };
@@ -689,6 +695,7 @@ test( "Scene draws anchor primitives in ascending numeric z_index order", () => 
     const stage = { getRenderTarget: () => null, setTranslucentMode: () => {},
                     encodeOrSkipPrimitive: primitive => drawn.push( primitive.z_index ),
                     encodeOpaquePrimitives: RenderStage.prototype.encodeOpaquePrimitives,
+                    drawPendingGaussianSplats: () => {},
                     encodeRenderable: () => false };
 
     scene._draw_anchor_primitives( stage, map );

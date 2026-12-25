@@ -378,7 +378,6 @@ describe( "an app material that calls GL directly", () => {
             super( glenv, "void main(){}", "void main(){}" );
             this._set_parameters = set_parameters;
             this._is_translucent = is_translucent;
-            this.parameters = new Map();
         }
         selectDrawMaterial() { return this; }
         isDoubleSided() { return false; }
@@ -502,8 +501,13 @@ describe( "an app material that calls GL directly", () => {
 test( "only TextureBinder.ts calls raw texture binding or deletion methods in src", () => {
     const SRC_DIR = path.join( __dirname, "..", "src" );
     const stripComments = src => src.replace( /\/\*[\s\S]*?\*\//g, "" ).replace( /\/\/[^\n]*/g, "" );
-    const walk = dir => fs.readdirSync( dir, { withFileTypes: true } ).flatMap(
-        e => e.isDirectory() ? walk( path.join( dir, e.name ) ) : [ path.join( dir, e.name ) ] );
+    // worker/dist はビルドが生成する worker のバンドルで、エンジンのソースではない。1 行が 1 MB 近くあり、下の正規表現で数分かかる
+    const GENERATED_DIR = path.join( SRC_DIR, "worker", "dist" );
+    const walk = dir => fs.readdirSync( dir, { withFileTypes: true } ).flatMap( e => {
+        const full = path.join( dir, e.name );
+        if ( !e.isDirectory() ) return [ full ];
+        return full === GENERATED_DIR ? [] : walk( full );
+    } );
 
     // deleteTexture は受け手の名前を問わずに拾い、TextureBinder を受け手にした呼び出し
     // (binder.deleteTexture・TextureBinder.of( gl ).deleteTexture) だけを除く

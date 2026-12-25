@@ -1,7 +1,7 @@
 import { resolveGltfUrl } from "../gltf/resolveGltfUrl";
 import MeshBinary from "../worker/3dtiles/MeshBinary";
 import GLEnv from "../GLEnv";
-import GeoMath, { Vector3 } from "../GeoMath";
+import GeoMath, { Matrix, Vector3 } from "../GeoMath";
 import type { Tiles3DLoadScene } from "./Tiles3DLoadContext";
 import { MaprayError, LogCode, LogSource, LogLevel, logOnce } from "../MaprayError";
 import Tiles3DNodeContent from "./Tiles3DNodeContent";
@@ -12,6 +12,8 @@ import { isAllowedContentUri, resolveContentUri } from "./ContentUri";
 import { validateB3dmHeader, b3dmGlbRange } from "./validateTileHeader";
 import MeshWorkerPool from "./MeshWorkerPool";
 import TileMeshBuilder from "./TileMeshBuilder";
+import TileSplat from "./TileSplat";
+import { splat_worker_client } from "../splat/SplatWorkerClient";
 
 
 /** GLB の先頭マジック "glTF" と、最初のチャンク種別 "JSON" (glTF 2.0) */
@@ -20,6 +22,42 @@ const GLB_CHUNK_JSON = 0x4E4F534A;
 
 /** `"uri"` の UTF-8 */
 const URI_KEY_BYTES = [ 0x22, 0x75, 0x72, 0x69, 0x22 ];
+
+/** `"KHR_gaussian_splatting` の UTF-8 (閉じの引用符を含めず、圧縮の拡張の名前にも当たる) */
+const SPLAT_EXTENSION_BYTES = Array.from( "\"KHR_gaussian_splatting", c => c.charCodeAt( 0 ) );
+
+const SPLAT_EXTENSIONS: readonly string[] = [ "KHR_gaussian_splatting", "KHR_gaussian_splatting_compression_spz_2" ];
+
+
+/**
+ * glb の `extensionsUsed` に `KHR_gaussian_splatting` があるか
+ *
+ * 全タイルをメインスレッドでパースしないよう、拡張の名前をバイト列のまま探し、見つかったものだけをパースする。
+ * 名前は copyright などの文字列にも現れるので、バイト列で見つかっただけでは splat と決めない。
+ */
+export function isSplatGlb( buffer: ArrayBuffer ): boolean
+{
+    if ( buffer.byteLength < 20 ) {
+        return false;
+    }
+    const view = new DataView( buffer );
+    if ( view.getUint32( 0, true ) !== GLB_MAGIC || view.getUint32( 16, true ) !== GLB_CHUNK_JSON ) {
+        return false;
+    }
+    const length = Math.min( view.getUint32( 12, true ), buffer.byteLength - 20 );
+    const json_bytes = new Uint8Array( buffer, 20, length );
+    if ( !_containsBytes( json_bytes, SPLAT_EXTENSION_BYTES ) ) {
+        return false;
+    }
+    try {
+        const json = JSON.parse( new TextDecoder().decode( json_bytes ) ) as { extensionsUsed?: unknown };
+        return Array.isArray( json.extensionsUsed ) && json.extensionsUsed.some( ext => SPLAT_EXTENSIONS.includes( ext as string ) );
+    }
+    catch ( _error ) {
+        // 壊れた JSON はメッシュのワーカのヘッダ検査が報告する
+        return false;
+    }
+}
 
 /**
  * glb (b3dm なら中の glb) の JSON に "uri" があるときだけ読んで返す。
@@ -92,6 +130,8 @@ class MeshLoader {
 
     private _builder: TileMeshBuilder;
 
+    private _glenv: GLEnv;
+
     /**
      * ワーカの解析は終わって、GPU へ上げる前。届いた分を一度に上げると、
      * テクスチャの多いタイルで 1 フレームが数百 ms 伸びる。
@@ -103,6 +143,13 @@ class MeshLoader {
      * 読み込み待ち。ローダはシーン間で共有するので、content とシーンを組で持つ。
      */
     private _queue: { content: Tiles3DNodeContent, scene: Tiles3DLoadScene }[];
+
+    /**
+     * splat の worker が読んでいるタイルのシーン (タイル 1 つにつき 1 つ)
+     *
+     * LOADING の content は要求の一覧に戻らないので、ここで数えないと読み終わる前に読み込み数が 0 になる。
+     */
+    private _splat_scenes: Tiles3DLoadScene[];
 
     /** dispose したあとは、転送もワーカも動かさない */
     private _disposed: boolean;
@@ -117,7 +164,9 @@ class MeshLoader {
     {
         this._queue = [];
         this._pending = [];
+        this._splat_scenes = [];
         this._builder = new TileMeshBuilder( glenv );
+        this._glenv = glenv;
         this._disposed = false;
         this._raf_id = undefined;
         this._is_rendering_lost = is_rendering_lost;
@@ -164,6 +213,7 @@ class MeshLoader {
         this._pool.dispose();
 
         this._queue = [];
+        this._splat_scenes = [];
         for ( const pending of this._pending ) {
             this._disposePartial( pending );
         }
@@ -208,13 +258,18 @@ class MeshLoader {
 
 
     /**
-     * ワーカの解析が終わり、GPU へ上げる前の、このシーンのメッシュ数
+     * ワーカの解析が終わり、GPU へ上げる前の、このシーンのメッシュ数と、splat の worker が読んでいるこのシーンのタイル数
      */
     getNumPending( scene: Tiles3DLoadScene ): number
     {
         let count = 0;
         for ( const pending of this._pending ) {
             if ( pending.scene === scene ) {
+                ++count;
+            }
+        }
+        for ( const splat_scene of this._splat_scenes ) {
+            if ( splat_scene === scene ) {
                 ++count;
             }
         }
@@ -305,6 +360,10 @@ class MeshLoader {
         GeoMath.mul_AA( transform, scene.getSceneTransform( GeoMath.createMatrix() ), transform );
 
         const mesh_type = content.getMeshFileType();
+        if ( mesh_type === "glb" && isSplatGlb( mesh_buffer ) ) {
+            return this._startSplatTask( task, content, scene, mesh_buffer, transform );
+        }
+
         const message = {
             buffer: mesh_buffer,
             box_center: box_center,
@@ -325,6 +384,75 @@ class MeshLoader {
             this._pool.post( task, message, [mesh_buffer] );
         }
 
+        return true;
+    }
+
+
+    /**
+     * splat の glb を splat の読み込み worker で読み、GPU へ送る
+     *
+     * splat の worker は 1 本だけなので、メッシュのワーカの枠は読み終わるまで押さえておく。
+     * 押さえないと、splat の tileset では要求が一度に splat の worker へ積まれ、近いタイルが後回しになる。
+     * そのため、次のことが起きる。
+     *
+     * - splat の worker は `GaussianSplat` の読み込みと共有なので、大きなファイルを読んでいる間はタイルも後ろで待つ
+     * - その間はメッシュのワーカの枠も返らないので、メッシュの tileset の読み込みも待つ
+     * - シーンを取り消したり、タイルが要らなくなったりしても、送った要求は worker が最後まで解析する
+     *
+     * @returns 読み込みを始めたら true
+     */
+    private _startSplatTask( task: MeshWorkerPool.Task, content: Tiles3DNodeContent, scene: Tiles3DLoadScene,
+                             mesh_buffer: ArrayBuffer, transform: Matrix ): boolean
+    {
+        const device = this._glenv.device;
+        if ( !device.supports_compute ) {
+            content.setStatus( "FAILED" );
+            content.setRequestedMeshBuffer( undefined );
+            logOnce( scene, new MaprayError( LogCode.MISSING_CAPABILITY,
+                "Gaussian splats in 3D Tiles need compute shaders, which this device does not have; the splat tiles are not loaded",
+                { level: LogLevel.WARNING, feature: "compute shader", url: content.getRequestUrl() } ), e => scene.log( e ) );
+            return false;
+        }
+
+        this._pool.begin( task, () => {}, () => {} );
+        this._splat_scenes.push( scene );
+        const finish = () => {
+            const index = this._splat_scenes.indexOf( scene );
+            if ( index >= 0 ) this._splat_scenes.splice( index, 1 );
+        };
+        splat_worker_client.load( "glb", mesh_buffer, scene.splatMaxShDegreeToLoad() ).then( data => {
+            finish();
+            if ( this._disposed ) {
+                return;
+            }
+            try {
+                content.setRequestedMeshBuffer( undefined );
+                if ( !scene.isCanceled() && content.getStatus() === "LOADING" ) {
+                    if ( this._is_rendering_lost() ) {
+                        content.setStatus( "FAILED" );
+                    }
+                    else {
+                        content.setLoadedSplat( new TileSplat( device, content, data, transform ) );
+                        if ( data.copyright !== null ) {
+                            content.setAttribution( data.copyright );
+                        }
+                        content.setStatus( "LOADED" );
+                        scene.noteLoadedContent( "splat" );
+                    }
+                }
+            }
+            catch ( error ) {
+                this._failTask( task, content, scene, MaprayError.toPlain( error, LogCode.DRAW_ERROR ) );
+                return;
+            }
+            this._pool.release( task );
+        }, error => {
+            finish();
+            if ( this._disposed ) {
+                return;
+            }
+            this._failTask( task, content, scene, MaprayError.toPlain( error, LogCode.PARSE_ERROR ) );
+        } );
         return true;
     }
 
@@ -570,6 +698,9 @@ class MeshLoader {
 
         content.setLoadedMeshData( state ? state.meshes : [] );
         content.setStatus( "LOADED" );
+        if ( content.getLoadedMeshData().length > 0 ) {
+            scene.noteLoadedContent( "mesh" );
+        }
 
         const meshes = [];
         for ( const loaded_mesh of content.getLoadedMeshData() ) {

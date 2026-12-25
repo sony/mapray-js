@@ -1,4 +1,4 @@
-// TRI_TREE の走査はタイル内の値だけが頼りで、無検査だと細工タイル 1 個で範囲外読み出しや深い再帰 (TOTAL_STACK 32KB) が毎フレーム起きる。
+// TRI_TREE の走査はタイル内の値だけが頼りで、無検査だと細工タイル 1 個で範囲外読み出しや深い再帰 (STACK_SIZE 32KB) が毎フレーム起きる。
 // wasm/tests/b3dtile_tests.cpp は native ビルドなので、同梱 wasm での効き方をここで確かめる
 import WasmTool from "../dist/es/WasmTool";
 import B3dNative from "../dist/es/B3dNative";

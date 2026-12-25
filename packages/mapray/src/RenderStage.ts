@@ -42,7 +42,11 @@ import type WebGPURenderPassEncoder from "./gpu/webgpu/WebGPURenderPassEncoder";
 import type WebGPUComputePassEncoder from "./gpu/webgpu/WebGPUComputePassEncoder";
 import TextureFormat from "./gpu/TextureFormat";
 import GpuLayer from "./GpuLayer";
-import { MaprayError, LogCode, LogLevel, markOnce } from "./MaprayError";
+import GaussianSplat from "./splat/GaussianSplat";
+import SplatRenderer from "./splat/SplatRenderer";
+import type { SplatSource } from "./splat/SplatSource";
+import type TileSplat from "./3dtiles/TileSplat";
+import { MaprayError, LogCode, LogLevel, LogSource, markOnce } from "./MaprayError";
 import type GpuTexture from "./gpu/GpuTexture";
 import Device from "./gpu/Device";
 import ExtrasState from "./ExtrasState";
@@ -129,12 +133,12 @@ type EntityDraw = typeof EntityDraw[keyof typeof EntityDraw];
 /** 失敗をログに出すときの、{@link GpuLayer} のコールバックの名前 ({@link Viewer.logGpuLayerFailure}) */
 type GpuLayerCallback = "GpuLayer.onCompute()" | "GpuLayer.onDraw()";
 
-// pick 対象タイルの型。型のみの import なので実行時の循環参照は作らない。
 import { RESERVED_RID } from "./PickFeatureId";
 
 import Node from "./Node";
 import PunctualGrid from "./PunctualGrid";
 import FrameTextures from "./FrameTextures";
+// pick 対象タイルの型。型のみの import なので実行時の循環参照は作らない。
 import type B3dScene from "./B3dScene";
 import type B3dSceneBase from "./B3dSceneBase";
 import type Tiles3DScene from "./3dtiles/Tiles3DScene";
@@ -367,6 +371,9 @@ abstract class RenderStage {
      */
     protected _pbr_meshes_drawn: boolean = false;
 
+    /** このフレームの splat をまだ描いていないか */
+    private _splats_pending: boolean = false;
+
 
     /** トーンマップ後の LDR FBO へ描いている最中か ({@link flushEntityDraws} の実行中)。 */
     private _post_tonemap_draws: boolean = false;
@@ -401,6 +408,11 @@ abstract class RenderStage {
 
     /** 点群のパス。{@link _withPointCloudPass} の中で最初の描画が開き、GL を直接呼ぶ描画の前で閉じる */
     private readonly _point_cloud_pass: DrawPass;
+
+    private readonly _splat_timer: SplatRenderer.Timer = {
+        begin: label => this._gpuBegin( label ),
+        end:   label => this._gpuEnd( label ),
+    };
 
     /** 影のマップのカスケード 1 層へキャスタの深度を書き込むパス。{@link runShadowCascade} が開閉する */
     private readonly _shadow_pass: DrawPass;
@@ -695,11 +707,12 @@ abstract class RenderStage {
      * WebGPU は `depth24plus` とマルチサンプルの元をコピーできないので、{@link SnapshotPipeline} で描く。
      *
      * @param target - コピー先
-     * @param color  - 色もコピーするか。`false` なら `target` は深度だけを持つ補助フレームバッファ
+     * @param color  - 色もコピーするか。`false` なら `target` は深度だけを持つ描画先
+     * @param depth_farthest - 深度だけをマルチサンプルの元からコピーするとき、サンプルの平均ではなく最も奥の値にするか
      *
      * @return コピーしたか。描画でコピーするときは、描画先がコピーするアタッチメントを持たなければコピーしない
      */
-    private _copySceneTargets( target: FrameBuffer, color: boolean ): boolean
+    private _copySceneTargets( target: RenderStage.CopyTarget, color: boolean, depth_farthest: boolean = false ): boolean
     {
         const device = this._glenv.device;
         if ( device.features.has( Device.Feature.MULTISAMPLE_COPY ) ) {
@@ -715,7 +728,7 @@ abstract class RenderStage {
         if ( depth === null || ( color && source === null ) ) return false;
 
         const variant = source !== null ? { color_msaa: source.sample_count > 1, depth_msaa: depth.sample_count > 1 }
-                                        : { color_msaa: false, depth_msaa: depth.sample_count > 1, depth_only: true };
+                                        : { color_msaa: false, depth_msaa: depth.sample_count > 1, depth_only: true, depth_farthest };
         const layout  = SnapshotPipeline.bindings( variant );
         const option  = SnapshotPipeline.optionFor( target.render_pass, variant );
         const resources = source !== null ? { u_scene_color: source, u_scene_depth: depth } : { u_scene_depth: depth };
@@ -727,6 +740,21 @@ abstract class RenderStage {
             encoder.draw( 3 );
         } );
         return true;
+    }
+
+
+    /**
+     * 描画中の深度を `target` へコピーする。マルチサンプルなら、画素ごとに最も奥のサンプルの値にする
+     *
+     * @param target - 深度だけを持つ描画先
+     *
+     * @return コピーしたか。描画先が深度を持たなければコピーしない
+     *
+     * @internal
+     */
+    copySceneDepth( target: RenderStage.CopyTarget ): boolean
+    {
+        return this._copySceneTargets( target, false, true );
     }
 
 
@@ -1357,6 +1385,7 @@ abstract class RenderStage {
         this._viewer.extras_draw_counts = { encoded: 0 };
 
         this._pbr_meshes_drawn = false;
+        this._splats_pending   = false;
 
         // HDR パイプライン (SceneRenderStage) は beginScene() で既にクリア済みのためスキップ。
         // PickRenderStage 等の _frame_buffer 利用者はクリアが必要なのでターゲット種別で判別。
@@ -1541,6 +1570,10 @@ abstract class RenderStage {
         // 深度が地表・B3D・点群でそろった後、エンティティより前 (水面の反射・屈折が読むコピーに映る)
         this._encodeGpuLayers();
 
+        // 半透明なので不透明なものを全部描いた後。不透明なモデルはこの後に描かれるので、それまで遅らせる。
+        // 深度は、後から描く半透明物のために描き終えてから書く
+        this._splats_pending = true;
+
         if ( use_ground_alpha ) {
             // モデルシーン描画
             this._gpuBegin( "scene.entities.alpha" );
@@ -1585,6 +1618,9 @@ abstract class RenderStage {
                                   () => this._scene.drawPbrMeshes( this ) );
             this._pbr_meshes_drawn = true;
         }
+
+        // 不透明なモデルを描かなかったフレームでは、ここで描く
+        this.drawPendingGaussianSplats();
 
         // 上空レイヤを描画。雲は HDR 輝度なのでトーンマップ前に描く。
         // 遅延フレームでは雲がエンティティより先になり、エンティティは雲の上に重なる
@@ -1837,6 +1873,88 @@ abstract class RenderStage {
 
 
     /**
+     * このフレームの splat を、まだ描いていなければ描く
+     *
+     * @internal
+     */
+    drawPendingGaussianSplats(): void
+    {
+        if ( !this._splats_pending ) return;
+        this._splats_pending = false;
+        this._encodeGaussianSplats();
+    }
+
+
+    private _encodeGaussianSplats(): void
+    {
+        const target = this.getRenderTarget();
+        const rid = target === RenderStage.RenderTarget.RID;
+        if ( target !== RenderStage.RenderTarget.SCENE && !rid ) return;
+        const viewer = this._viewer;
+        const collection = viewer.gaussian_splat_collection;
+        // 描く splat は下で数え直す。描かない splat (非表示など) に前のフレームの数を残さない
+        if ( !rid ) collection.resetDrawnCounts();
+
+        const splats: SplatSource[] = [];
+        const rids = new Map<GaussianSplat, number>();
+        if ( viewer.getVisibility( ViewerDefs.Category.GAUSSIAN_SPLAT ) && ( !rid || this._isGaussianSplatPickable() ) ) {
+            for ( let i = 0; i < collection.length; ++i ) {
+                const splat = collection.get( i );
+                if ( !splat.visibility || splat.status !== GaussianSplat.Status.READY ) continue;
+                if ( rid ) {
+                    // RID を割り当てられないデータをピックの描画から外す。RID 0 で深度だけを書くと、奥のものがピックされなくなる
+                    const id = this._ridOfGaussianSplat( splat );
+                    if ( id === 0 ) continue;
+                    rids.set( splat, id );
+                }
+                splats.push( splat );
+            }
+        }
+        // 3D Tiles の splat は、ピックではタイルの単位で返す
+        const tile_scenes = new Map<SplatSource, Tiles3DScene>();
+        if ( !rid || this._isTiles3DPickable() ) {
+            viewer.b3d_collection.collectRenderSplats( ( scene, splat ) => {
+                tile_scenes.set( splat, scene );
+                splats.push( splat );
+            } );
+        }
+        if ( splats.length === 0 ) return;
+
+        const device = this._glenv.device;
+        if ( !device.supports_compute ) {
+            if ( markOnce( collection, "unsupported" ) ) {
+                viewer.log( new MaprayError( LogCode.MISSING_CAPABILITY,
+                    "GaussianSplat needs compute shaders, which this device does not have; the splats are not drawn",
+                    { level: LogLevel.WARNING, feature: "compute shader" } ), LogSource.GAUSSIAN_SPLAT );
+            }
+            return;
+        }
+        const ridOf = ( splat: SplatSource ): number => {
+            if ( splat instanceof GaussianSplat ) return rids.get( splat )!;
+            const scene = tile_scenes.get( splat );
+            return scene !== undefined ? this.registerPickTile( scene, ( splat as TileSplat ).content, false ) : 0;
+        };
+
+        const renderer = ( collection.renderer ??= new SplatRenderer( device ) );
+        // splat を描くパスは別に開く。描くものが無いフレームでエンティティのパスを分けないよう、ここで閉じる
+        this._closeEntityPass();
+        // splat も feature ID のアタッチメントへは書かない
+        const { pass, targets } = this._gpuLayerPass();
+        this._gpuBegin( "scene.gaussianSplat" );
+        try {
+            const canvas = viewer.camera.canvas_size;
+            const screen: [ number, number ] = rid ? [ canvas.width, canvas.height ] : [ this._width, this._height ];
+            renderer.encode( this, splats, this._width, this._height, screen, pass, targets,
+                             rid ? ridOf : null,
+                             this._splat_timer, collection );
+        }
+        finally {
+            this._gpuEnd( "scene.gaussianSplat" );
+        }
+    }
+
+
+    /**
      * GPU レイヤーを描くパス
      *
      * ピックの描画先は 2 枚目に feature ID のアタッチメントを持つ。レイヤーのシェーダはそこへ書かないので、1 枚目と深度だけのパスで描く
@@ -1897,6 +2015,27 @@ abstract class RenderStage {
     protected _isGpuLayerPickable(): boolean
     {
         return true;
+    }
+
+
+    /** ピックで Gaussian splat を描くか (除外の指定を見る) */
+    protected _isGaussianSplatPickable(): boolean
+    {
+        return true;
+    }
+
+
+    /** ピックで 3D Tiles を描くか (除外の指定を見る) */
+    protected _isTiles3DPickable(): boolean
+    {
+        return true;
+    }
+
+
+    /** Gaussian splat のデータに RID を割り当てる。ピックの stage だけが番号を持つ */
+    protected _ridOfGaussianSplat( _splat: GaussianSplat ): number
+    {
+        return 0;
     }
 
 
@@ -2214,11 +2353,29 @@ abstract class RenderStage {
                     continue;
                 }
                 if ( subset === "ground_surface" ) continue;
-                for ( const [ primitive, rflake ] of primitives ) {
-                    this.onPushPrimitive( primitive, entity );
-                    // @ts-ignore
-                    this.current_render_object = rflake;
-                    this.encodeOrSkipPrimitive( primitive, stateOf( primitive, CLAMP_STATE.opaque, CLAMP_STATE.translucent ) );
+                const base_properties = primitives[0]?.[0].properties;
+                const pass_properties = base_properties ? entity.getFlakePrimitiveProducer()?.getDrawPassProperties( this, base_properties ) : undefined;
+                if ( pass_properties === undefined ) {
+                    for ( const [ primitive, rflake ] of primitives ) {
+                        this.onPushPrimitive( primitive, entity );
+                        // @ts-ignore
+                        this.current_render_object = rflake;
+                        this.encodeOrSkipPrimitive( primitive, stateOf( primitive, CLAMP_STATE.opaque, CLAMP_STATE.translucent ) );
+                    }
+                    continue;
+                }
+                // 積むときにマテリアルがプロパティを読み終えるので、パスごとに差し替えてから戻す
+                for ( const properties of pass_properties ) {
+                    for ( const [ primitive, rflake ] of primitives ) {
+                        primitive.properties = properties;
+                        this.onPushPrimitive( primitive, entity );
+                        // @ts-ignore
+                        this.current_render_object = rflake;
+                        this.encodeOrSkipPrimitive( primitive, stateOf( primitive, CLAMP_STATE.opaque, CLAMP_STATE.translucent ) );
+                    }
+                }
+                for ( const [ primitive ] of primitives ) {
+                    primitive.properties = base_properties;
                 }
             }
             if ( subset !== "other" ) {
@@ -2579,11 +2736,6 @@ export class SceneRenderStage extends RenderStage {
 
 
 
-/**
- * マウスピック用に1フレーム分のレンダリングを実行
- *
- * {@link Viewer} のpick関数内でインスタンスが生成されレンダリングが実行される。
- */
 /** RID パスで登録した 3D Tiles / b3dtile タイルの pick エントリ (rid → tile 情報)。
  *  b3dtile は feature_palette ([lo,hi] × N) を持ち、読み戻したインデックスを [lo,hi] に復元する。
  *  3D Tiles は palette=null で、2 枚目アタッチメントの値をそのまま tile_feature_id (number) にする。 */
@@ -2594,11 +2746,18 @@ class PickTileEntry {
 }
 
 
+/**
+ * マウスピック用に1フレーム分のレンダリングを実行
+ *
+ * {@link Viewer} のpick関数内でインスタンスが生成されレンダリングが実行される。
+ */
 export class PickRenderStage extends RenderStage {
 
     private _rid_map: ( Entity | PointCloud | LayerFeature | PickTileEntry | Node | null )[];
 
     private readonly _gpu_layer_rids = new Map<number, GpuLayer>();
+
+    private readonly _gaussian_splat_rids = new Map<number, GaussianSplat>();
 
     private _pick_tool: PickTool;
 
@@ -2725,6 +2884,36 @@ export class PickRenderStage extends RenderStage {
     }
 
 
+    protected override _ridOfGaussianSplat( splat: GaussianSplat ): number
+    {
+        const rid = this._rid_map.length;
+        if ( rid > 0xFFFF ) {
+            if ( markOnce( splat, LogCode.EXCEEDED_LIMIT ) ) {
+                const message = "pick RID exceeded 16-bit; skipping pick for this GaussianSplat";
+                this._viewer.log( new MaprayError( LogCode.EXCEEDED_LIMIT, message,
+                                                   { level: LogLevel.WARNING, feature: "GaussianSplat", target: splat } ),
+                                  LogSource.GAUSSIAN_SPLAT );
+            }
+            return 0;
+        }
+        this._rid_map.push( null );
+        this._gaussian_splat_rids.set( rid, splat );
+        return rid;
+    }
+
+
+    protected override _isGaussianSplatPickable(): boolean
+    {
+        return ( this._pickOption.exclude_category?.indexOf( ViewerDefs.Category.GAUSSIAN_SPLAT ) ?? -1 ) === -1;
+    }
+
+
+    protected override _isTiles3DPickable(): boolean
+    {
+        return ( this._pickOption.exclude_category?.indexOf( ViewerDefs.Category.TILES_3D ) ?? -1 ) === -1;
+    }
+
+
     /** @internal */
     protected override _isGpuLayerPickable(): boolean
     {
@@ -2812,6 +3001,11 @@ export class PickRenderStage extends RenderStage {
                 // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
                 const gpu_layer = this._gpu_layer_rids.get( rid )!;
                 this._pick_result = { position, distance, category: ViewerDefs.Category.GPU_LAYER, gpu_layer };
+            }
+            else if ( this._gaussian_splat_rids.has( rid ) ) {
+                // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+                const gaussian_splat = this._gaussian_splat_rids.get( rid )!;
+                this._pick_result = { position, distance, category: ViewerDefs.Category.GAUSSIAN_SPLAT, gaussian_splat };
             }
             else {
                 const target = this._rid_map[ rid ];
@@ -3025,6 +3219,19 @@ export const ListOfRenderTarget = [
 export interface ClampEntityData {
     entity: Entity,
     primitives: [primitive: Primitive, rflake: RenderFlake][]
+}
+
+
+/**
+ * 描画中のシーンのコピー先 ({@link FrameBuffer} もこの形を持つ)
+ *
+ * @internal
+ */
+export interface CopyTarget {
+    readonly render_pass: RenderPass;
+    readonly targets:     RenderPass.Targets;
+    readonly width:       number;
+    readonly height:      number;
 }
 
 

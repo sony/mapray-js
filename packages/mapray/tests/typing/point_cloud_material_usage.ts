@@ -12,7 +12,6 @@ export class AppPointCloudMaterial extends mapray.PointCloudMaterial {
     constructor( viewer: mapray.Viewer )
     {
         super( viewer, {} );
-        this.registerUniform( { name: "u_strength", type: "float", initialValue: 0.5 } );
         this._texture = this.glenv.context.createTexture();
     }
 

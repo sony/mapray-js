@@ -13,6 +13,7 @@ import type { FeaturePropertySource } from "./FeaturePropertySource";
 import type Tiles3DStyle from "./style/Tiles3DStyle";
 import type { PrimitiveMaterialProps } from "./primitiveMaterial";
 import { componentArrayType } from "../MeshComponentType";
+import type TileSplat from "./TileSplat";
 
 
 class Tiles3DNodeContent implements Tiles3DContent {
@@ -30,6 +31,9 @@ class Tiles3DNodeContent implements Tiles3DContent {
     private _mesh_file_type?: MeshFileType;
 
     private _loaded_mesh_data: Tiles3DNodeContent.TileMeshData[];
+
+    /** 中身が splat の glb なら、その splat。メッシュとは両方を持たない */
+    private _loaded_splat: TileSplat | null;
 
     private _requested_mesh_buffer?: ArrayBuffer;
 
@@ -74,6 +78,7 @@ class Tiles3DNodeContent implements Tiles3DContent {
         this._status = "NONE";
         this._type = "NONE";
         this._loaded_mesh_data = [];
+        this._loaded_splat = null;
         this._attribution = "";
         this._default_property_table_index = 0;
         this._mesh_bytes = 0;
@@ -180,9 +185,31 @@ class Tiles3DNodeContent implements Tiles3DContent {
 
 
     /**
+     * ロード済みの splat。中身が splat でなければ `null`
+     * @internal
+     */
+    getLoadedSplat(): TileSplat | null
+    {
+        return this._loaded_splat;
+    }
+
+
+    /** @internal */
+    setLoadedSplat( splat: TileSplat )
+    {
+        if ( this._loaded_mesh_data.length > 0 || this._loaded_splat !== null ) {
+            this.unloadMeshData();
+        }
+
+        this._loaded_splat = splat;
+        this._setMeshBytes( splat.bytes );
+    }
+
+
+    /**
      * このコンテンツが保持しているデータのバイト数
      *
-     * メッシュの GPU リソースと、まだワーカへ渡していない fetch バッファの合計。
+     * メッシュまたは splat の GPU リソースと、まだワーカへ渡していない fetch バッファの合計。
      * キャッシュ上限 ({@link Tiles3DScene.setMaxCacheBytes}) の会計に使う。
      * @internal
      */
@@ -208,6 +235,12 @@ class Tiles3DNodeContent implements Tiles3DContent {
      */
     unloadMeshData()
     {
+        if ( this._loaded_splat !== null ) {
+            this._loaded_splat.dispose();
+            this._loaded_splat = null;
+            this._setMeshBytes( 0 );
+        }
+
         if ( this._loaded_mesh_data.length <= 0 ) {
             return;
         }

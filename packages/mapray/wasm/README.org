@@ -23,8 +23,8 @@
    - bash
    - git
    - make
-   - CMake (3.10 or later)
-   - Python3 (3.6 or later)
+   - CMake (3.10 or later; 3.18 or later for the spz module)
+   - Python3 (3.10 or later)
 
    In this document, the following symbols are used to represent a particular directory.
 
@@ -46,7 +46,7 @@
    Follo the steps below to install the Emscripten SDK.
 
    #+begin_example
-     $ git clone --branch=2.0.34 --depth=1 https://github.com/emscripten-core/emsdk.git {EMSDK}
+     $ git clone --branch=7.0.1 --depth=1 https://github.com/emscripten-core/emsdk.git {EMSDK}
      $ cd {EMSDK}
      $ ./emsdk install latest
      $ ./emsdk activate latest
@@ -63,10 +63,6 @@
      $ source {EMSDK}/emsdk_env.sh
    #+end_example
 
-   Executing this command will add the path to the old version of Node included with Emscripten.
-   Consequently, any subsequent node commands run in the same terminal will use this older Node version.
-   To continue building mapray-js, ensure that the appropriate Node version is in use, such as by switching to a new terminal session.
-
 ** Build Entire Wasm Module
 
    The following command builds the wasm module and places results to the correct position ( ={MAPRAY}/src/wasm/= ).
@@ -76,6 +72,14 @@
    #+end_example
 
    Now you can build mapray-js.
+
+   The spz module downloads the sources of spz and Zstandard from GitHub when CMake
+   configures it, so the build needs a network connection.
+
+   The spz module links zlib from the Emscripten port (~--use-port=zlib~), so the version of
+   zlib follows the Emscripten SDK. When you update the SDK, check the ~VERSION~ in
+   ={EMSDK}/upstream/emscripten/tools/ports/zlib.py= and update the zlib version in
+   =third_party/LICENSES.md=.
 
 ** Build Individual Wasm Module
 

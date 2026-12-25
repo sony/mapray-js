@@ -26,8 +26,8 @@
    - bash
    - git
    - make
-   - CMake (3.10 以上)
-   - Python3 (3.6 以上)
+   - CMake (3.10 以上。spz のモジュールは 3.18 以上)
+   - Python3 (3.10 以上)
 
 
    この文書では、以下の記号を使って特定のディレクトリを表す。
@@ -51,7 +51,7 @@
    次の手順で Emscripten SDK をインストールする。
 
    #+begin_example
-     $ git clone --branch=2.0.34 --depth=1 https://github.com/emscripten-core/emsdk.git {EMSDK}
+     $ git clone --branch=7.0.1 --depth=1 https://github.com/emscripten-core/emsdk.git {EMSDK}
      $ cd {EMSDK}
      $ ./emsdk install latest
      $ ./emsdk activate latest
@@ -68,9 +68,6 @@
      $ source {EMSDK}/emsdk_env.sh
    #+end_example
 
-   このコマンドを実行すると、Emscripten に含まれる古いバージョンの Node にパス通されるため、以降同一ターミナルで node コマンドを実行すると古いバージョンの Node が実行される。
-   引き続き mapray-js をビルドする際は、適したバージョンの Node が動作する環境（新規ターミナルに切り替えるなど）で実行する必要がある。
-
 ** wasm モジュールの一括ビルド
 
    次の操作で、すべての wasm モジュールをリビルドしてから ={MAPRAY}/src/wasm/= に
@@ -82,6 +79,14 @@
 
    この後は =yarn build= など、通常の方法で mapray-js ライブラリをビルドすること
    ができる。
+
+   spz のモジュールは、CMake の構成時に spz と Zstandard のソースを GitHub から取得
+   するので、ネットワークにつながっている必要がある。
+
+   spz のモジュールは Emscripten の port の zlib (~--use-port=zlib~) をリンクするので、
+   zlib の版は Emscripten SDK に従う。SDK を更新したときは
+   ={EMSDK}/upstream/emscripten/tools/ports/zlib.py= の ~VERSION~ を確かめ、
+   =third_party/LICENSES.md= の zlib の版を合わせること。
 
    =git clone= や =git pull= などの実行で、 ={MAPRAY}/wasm/= 内の内容が変化する可能性
    があるときは、一括ビルドを行ったほうがよい。

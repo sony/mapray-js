@@ -38,6 +38,19 @@ const REFERENCE     = /\bu_\w+/g;
 const SHADER_IMPORT = /import\s+\w+\s+from\s+["']([^"']+\.(?:vert|frag|glsl))["']/g;
 // shader/ 内の TS モジュール (複数の GLSL を連結して 1 つにする。例 shader/LdrOutputGlsl.ts)
 const CHUNK_IMPORT  = /import\s+\w+\s+from\s+["']([^"']*shader\/\w+)["']/g;
+// 本文の後に連結し、本文の宣言を使う部分と、その本文
+const APPENDED_TO_BODY = {
+    "line2_arrow.vert.glsl": "line2.vert",
+    "line2_arrow.frag.glsl": "line2.frag",
+};
+
+
+/** ファイル名が示すステージ ("vert" か "frag")。両方のステージが取り込む .glsl は null */
+function stageOf( file )
+{
+    const m = /\.(vert|frag)(?:\.glsl)?$/.exec( path.basename( file ) );
+    return m ? m[1] : null;
+}
 
 
 /** シェーダーを取り込むモジュールごとに、取り込むシェーダーのファイルを集める */
@@ -59,8 +72,9 @@ function collectShaderGroups()
 }
 
 
-// 宣言は「そのシェーダー自身と、同じモジュールが取り込む common/*.glsl」の中で探す。同じモジュールの
-// 頂点シェーダーとフラグメントシェーダーをまとめると、片方の宣言を消しても他方の宣言で通ってしまう。
+// 宣言は「そのシェーダー自身と、同じモジュールが取り込む .glsl のうち同じステージか両ステージ共通のもの」の中で探す。
+// 頂点シェーダーとフラグメントシェーダーの宣言をまとめると、片方の宣言を消しても他方の宣言で通ってしまう。
+// 本文の後に連結する部分は無い描画もあるので、その宣言は本文の宣言に数えない。
 test( "no shader references a uniform that neither it nor its module's common sources declare", () => {
     const groups = collectShaderGroups();
     expect( groups.length ).toBeGreaterThan( 0 );
@@ -73,9 +87,14 @@ test( "no shader references a uniform that neither it nor its module's common so
     const undeclared = [];
     for ( const group of groups ) {
         const sources = group.files.map( ( file ) => [ file, stripComments( fs.readFileSync( file, "utf8" ) ) ] );
-        const common = sources.filter( ( [ file ] ) => file.endsWith( ".glsl" ) ).flatMap( ( [ , source ] ) => declarations( source ) );
+        const shared = sources.filter( ( [ file ] ) => file.endsWith( ".glsl" ) && !( path.basename( file ) in APPENDED_TO_BODY ) );
         for ( const [ file, source ] of sources ) {
-            const declared = new Set( [ ...common, ...declarations( source ) ] );
+            const stage = stageOf( file );
+            const common = shared.filter( ( [ other ] ) => stage === null || stageOf( other ) === null || stageOf( other ) === stage )
+                                 .flatMap( ( [ , other ] ) => declarations( other ) );
+            const body_name = APPENDED_TO_BODY[path.basename( file )];
+            const body = sources.filter( ( [ other ] ) => path.basename( other ) === body_name ).flatMap( ( [ , other ] ) => declarations( other ) );
+            const declared = new Set( [ ...common, ...body, ...declarations( source ) ] );
             for ( const name of new Set( [ ...source.matchAll( REFERENCE ) ].map( ( m ) => m[0] ) ) ) {
                 if ( !declared.has( name ) ) undeclared.push( `${group.module}: ${name} (${path.basename( file )})` );
             }

@@ -5,12 +5,15 @@ import path from "node:path";
 import GeoMath from "../dist/es/GeoMath";
 import Mesh from "../dist/es/Mesh";
 import MeshLoader from "../dist/es/3dtiles/MeshLoader";
+import Tiles3DScene from "../dist/es/3dtiles/Tiles3DScene";
+import EventEmitter from "../dist/es/EventEmitter";
 import Viewer from "../dist/es/Viewer";
 import { sliceIndexAccessor, tightenIndexBuffer } from "../dist/es/3dtiles/sliceIndexAccessor";
 import GltfTool from "../dist/es/gltf/Tool";
 import { meshAttributeOptions } from "../dist/es/3dtiles/packVertexAttribute";
 import { extractPrimitiveMaterial, effectiveAlphaCutoff } from "../dist/es/3dtiles/primitiveMaterial";
 import { MaprayError } from "../dist/es/MaprayError";
+import { splat_worker_client } from "../dist/es/splat/SplatWorkerClient";
 import { createSceneMock, createGLEnvMock, flushMicrotasks, encodeJson, GLB_JSON, GLB_BIN, pad4, createGlbBytes, createMinimalGlb, createB3dmBytes, feature_table_json, postToMeshWorker, loadErrorFields, ROOT_TILESET_URL, resolveWithUrl } from "./helpers/tiles3d";
 import { createGLStub } from "./mocks/webgl2-stub.cjs";
 import { createGLEnvStub, createCompressionDeviceStub } from "./mocks/glenv-stub.js";
@@ -105,6 +108,18 @@ test( "the mesh worker attributes invalid embedded glTF to gltf", async () => {
     } ) );
     const message = await loadMeshInWorker( "b3dm", buffer );
     expect( message.error ).toMatchObject( { code: "unsupported_extension", source: "gltf" } );
+} );
+
+
+// splat の glb は MeshLoader が splat の worker へ回す。メッシュの worker に届いた splat (b3dm の中など) は読めない
+test( "the mesh worker rejects a glTF that requires KHR_gaussian_splatting", async () => {
+    const buffer = createB3dmBytes( createMinimalGlb( {
+        asset: { version: "2.0" },
+        extensionsUsed: [ "KHR_gaussian_splatting" ],
+        extensionsRequired: [ "KHR_gaussian_splatting" ],
+    } ) );
+    const message = await loadMeshInWorker( "b3dm", buffer );
+    expect( message.error ).toMatchObject( { code: "unsupported_extension", source: "gltf", feature: "KHR_gaussian_splatting" } );
 } );
 
 
@@ -467,10 +482,51 @@ test( "MeshLoader counts the meshes waiting for GPU upload per scene", () => {
     const scene_a = {};
     const scene_b = {};
     loader._pending = [ { scene: scene_a }, { scene: scene_b }, { scene: scene_a } ];
+    loader._splat_scenes = [];
 
     expect( loader.getNumPending( scene_a ) ).toBe( 2 );
     expect( loader.getNumPending( scene_b ) ).toBe( 1 );
     expect( loader.getNumPending( {} ) ).toBe( 0 );
+} );
+
+
+test( "MeshLoader counts a splat tile as pending while the splat worker reads it", async () => {
+    const { loader } = createMeshLoaderWithFakeWorkers( 1 );
+    loader._glenv = { device: { supports_compute: true } };
+    let fail;
+    const load = jest.spyOn( splat_worker_client, "load" ).mockReturnValue( new Promise( ( _resolve, reject ) => { fail = reject; } ) );
+    try {
+        const scene = createLoaderSceneMock( 1024 );
+        const content = createLoaderContentMock( { mesh_file_type: "glb", buffer_bytes: null } );
+        content._buffer = createMinimalGlb( { asset: { version: "2.0" }, extensionsUsed: [ "KHR_gaussian_splatting" ] } );
+        loader.update( scene, [ content ] );
+
+        expect( load ).toHaveBeenCalledTimes( 1 );
+        expect( loader.getNumPending( scene ) ).toBe( 1 );
+
+        fail( new Error( "broken splat tile" ) );
+        await flushMicrotasks();
+        expect( loader.getNumPending( scene ) ).toBe( 0 );
+        expect( content.getStatus() ).toBe( "FAILED" );
+    }
+    finally {
+        load.mockRestore();
+    }
+} );
+
+
+test( "MeshLoader fails a splat tile and stops counting it when the splat worker cannot start", async () => {
+    const { loader } = createMeshLoaderWithFakeWorkers( 1 );
+    loader._glenv = { device: { supports_compute: true } };
+    const scene = createLoaderSceneMock( 1024 );
+    const content = createLoaderContentMock( { mesh_file_type: "glb", buffer_bytes: null } );
+    content._buffer = createMinimalGlb( { asset: { version: "2.0" }, extensionsUsed: [ "KHR_gaussian_splatting" ] } );
+
+    // jsdom は Worker を持たないので、splat の worker は作れない
+    expect( () => loader.update( scene, [ content ] ) ).not.toThrow();
+    await flushMicrotasks();
+    expect( content.getStatus() ).toBe( "FAILED" );
+    expect( loader.getNumPending( scene ) ).toBe( 0 );
 } );
 
 
@@ -1078,6 +1134,33 @@ test( "MeshLoader deletes the GL buffers and textures of a partially uploaded re
     expect( deleted_textures ).toEqual( [ texture_handle ] );
     expect( deleted_buffers ).toEqual( buffer_handles );
     expect( loader._pending.length ).toBe( 0 );
+} );
+
+
+// アプリのリスナーの例外が _finalizeResult から抜けると、結果が待ちの先頭に残り、次のフレームで LOADED の content が破棄される
+test( "MeshLoader keeps a content LOADED with its meshes when an app meshLoaded listener throws", () => {
+    const { loader, workers } = createMeshLoaderWithFakeWorkers( 1 );
+    // 本物の Tiles3DScene は tileset の読み込みと共有の MeshLoader を持つので、モックに登録と発火の本物のメソッドを付ける
+    const scene = createLoaderSceneMock( 0 );
+    scene._event_emitter = new EventEmitter();
+    scene._load_mesh_set = new Set();
+    scene.addLoadMesh = Tiles3DScene.prototype.addLoadMesh;
+    scene.addEventListenerForMeshLoaded = Tiles3DScene.prototype.addEventListenerForMeshLoaded;
+    scene._logListenerError = Tiles3DScene.prototype._logListenerError;
+    scene.addEventListenerForMeshLoaded( () => { throw new Error( "listener failure" ); } );
+
+    const content = createLoaderContentMock();
+    loader.update( scene, [ content ] );
+    const mesh = { count: 0, dispose() { ++this.count; } };
+    loader._builder.createMesh = () => ( { mesh, mesh_buffers: [], texture: undefined } );
+    workers[0].onmessage( { data: { model_data: [ {} ] } } );
+
+    loader.__consumePendingResults( 0 );
+    loader.__consumePendingResults( 0 );
+
+    expect( content.status_log ).toEqual( [ "LOADING", "LOADED" ] );
+    expect( mesh.count ).toBe( 0 );
+    expect( scene._load_mesh_set.has( mesh ) ).toBe( true );
 } );
 
 

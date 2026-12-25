@@ -2,13 +2,18 @@
 // 各ディレクトリの下に packages/{mapray,ui}/dist/es/@types があればよい (作業ツリーでも、そこだけを取り出したものでもよい)。
 // 作業ツリーでビルドして使うときは、ビルドが dist を消さないので、消えたファイルの d.ts が残らないよう先に clean する。
 //
-//   node scripts/dts-diff.mjs <base_dir> <head_dir> --markdown <file> --full-diff <file>
+// TSDoc の変更で型の変更が埋もれないよう、Markdown の diff と行数はコメントを取り除いた d.ts で比べたものにする。
+// コメントだけが変わったファイルは、@deprecated などの変更に気付けるよう Markdown に一覧だけを出す。
+//
+//   node scripts/dts-diff.mjs <base_dir> <head_dir> --markdown <file> --full-diff <file> [--code-diff <file>]
 //                             [--base-label <text>] [--head-label <text>] [--run-url <url>]
 //
-// d.ts に差分が無いとき、--full-diff のファイルは空になる。
+// --full-diff にはコメント込みの diff を、--code-diff にはコメントを取り除いた diff を書く。
+// コメントも含めて d.ts に差分が無いとき、--full-diff のファイルは空になる。
 
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 
@@ -38,10 +43,10 @@ function parseArgs( argv )
             positional.push( arg );
         }
     }
-    const known = ["markdown", "full-diff", "base-label", "head-label", "run-url"];
+    const known = ["markdown", "full-diff", "code-diff", "base-label", "head-label", "run-url"];
     const unknown = Object.keys( options ).filter( key => !known.includes( key ) );
     if ( positional.length !== 2 || unknown.length > 0 || !options["markdown"] || !options["full-diff"] ) {
-        throw new Error( "usage: node scripts/dts-diff.mjs <base_dir> <head_dir> --markdown <file> --full-diff <file> [--base-label <text>] [--head-label <text>] [--run-url <url>]" );
+        throw new Error( "usage: node scripts/dts-diff.mjs <base_dir> <head_dir> --markdown <file> --full-diff <file> [--code-diff <file>] [--base-label <text>] [--head-label <text>] [--run-url <url>]" );
     }
     return { base_dir: positional[0], head_dir: positional[1], options };
 }
@@ -66,6 +71,134 @@ function listDts( root )
     };
     walk( "" );
     return files.sort();
+}
+
+
+// コメントだけの編集で diff が出ないよう、コメントを取り除いて空白だけになった行は消し、コメントを取り除いた行のリテラルの外にある行末の空白も落とす。
+// d.ts に正規表現リテラルは現れないので、/ はコメントの開始か演算子とみなす。
+function stripComments( text )
+{
+    const lines = [];
+    let line = "";
+    let touched = false;
+    // 行のうち文字列・テンプレートリテラルが終わる位置。これより前の空白はリテラルの中身なので落とさない
+    let literal_end = 0;
+    const emit = ( ch, in_literal = false ) => {
+        if ( ch === "\n" ) {
+            lines.push( { line, touched, literal_end } );
+            line = "";
+            touched = false;
+            literal_end = 0;
+        }
+        else {
+            line += ch;
+            if ( in_literal ) literal_end = line.length;
+        }
+    };
+    const triple_slash_directive = /\/\/\/[ \t]*</y;
+
+    // テンプレートリテラル型の ${ ごとに、その中で開いている { の数を積む
+    const brace_depths = [];
+    let in_template = false;
+    let i = 0;
+    while ( i < text.length ) {
+        const ch = text[i];
+        const next = text[i + 1];
+        if ( in_template ) {
+            if ( ch === "\\" ) {
+                emit( ch, true );
+                if ( next !== undefined ) emit( next, true );
+                i += 2;
+            }
+            else if ( ch === "`" ) {
+                emit( ch, true );
+                in_template = false;
+                ++i;
+            }
+            else if ( ch === "$" && next === "{" ) {
+                emit( ch, true );
+                emit( next, true );
+                brace_depths.push( 0 );
+                in_template = false;
+                i += 2;
+            }
+            else {
+                emit( ch, true );
+                ++i;
+            }
+        }
+        else if ( ch === "/" && next === "/" ) {
+            let end = text.indexOf( "\n", i );
+            if ( end === -1 ) end = text.length;
+            // /// <reference ... /> などの triple-slash directive は型の解決に効くので残す
+            triple_slash_directive.lastIndex = i;
+            if ( triple_slash_directive.test( text ) ) {
+                for ( ; i < end; ++i ) emit( text[i] );
+            }
+            else {
+                touched = true;
+                i = end;
+            }
+        }
+        else if ( ch === "/" && next === "*" ) {
+            const end = text.indexOf( "*/", i + 2 );
+            if ( end === -1 ) throw new Error( "unterminated block comment" );
+            touched = true;
+            for ( let j = i; j < end; ++j ) {
+                if ( text[j] === "\n" ) {
+                    emit( "\n" );
+                    touched = true;
+                }
+            }
+            i = end + 2;
+        }
+        else if ( ch === "'" || ch === '"' ) {
+            emit( ch, true );
+            ++i;
+            while ( i < text.length && text[i] !== ch ) {
+                if ( text[i] === "\\" && i + 1 < text.length ) {
+                    emit( text[i++], true );
+                }
+                emit( text[i++], true );
+            }
+            if ( i >= text.length ) throw new Error( "unterminated string literal" );
+            emit( ch, true );
+            ++i;
+        }
+        else if ( ch === "`" ) {
+            emit( ch, true );
+            in_template = true;
+            ++i;
+        }
+        else {
+            if ( brace_depths.length > 0 ) {
+                const top = brace_depths.length - 1;
+                if ( ch === "{" ) {
+                    ++brace_depths[top];
+                }
+                else if ( ch === "}" ) {
+                    if ( brace_depths[top] === 0 ) {
+                        brace_depths.pop();
+                        in_template = true;
+                    }
+                    else {
+                        --brace_depths[top];
+                    }
+                }
+            }
+            emit( ch );
+            ++i;
+        }
+    }
+    if ( in_template || brace_depths.length > 0 ) throw new Error( "unterminated template literal" );
+    lines.push( { line, touched, literal_end } );
+
+    const stripped = lines
+        .filter( ( { line, touched, literal_end } ) => !( touched && literal_end === 0 && line.trim() === "" ) )
+        .map( ( { line, touched, literal_end } ) => touched ? line.slice( 0, literal_end ) + line.slice( literal_end ).trimEnd() : line )
+        .join( "\n" );
+    // tsc は末尾の sourceMappingURL のコメントの後に改行を付けないので、改行で終わらせないと diff に "\ No newline at end of file" が出る
+    return stripped === "" || stripped.endsWith( "\n" ) ? stripped : stripped + "\n";
 }
 
 
@@ -99,7 +232,7 @@ function countChanges( diff_text )
 }
 
 
-function comparePackage( base_dir, head_dir, pkg )
+function comparePackage( base_dir, head_dir, pkg, work_dir )
 {
     const base_root = path.join( base_dir, pkg.types_dir );
     const head_root = path.join( head_dir, pkg.types_dir );
@@ -113,11 +246,23 @@ function comparePackage( base_dir, head_dir, pkg )
         const in_head = head_files.has( rel );
         const base_file = in_base ? path.join( base_root, rel ) : null;
         const head_file = in_head ? path.join( head_root, rel ) : null;
-        if ( in_base && in_head && fs.readFileSync( base_file ).equals( fs.readFileSync( head_file ) ) ) continue;
-        const diff = unifiedDiff( base_file, head_file, `${pkg.types_dir}/${rel}` );
+        const base_text = in_base ? fs.readFileSync( base_file, "utf8" ) : null;
+        const head_text = in_head ? fs.readFileSync( head_file, "utf8" ) : null;
+        if ( base_text === head_text ) continue;
+        const label = `${pkg.types_dir}/${rel}`;
+        const diff = unifiedDiff( base_file, head_file, label );
         if ( diff === "" ) continue;
-        const kind = !in_base ? "added" : !in_head ? "removed" : "modified";
-        entries.push( { rel, kind, diff, ...countChanges( diff ) } );
+
+        const stripped_file = ( side, text ) => {
+            if ( text === null ) return null;
+            const file = path.join( work_dir, side, pkg.types_dir, rel );
+            fs.mkdirSync( path.dirname( file ), { recursive: true } );
+            fs.writeFileSync( file, stripComments( text ) );
+            return file;
+        };
+        const code_diff = unifiedDiff( stripped_file( "base", base_text ), stripped_file( "head", head_text ), label );
+        const kind = !in_base ? "added" : !in_head ? "removed" : code_diff === "" ? "comment_only" : "modified";
+        entries.push( { rel, kind, diff, code_diff, ...countChanges( code_diff ) } );
     }
     return { pkg, entries };
 }
@@ -166,6 +311,7 @@ function summaryLines( changed )
         ["added",    "追加されたファイル"],
         ["removed",  "削除されたファイル"],
         ["modified", "変更されたファイル"],
+        ["comment_only", "コメントだけが変わったファイル"],
     ];
     for ( const { pkg, entries } of changed ) {
         lines.push( { text: `### \`${pkg.name}\`` } );
@@ -176,7 +322,8 @@ function summaryLines( changed )
             lines.push( { text: `**${title} (${items.length})**` } );
             lines.push( { text: "" } );
             for ( const item of items ) {
-                lines.push( { text: `- \`${item.rel}\` (+${item.added} -${item.removed})`, is_item: true } );
+                const counts = kind === "comment_only" ? "" : ` (+${item.added} -${item.removed})`;
+                lines.push( { text: `- \`${item.rel}\`${counts}`, is_item: true } );
             }
             lines.push( { text: "" } );
         }
@@ -219,6 +366,8 @@ function header( options )
         "## 公開型定義 (d.ts) の差分",
         "",
         `\`${base}\` → \`${head}\` で、npm に載る \`dist/es/@types\` の d.ts を比べた結果です。`,
+        "コメント (TSDoc を含む) は取り除いてから比べています。"
+        + ( options["run-url"] ? `コメント込みの diff は [ワークフローの実行結果](${options["run-url"]}) の Artifact \`dts-diff\` の \`${path.basename( options["full-diff"] )}\` にあります。` : "" ),
         "",
         "",
     ].join( "\n" );
@@ -235,12 +384,13 @@ function buildMarkdown( results, options )
     const truncation_note = [
         "",
         "> [!WARNING]",
-        "> コメントの長さの上限を超えるため、途中で切っています。"
-        + ( options["run-url"] ? `全体は [ワークフローの実行結果](${options["run-url"]}) の Artifact \`dts-diff\` にあります。` : "" ),
+        "> PR コメントの長さの上限を超えるため、途中で切っています。"
+        + ( options["run-url"] ? `全体は [ワークフローの実行結果](${options["run-url"]}) の Artifact \`dts-diff\` の \`${path.basename( options["code-diff"] ?? options["full-diff"] )}\` にあります。` : "" ),
         "",
     ].join( "\n" );
 
-    const head_text = header( options );
+    const has_code_change = changed.some( result => result.entries.some( entry => entry.kind !== "comment_only" ) );
+    const head_text = header( options ) + ( has_code_change ? "" : "コメント以外の変更はありません。\n\n" );
     const list = buildSummary( changed, COMMENT_BUDGET_BYTES - byteLength( head_text ) - byteLength( truncation_note ) );
     const summary = head_text + list.text;
 
@@ -248,9 +398,11 @@ function buildMarkdown( results, options )
     let truncated = list.truncated;
     const sections = [];
     for ( const { pkg, entries } of truncated ? [] : changed ) {
+        const code_entries = entries.filter( entry => entry.code_diff !== "" );
+        if ( code_entries.length === 0 ) continue;
         const open = `\n<details><summary><code>${pkg.name}</code> の diff</summary>\n\n`;
         const close = "\n</details>\n";
-        const diff_text = entries.map( entry => entry.diff ).join( "" );
+        const diff_text = code_entries.map( entry => entry.code_diff ).join( "" );
         // fence の長さは切り詰めの前後で変わりうるので、全文に対して決めた長さで見積もる
         const overhead = byteLength( open ) + byteLength( close ) + 2 * fence( diff_text ).length + "diff\n\n\n".length;
         if ( budget - overhead <= 0 ) {
@@ -276,14 +428,24 @@ function buildMarkdown( results, options )
 function main()
 {
     const { base_dir, head_dir, options } = parseArgs( process.argv.slice( 2 ) );
-    const results = PACKAGES.map( pkg => comparePackage( base_dir, head_dir, pkg ) );
+    const work_dir = fs.mkdtempSync( path.join( os.tmpdir(), "dts-diff-" ) );
+    let results;
+    try {
+        results = PACKAGES.map( pkg => comparePackage( base_dir, head_dir, pkg, work_dir ) );
+    }
+    finally {
+        fs.rmSync( work_dir, { recursive: true, force: true } );
+    }
 
-    const full_diff = results.flatMap( result => result.entries.map( entry => entry.diff ) ).join( "" );
-    fs.writeFileSync( options["full-diff"], full_diff );
+    const entries = results.flatMap( result => result.entries );
+    fs.writeFileSync( options["full-diff"], entries.map( entry => entry.diff ).join( "" ) );
+    if ( options["code-diff"] ) {
+        fs.writeFileSync( options["code-diff"], entries.map( entry => entry.code_diff ).join( "" ) );
+    }
     fs.writeFileSync( options["markdown"], buildMarkdown( results, options ) );
 
-    const file_count = results.reduce( ( sum, result ) => sum + result.entries.length, 0 );
-    console.log( file_count > 0 ? `${file_count} d.ts file(s) differ` : "No d.ts differences" );
+    const comment_only = entries.filter( entry => entry.kind === "comment_only" ).length;
+    console.log( entries.length > 0 ? `${entries.length} d.ts file(s) differ (${comment_only} in comments only)` : "No d.ts differences" );
 }
 
 

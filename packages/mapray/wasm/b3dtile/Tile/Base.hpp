@@ -2,6 +2,7 @@
 
 #include "../Tile.hpp"
 #include "../Rect.hpp"
+#include <algorithm>
 #include <array>
 #include <limits>
 #include <cstdint>   // for int8_t, uint8_t, uint16_t, uint32_t
@@ -64,7 +65,7 @@ class Tile::Base {
     /** @brief 三角形ツリーの深度上限
      *
      *  タイルの位置は 16 ビット格子 (p_elem_t) なので、正常なタイルの枝がこの深
-     *  さを超えることはない。細工されたツリーの再帰でスタック (TOTAL_STACK は
+     *  さを超えることはない。細工されたツリーの再帰でスタック (STACK_SIZE は
      *  32KB) を食い潰さないための上限。
      */
     static constexpr size_t MAX_TRI_TREE_DEPTH = 24;

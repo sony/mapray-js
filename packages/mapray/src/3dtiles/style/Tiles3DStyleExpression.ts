@@ -1798,6 +1798,9 @@ function _hsla( h: number, s: number, l: number, a: number ): _Vector
     if ( s === 0 ) {
         return _vec( [ l, l, l, a ] );
     }
+    // 範囲外の色相は CSS の hsl() と同じく 1 周ごとに折り返す (hue2rgb は ±1 を 1 回しか戻さない)。
+    // ( h % 1 + 1 ) % 1 は 0..1 の h でも 1 を足した丸めで値が変わるので floor で引く
+    h -= Math.floor( h );
     const q = l < 0.5 ? l * ( 1 + s ) : l + s - l * s;
     const p = 2 * l - q;
     const hue2rgb = ( t: number ): number => {

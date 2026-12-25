@@ -179,6 +179,7 @@ describe( "FrameState follows the vertical offset of the scene", () => {
             hasJsonContent: () => false,
             hasUnresolvedContent: () => false,
             hasOnlyFailedContent: () => false,
+            hasLoadedSplat: () => false,
             getImplicitTileInfo: () => implicit_info,
             touchNode: () => {},
         };
@@ -521,14 +522,14 @@ test( "ImplicitTileTraverseTask does not request children when SSE is below thre
 
 
 /** 500 m 先から細分が要る implicit の root と、その子の json を受け取って走査する */
-function traverseImplicitRoot( children_json, setup )
+function traverseImplicitRoot( children_json, setup, refine = "REPLACE" )
 {
     const tile_json = {
         asset: { version: "1.1" },
         root: {
             boundingVolume: createBoxVolumeAt( 139.75, 35.68, 50, 100 ),
             geometricError: 64,   // 500 m の距離で SSE ≈ 55 > 閾値 10 (細分が要る)
-            refine: "REPLACE",
+            refine,
             content: { uri: "root.glb" },
             children: children_json,
         },
@@ -566,6 +567,37 @@ test( "ImplicitTileTraverseTask draws the loaded meshes under an empty child whi
     } );
 
     expect( task.getRenderNodes().map( node => node.contents.map( content => content.uri ) ) ).toEqual( [ [ "grandchild.glb" ] ] );
+} );
+
+
+test( "ImplicitTileTraverseTask draws only a splat parent while one of its children is loading", () => {
+    const { root, task } = traverseImplicitRoot( [
+        { boundingVolume: createBoxVolumeAt( 139.75, 35.68, 50, 50 ), geometricError: 32, content: { uri: "loaded.glb" } },
+        { boundingVolume: createBoxVolumeAt( 139.75, 35.68, 50, 50 ), geometricError: 32, content: { uri: "loading.glb" } },
+    ], ( root ) => {
+        root.contents[0].setStatus( "LOADED" );
+        root.contents[0].setLoadedSplat( { bytes: 0, dispose: () => {} } );
+        root.children[0].contents[0].setStatus( "LOADED" );
+    } );
+
+    expect( [ task.getRenderNodes(), task.getPostRenderNodes(), task.getEmptyNodes() ] ).toEqual( [ [ root ], [], [] ] );
+    expect( task.getRequestContents().map( ( c ) => c.uri ) ).toContain( "loading.glb" );
+} );
+
+
+test( "ImplicitTileTraverseTask draws an ADD splat parent with its loaded children while another child is loading", () => {
+    const { root, task } = traverseImplicitRoot( [
+        { boundingVolume: createBoxVolumeAt( 139.75, 35.68, 50, 50 ), geometricError: 32, content: { uri: "loaded.glb" } },
+        { boundingVolume: createBoxVolumeAt( 139.75, 35.68, 50, 50 ), geometricError: 32, content: { uri: "loading.glb" } },
+    ], ( root ) => {
+        root.contents[0].setStatus( "LOADED" );
+        root.contents[0].setLoadedSplat( { bytes: 0, dispose: () => {} } );
+        root.children[0].contents[0].setStatus( "LOADED" );
+    }, "ADD" );
+
+    expect( task.getRenderNodes() ).toEqual( expect.arrayContaining( [ root, root.children[0] ] ) );
+    expect( [ task.getPostRenderNodes(), task.getEmptyNodes() ] ).toEqual( [ [], [] ] );
+    expect( task.getRequestContents().map( ( c ) => c.uri ) ).toContain( "loading.glb" );
 } );
 
 
@@ -826,6 +858,26 @@ test( "StandardTraverseTask keeps drawing a loaded child and fills the box of it
     expect( task.getRenderNodes() ).toEqual( [root.children[0]] );
     expect( task.getPostRenderNodes() ).toEqual( [root] );
     expect( task.getEmptyNodes().map( ( e ) => e.node ) ).toEqual( [root.children[1]] );
+    expect( task.getRequestContents().map( ( c ) => c.uri ) ).toContain( "far.glb" );
+} );
+
+
+// splat は箱のステンシルで切り抜けず、届いた子と重ねると密度が倍になるので、子がそろうまで親だけを描く
+test( "StandardTraverseTask draws only a splat parent while one of its children is loading", () => {
+    const tile_json = createTwoChildTileJson( "far.glb" );
+    const root = new Tiles3DNode( createSceneMock(), new Tiles3DTileset( tile_json ), tile_json.root, undefined, {} );
+    for ( const content of [ ...root.contents, ...root.children[0].contents ] ) {
+        content.setStatus( "LOADED" );
+    }
+    root.contents[0].setLoadedSplat( { bytes: 0, dispose: () => {} } );
+
+    const camera_pos = GeoMath.add3( root.children[0].getBoundingBox().getCenter(), [200, 0, 0], GeoMath.createVector3() );
+    const task = new StandardTraverseTask( root, new FrameState( createFrameSceneMock(), createStageMock( camera_pos ), 1 ) );
+    task.traverse();
+
+    expect( task.getRenderNodes() ).toEqual( [root] );
+    expect( task.getPostRenderNodes() ).toEqual( [] );
+    expect( task.getEmptyNodes() ).toEqual( [] );
     expect( task.getRequestContents().map( ( c ) => c.uri ) ).toContain( "far.glb" );
 } );
 

@@ -314,6 +314,55 @@ test( "a NaN initial option falls back to the default", () => {
 } );
 
 
+// --- 列挙値の検査 -------------------------------------------------------
+
+const UNKNOWN_MODE_CASES = [
+    [ "setHDRMode",     "ultra",    "hdr_mode" ],
+    [ "setHDRMode",     undefined,  "hdr_mode" ],
+    [ "setTonemapMode", "reinhard", "tonemap_mode" ],
+    [ "setTonemapMode", undefined,  "tonemap_mode" ],
+    [ "setBloomMode",   "huge",     "bloom_mode" ],
+    [ "setBloomMode",   undefined,  "bloom_mode" ],
+];
+
+test.each( UNKNOWN_MODE_CASES )( "%s throws on the unknown value %p and keeps the current %s", ( setter, bad, prop ) => {
+    const effects = new RenderEffects();
+    const before = effects[prop];
+    expect( () => effects[setter]( bad ) ).toThrow( String( bad ) );
+    expect( effects[prop] ).toBe( before );
+} );
+
+test.each( [
+    [ "hdr_mode",     "ultra" ],
+    [ "tonemap_mode", "reinhard" ],
+    [ "bloom_mode",   "huge" ],
+] )( "an unknown %s in Option throws from the constructor", ( key, bad ) => {
+    expect( () => new RenderEffects( { [key]: bad } ) ).toThrow( bad );
+} );
+
+// Viewer は WebGL が要り単体テストで作れないため、Viewer が大気を接続する前に呼ぶ内部の
+// 検査を直接確かめる。呼ぶ位置は parameter_ownership_tests.js が確かめる。
+test.each( [
+    [ "hdr_mode",     "ultra" ],
+    [ "tonemap_mode", "reinhard" ],
+    [ "bloom_mode",   "huge" ],
+] )( "the option check throws on an unknown %s", ( key, bad ) => {
+    expect( () => RenderEffects.__checkOptions( { [key]: bad } ) ).toThrow( bad );
+} );
+
+test( "the option check accepts missing options", () => {
+    expect( () => RenderEffects.__checkOptions( undefined ) ).not.toThrow();
+} );
+
+test( "the option check accepts defined modes", () => {
+    expect( () => RenderEffects.__checkOptions( {
+        hdr_mode:     RenderEffects.HDRMode.ON,
+        tonemap_mode: "aces",
+        bloom_mode:   RenderEffects.BloomMode.WIDE,
+    } ) ).not.toThrow();
+} );
+
+
 // --- HDR パイプラインの要否判定 -----------------------------------------
 
 test( "HDRMode.AUTO follows the atmosphere requirement", () => {

@@ -7,6 +7,18 @@ class DemUtil
 
 
     /**
+     * 有効な標高が 1 つも無い領域の標高代表値を返す。
+     *
+     * 境界箱と LOD に使う代表値は、DEM の無い所では 0 とする。地表メッシュの頂点の標高は NaN のまま残る。
+     * 範囲を ±MAX_VALUE、平均を NaN のまま残すと、境界箱と LOD の計算が壊れる。
+     */
+    static getNoDataRepresentative(): { base_height: number, height_min: number, height_max: number }
+    {
+        return { base_height: 0, height_min: 0, height_max: 0 };
+    }
+
+
+    /**
      * ( u, v ) 位置の標高を四点から線形補間して返す。
      * 四点のいずれかに NaN が含まれる場合 ( u, v ) 位置によって返す値が変わる。
      * @return 線形補間された標高値

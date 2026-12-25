@@ -2015,6 +2015,8 @@ class Scene {
     {
         stage.encodeOpaquePrimitives( prims.opaque, opaque_state );
         this._draw_opaque_renderables( stage, op_renderables, true, opaque_state );
+        // 水面が読むコピーに映るよう、コピーより前
+        stage.drawPendingGaussianSplats();
         if ( prims.snapshot.length > 0 || tr_renderables.length > 0 || this._viewer.force_scene_snapshot ) {
             stage.captureSceneSnapshot();
             stage.encodeOpaquePrimitives( prims.snapshot, opaque_state );
